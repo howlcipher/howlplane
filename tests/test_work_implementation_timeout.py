@@ -9,7 +9,7 @@ import sys
 import pytest
 
 from howlplane.control_plane import cli
-from howlplane.control_plane.agent_execution import FakeAgentBackend
+from howlplane.control_plane.agent_execution import TIMEOUT_SOURCE_HARNESS, TIMEOUT_SOURCE_KEY, FakeAgentBackend
 from howlplane.control_plane.evidence_ledger import EvidenceLedger
 from howlplane.control_plane.human_boundary import HumanLifecycleManager
 from howlplane.control_plane.orchestration import MAX_EXECUTION_BUDGET_SECONDS
@@ -63,7 +63,10 @@ def world(tmp_path, monkeypatch, capsys):
     def run(*argv, **options):
         state.update(options)
         if "timed_out" in options:
-            state["backend"] = RecordingBackend(default_timed_out=True, default_exit_code=1)
+            # Stopped at HowlPlane's own deadline, which is what the limit does; a timeout
+            # without the harness marker reads as a transport failure instead.
+            state["backend"] = RecordingBackend(default_timed_out=True, default_exit_code=1,
+                                                default_metadata={TIMEOUT_SOURCE_KEY: TIMEOUT_SOURCE_HARNESS})
         code = cli.main(["work", "Tighten auth checks", "--repo", str(repo), "--skip-doctor", *argv])
         out = capsys.readouterr()
         return code, out
@@ -120,7 +123,10 @@ def test_a_timed_out_run_still_names_the_applied_limit_without_json(world):
     assert code != 0
     record = next(world.repo.glob(f".task_runs/*/{LIMITS}"))
     assert json.loads(record.read_text(encoding="utf-8")) == {"implementation_timeout_seconds": 7}
-    assert world.state["backend"].limits[0] == ("implementation", 7)
+    implementation = [limit for role, limit in world.state["backend"].limits if role == "implementation"]
+    assert implementation and set(implementation) == {7}, "every attempt, failover included, gets the limit"
+    assert "EXECUTION_BUDGET_EXCEEDED" in out.err, "the stop is reported as the limit, not as an outage"
+    assert "TRANSPORT_UNAVAILABLE" not in out.err
 
 
 @pytest.mark.parametrize("flags, expected", [((), 600), ((FLAG, "45"), 45)])
@@ -134,10 +140,11 @@ def test_dry_run_json_carries_the_limit_and_records_it(world, flags, expected):
     assert world.state["backend"].limits == []  # a dry run never reaches the provider
 
 
-@pytest.mark.parametrize("value", ["0", "1801", "-5", "abc", "10.5", "true", ""])
+@pytest.mark.parametrize("value", ["0", "1801", "-5", "abc", "10.5", "true", "", "1e3"])
 @pytest.mark.parametrize("as_json", [False, True])
-def test_a_bad_value_is_refused_before_anything_is_created(world, value, as_json):
-    code, out = world("--dry-run", FLAG, value, *(["--json"] if as_json else []))
+@pytest.mark.parametrize("mode", ["--dry-run", "--execute"])
+def test_a_bad_value_is_refused_before_anything_is_created(world, value, as_json, mode):
+    code, out = world(mode, FLAG, value, *(["--json"] if as_json else []))
 
     assert code == 1 and out.out == ""
     assert "1 to 1800" in out.err
@@ -148,7 +155,9 @@ def test_a_bad_value_is_refused_before_anything_is_created(world, value, as_json
 
 
 @pytest.mark.parametrize("value, ok", [(5, True), ("5", True), (1800, True), (True, False), (False, False),
-                                       (0, False), (1801, False), (7.5, False), (None, False)])
+                                       (0, False), (1801, False), (7.5, False), (None, False),
+                                       ("+5", True), (" 5 ", True), ("05", True), ("1e3", False),
+                                       ("-0", False), ("\u0665", False)])
 def test_the_parser_accepts_ints_and_never_raises_a_type_error(value, ok):
     if ok:
         assert cli.parse_implementation_timeout(value) == int(value)
@@ -165,13 +174,22 @@ def test_interop_lists_the_flag_for_the_work_command(capsys):
     assert FLAG in commands[("work",)]["flags"]
 
 
-@pytest.mark.parametrize("keep_record, expected", [(True, 75), (False, None)])
-def test_resume_json_reports_the_limit_read_from_the_run_record(world, capsys, keep_record, expected):
+@pytest.mark.parametrize("record, expected", [
+    (None, 75),                                           # as `work` wrote it
+    ("", None),                                           # deleted
+    ("{not json", None),                                  # malformed: the field used to vanish
+    ("[]", None),                                         # not an object: resume used to raise
+    ('{"implementation_timeout_seconds": "75"}', None),   # not a whole number
+], ids=["recorded", "missing", "malformed", "not_an_object", "not_a_number"])
+def test_resume_json_reports_the_limit_read_from_the_run_record(world, capsys, record, expected):
     code, out = world("--execute", "--json", FLAG, "75", finding=True)
     doc = _doc(out)
     assert code == 2 and doc["implementation_timeout_seconds"] == 75
-    if not keep_record:
-        (world.repo / ".task_runs" / doc["task_id"] / LIMITS).unlink()
+    limits = world.repo / ".task_runs" / doc["task_id"] / LIMITS
+    if record == "":
+        limits.unlink()
+    elif record is not None:
+        limits.write_text(record, encoding="utf-8")
     ledger_file = world.tmp_path / "ledger.jsonl"
     ledger = EvidenceLedger(str(ledger_file))
     record_valid_tia(ledger, doc["task_id"])
@@ -186,6 +204,18 @@ def test_resume_json_reports_the_limit_read_from_the_run_record(world, capsys, k
     assert resume_doc["schema"] == "howlplane.orchestrator/v1"  # existing output unchanged
     assert resume_doc["work_result"]["implementation_timeout_seconds"] == expected
     assert world.state["backend"].limits.count(("implementation", 75)) == 1  # resume re-runs no implementation
+
+
+@pytest.mark.parametrize("printed", ["Task resumed.\n", '{"schema": "other"}\n', '{"work_result": []}\n'])
+def test_resume_output_that_is_not_the_expected_document_passes_through_untouched(monkeypatch, capsys, printed):
+    def resume(args):
+        print(printed, end="")
+        return 3
+
+    monkeypatch.setattr(cli, "cmd_resume", resume)
+    import argparse
+    assert cli.cmd_resume_with_limit(argparse.Namespace(json=True)) == 3
+    assert capsys.readouterr().out == printed
 
 
 def test_a_refusal_in_the_real_entry_point_creates_no_pin_or_worktree(tmp_path):
