@@ -1085,6 +1085,13 @@ class CodexBackend(SubprocessAgentBackend):
 
 
 class GeminiCLIBackend(SubprocessAgentBackend):
+    # The launcher passes no read-only mode for any role: a review runs the same
+    # `gemini -p` command as an implementation. Whether that stays read-only
+    # depends on the CLI version and the operator's own Gemini settings, which
+    # HowlPlane neither sets nor checks, so no role that may not change the
+    # repository is given to it (issues.md #38).
+    enforces_read_only = False
+
     def __init__(self):
         def _gemini_cmd(t, c, r, p, timeout_seconds: int = 300, **kwargs):
             return ["gemini", "-p", p]

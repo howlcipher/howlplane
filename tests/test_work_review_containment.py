@@ -7,7 +7,8 @@ review ran agy with `--mode accept-edits` (seen in HP-SELF-25). Codex likewise
 gave the test falsifier a writable workspace. Now one predicate,
 `is_mutating_role`, decides for every launcher; agy, whose `--mode plan` does
 not enforce read-only operation (DOG-037), is excluded from such roles by the
-pool; and a review attempt that changes the repository is discarded.
+pool; and a review attempt that changes the repository is discarded. Gemini,
+whose launcher has no read-only mode at all, is excluded the same way (#38).
 """
 
 import subprocess
@@ -23,6 +24,8 @@ from howlplane.control_plane.agent_execution import (
     CodexBackend,
     CursorBackend,
     DevinCLIBackend,
+    GeminiCLIBackend,
+    SubprocessAgentBackend,
 )
 from howlplane.control_plane.provider_execution_profile import is_mutating_role
 from howlplane.control_plane.review_runner import (
@@ -61,8 +64,52 @@ def test_every_launcher_runs_a_role_that_may_not_change_the_repository_read_only
 
 def test_the_backends_declare_which_cli_cannot_enforce_read_only():
     assert AgyBackend.enforces_read_only is False
-    assert AgentBackendRegistry.read_only_unenforced() == frozenset({"agy"})
+    assert GeminiCLIBackend.enforces_read_only is False
+    assert AgentBackendRegistry.read_only_unenforced() == frozenset({"agy", "gemini_cli"})
     assert orchestration.READ_ONLY_UNENFORCED == AgentBackendRegistry.read_only_unenforced()
+
+
+SENTINEL_PROMPT = "PROMPT-SENTINEL"
+
+
+def launch_flags(backend, role):
+    """The command a backend launches for a role, without the prompt text."""
+    argv = backend.build_command(TaskSpec(task_id="T", repository="r", objective="o"), Path("/repo"),
+                                 role, SENTINEL_PROMPT)
+    return [arg for arg in argv if SENTINEL_PROMPT not in arg]
+
+
+CLI_BACKENDS = sorted(agent_id for agent_id, backend in AgentBackendRegistry._instances.items()
+                      if isinstance(backend, SubprocessAgentBackend))
+
+
+@pytest.mark.parametrize("agent_id", CLI_BACKENDS)
+def test_a_cli_trusted_with_read_only_roles_launches_them_in_another_mode(agent_id):
+    # Trust needs a read-only mode to rest on. Gemini's launcher used to inherit
+    # the trust while running a review exactly like an implementation (#38).
+    backend = type(AgentBackendRegistry._instances[agent_id])()  # no operator settings
+    if not backend.enforces_read_only:
+        return
+    editing = launch_flags(backend, "implementation")
+    for role in READ_ONLY:
+        assert launch_flags(backend, role) != editing, (agent_id, role)
+
+
+class InstalledGemini(GeminiCLIBackend):
+    """The real Gemini launcher and declaration, reported as installed."""
+
+    def is_available(self) -> bool:
+        return True
+
+
+def test_gemini_runs_every_role_with_the_same_command_so_it_never_reviews():
+    backend = InstalledGemini()
+    assert {tuple(launch_flags(backend, role)) for role in EVERY_ROLE} == {("gemini", "-p")}
+    roles = ["planning", "implementation", "remediation", "review", "acceptance"]
+    pool = make_pool([make_profile("gemini_cli", roles=roles)], backends={"gemini_cli": backend})
+    for role in ("review", "correctness-reviewer", "test-falsifier", "planning", "acceptance"):
+        exclusion = pool.select_resource(make_task(), role=role).exclusion_for("gemini_cli")
+        assert (exclusion.reason, exclusion.stage) == ("READ_ONLY_NOT_ENFORCED", "authority"), role
 
 
 class UnenforcedBackend(CountingBackend):

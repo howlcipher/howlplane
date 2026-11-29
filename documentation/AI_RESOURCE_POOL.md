@@ -176,9 +176,12 @@ remediated diff, the findings still open and the verification result
 A role that may not change the repository (every reviewer role, the test
 falsifier, planning, acceptance and verification) runs only on a CLI that
 enforces read-only operation, and in that CLI's read-only mode. A backend
-declares `enforces_read_only = False` when it cannot (AGY: its `--mode plan`
-rewrote tracked files as a reviewer, DOG-037), and selection then excludes it
-for those roles with reason `READ_ONLY_NOT_ENFORCED` at the `authority` stage.
+declares `enforces_read_only = False` when it cannot. AGY's `--mode plan`
+rewrote tracked files as a reviewer (DOG-037). Gemini CLI is launched with no
+read-only mode at all, so whether it stays read-only rests on the CLI version
+and the operator's own Gemini settings (issues.md #38). Selection excludes such
+a backend for those roles with reason `READ_ONLY_NOT_ENFORCED` at the
+`authority` stage.
 It still implements and remediates. With Devin and Cursor disabled this leaves
 Codex and Claude Code as the only reviewers. A review attempt that changes the
 repository anyway is discarded, and no other reviewer is shown the changed tree

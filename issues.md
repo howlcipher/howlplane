@@ -28,6 +28,7 @@ Pending bugs carry the same diminishing-returns score defined in `improvements.m
 | 35 | [`status` counts installed CLIs, not the workers the pool would route to](#35-status-counts-installed-clis-not-the-workers-the-pool-would-route-to) | Done (2026-11-27) | — | — | — | Split from #26 on 2026-11-27. The operator view says "5 workers available" while Devin and Cursor are disabled, so it overstates what a task can use. **Done 2026-11-27:** the count is what routing could choose, and the CLIs it cannot use are counted separately. |
 | 36 | [The factory SIGTERM test can signal a resumed supervisor mid-startup](#36-the-factory-sigterm-test-can-signal-a-resumed-supervisor-mid-startup) | Done (2026-11-27) | — | — | — | Failed once on CI (Python 3.14, howlplane#230) on a change that never touches the factory, blocking a merge. **Done 2026-11-27:** the test waits for a tick by the process it is about to signal. |
 | 37 | [Test-strength follow-ups for `work --implementation-timeout`](#37-test-strength-follow-ups-for-work---implementation-timeout) | Done (2026-11-29) | — | — | — | Moved from #31 on 2026-11-27. The flag works, but its self-review left five paths untested, among them the `resume` fallbacks and the parser's edge cases. **Done 2026-11-29:** each follow-up is tested, and writing them found two `resume` edge cases, now fixed. |
+| 38 | [Gemini CLI is trusted with read-only roles although its launcher has no read-only mode](#38-gemini-cli-is-trusted-with-read-only-roles-although-its-launcher-has-no-read-only-mode) | Done (2026-11-29) | — | — | — | Left open in #27. Installed and enabled, Gemini could be given a review that runs exactly like an implementation. **Done 2026-11-29:** Gemini declares that it does not enforce read-only operation, so the pool never offers it a role that may not change the repository. |
 | 25 | [A shell-less Claude reviewer that asked to run tests had its whole verdict discarded, and was then benched from review for good](#25-a-shell-less-claude-reviewer-that-asked-to-run-tests-had-its-whole-verdict-discarded-and-was-then-benched-from-review-for-good) | Done (2026-11-08) | 4.0 (8×1.0÷2) | Opus 5.5 | Gemini 3.8 Flash | Claude had failed 57 reviews in a row since 2026-10-25, so with Devin and Cursor off only Codex and agy could review. |
 | 24 | [Three `howlplane work` operator-view defects found dogfooding](#24-three-howlplane-work-operator-view-defects-found-dogfooding) | Done (2026-11-07) | 2.0 (4×1.0÷2) | Opus 5.5 | Gemini 3.8 Flash | Each one broke the basic single-task path for a first-time operator: a crash on `--agent`, a READY status over a pending gate, and a clean reviewer shown as not run. |
 | 23 | [One LOW finding left after the remediation limit escalates to the owner before verification runs](#23-one-low-finding-left-after-the-remediation-limit-escalates-to-the-owner-before-verification-runs) | Done | 2.0 (4×1.0÷2) | Opus 5.5 | Gemini 3.8 Flash | Owner approved 2026-11-07: verify before escalating, LOW leftovers become follow-ups. MEDIUM-and-above still escalates. |
@@ -536,7 +537,7 @@ The `status` worker-count note moved to #35 on 2026-11-27, so this row is Done.
 
 With Devin and Cursor disabled, Codex and Claude Code are the only reviewers. The independence rules are unchanged: an implementer's own family is still ordered last and still forces the owner's decision. Tests: `tests/test_work_review_containment.py`. Two `tests/test_review_integrity.py` scenarios used agy as a reviewer and now use an eligible one with the same intent.
 
-Still open: the Gemini launcher passes no mode flag for any role, so whether it is read-only as a reviewer is unverified. It is not installed on the owner's machine.
+The Gemini launcher passes no mode flag for any role, so whether it is read-only as a reviewer was unverified. #38 closed that on 2026-11-29: Gemini is now excluded from such roles.
 
 ### 28. Verification steps are capped at a hard-coded 300 seconds, so HowlPlane cannot verify its own 16-minute suite
 
@@ -780,3 +781,20 @@ Needs: a test for each, through the CLI where the behavior is a CLI contract.
 * **Parser edge cases.** `+5`, ` 5 ` and `05` are accepted as 5. `1e3`, `-0` and a non-ASCII digit are refused.
 * **Refusals.** Every bad value is refused before anything is created under `--execute` as well as `--dry-run`, with and without `--json`.
 * **Mutation checks.** Restoring the old record reader fails 3 tests, and not catching a non-object document fails 1.
+
+### 38. Gemini CLI is trusted with read-only roles although its launcher has no read-only mode
+
+**Found** 2026-11-29, left open by #27. The pool gives a role that may not change the repository only to a backend that declares `enforces_read_only`, and that declaration defaults to `True`. `GeminiCLIBackend` never overrode it, yet its launcher passes no mode flag for any role: a review ran the same `gemini -p <prompt>` command as an implementation. So an operator who installed and enabled Gemini could have it review, plan or accept on the strength of the CLI's own defaults alone. Those depend on the Gemini version and on the operator's own Gemini settings, and HowlPlane neither sets nor checks either. The owner's machine has no Gemini installed, so nothing ran this way there.
+
+**Fixed 2026-11-29.**
+* **Declaration.** `GeminiCLIBackend.enforces_read_only = False`. The pool now excludes Gemini from every such role with `READ_ONLY_NOT_ENFORCED` at the `authority` stage, as it does AGY. Implementation and remediation selection is unchanged, and `orchestrate` never routes to Gemini.
+* **Why not pass a read-only flag instead.** A flag would rest on Gemini CLI behavior this repository has not verified, and undocumented behavior is not treated as a capability. A later change can add a verified read-only mode and declare it.
+* **Options weighed.**
+  * Declare it for Gemini only (chosen): the smallest change, and it closes the one live case.
+  * Treat every CLI backend as untrusted until it declares otherwise: that closes the whole class, but it rewrites the declarations of four backends that do have a read-only mode. A test now guards the class instead.
+* **Tests** in `tests/test_work_review_containment.py`:
+  * the pinned set of CLIs that cannot enforce read-only operation is AGY and Gemini;
+  * every CLI backend trusted with read-only roles must launch each of them with a different command than an implementation, so a launcher that runs a review like an edit cannot inherit the trust again;
+  * Gemini, reported as installed, is excluded from review, the named reviewer roles, planning and acceptance.
+
+  Mutation check: removing the declaration fails all three.
