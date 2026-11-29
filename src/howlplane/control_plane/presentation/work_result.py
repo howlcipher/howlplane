@@ -230,31 +230,35 @@ def run_records(run_dir: Optional[Path]) -> Dict[str, Any]:
     if review_cycles:
         review_cycles[-1].non_independent_roles = [r for r, flagged in latest_self.items() if flagged]
 
-    attempt_records = []
+    # An unreadable attempt record stays in its place as unknown (None). Skipping
+    # it reported an earlier attempt as the run's execution and a run duration
+    # that left that attempt out (issues.md #42).
+    attempt_records: List[Optional[Dict[str, Any]]] = []
     for parts in sorted(p for p in found if len(p) == 4 and p[:2] == ("implementation", "attempts") and p[3] == "attempt_record.json"):
         try:
             record = _read_json(found[parts])
         except Exception:
-            continue
-        if isinstance(record, dict):
-            attempt_records.append(record)
-    impl_durations = [None if (d := _seconds(r.get("duration_seconds"))) == 0.0 and r.get("exit_code") is None else d
-                      for r in attempt_records]
+            record = None
+        attempt_records.append(record if isinstance(record, dict) else None)
+    # The workers' durations: each implementation attempt in order, then each
+    # remediation cycle. provider_execution reads only the attempts' part.
+    worker_durations = [None if r is None or ((d := _seconds(r.get("duration_seconds"))) == 0.0 and r.get("exit_code") is None)
+                        else d for r in attempt_records]
     for cycle in sorted({p[1] for p in found if p[0] == "remediation"}):
         try:
             record = _read_json(found.get(("remediation", cycle, "result.json")))
         except Exception:
             record = None
-        impl_durations.append(_seconds(record.get("duration_seconds")) if isinstance(record, dict) else None)
+        worker_durations.append(_seconds(record.get("duration_seconds")) if isinstance(record, dict) else None)
 
     review_durations = {i: [v[3] for v in roles.values()] for i, roles in cycles.items()}
     step_durations = [_seconds(s.duration_seconds) for s in plan.steps] if plan else []
-    parts_of_run = impl_durations + [d for ds in review_durations.values() for d in ds] + step_durations
+    parts_of_run = worker_durations + [d for ds in review_durations.values() for d in ds] + step_durations
     run_duration = None
     if attempt_records and review_durations and step_durations and None not in parts_of_run:
         run_duration = round(sum(parts_of_run), 3)
 
-    last = attempt_records[-1] if attempt_records else None
+    last = (attempt_records[-1] or {}) if attempt_records else None
     return {
         "roles": sorted({role for roles in cycles.values() for role in roles}),
         "cycles": review_cycles,
@@ -271,7 +275,7 @@ def run_records(run_dir: Optional[Path]) -> Dict[str, Any]:
             "attempts": len(attempt_records),
             "success": last.get("success") if isinstance(last.get("success"), bool) else None,
             "exit_code": last.get("exit_code"),
-            "duration_seconds": impl_durations[len(attempt_records) - 1],
+            "duration_seconds": worker_durations[len(attempt_records) - 1],
             "failure_class": last.get("failure_class"),
         },
     }

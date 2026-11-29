@@ -96,9 +96,10 @@ def _leftover_report(target_repo: str, task_id: str):
     undetermined = (dict(_NOT_DETERMINED), ["The changes this task left in the working tree could not be determined."])
     if not baseline_file.exists():
         return undetermined
-    text = baseline_file.read_text(encoding="utf-8")
     try:
-        baseline = GitBaseline.from_dict(json.loads(text))
+        # Bytes that are not UTF-8 are a corrupt baseline like bad JSON
+        # (UnicodeDecodeError is a ValueError), not a failed listing.
+        baseline = GitBaseline.from_dict(json.loads(baseline_file.read_text(encoding="utf-8")))
     except (ValueError, TypeError, AttributeError):
         return undetermined
     status = _run_git_cmd(root, ["status", "--porcelain=v1", "-z"])

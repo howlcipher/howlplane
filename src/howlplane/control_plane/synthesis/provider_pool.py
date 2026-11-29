@@ -1088,11 +1088,9 @@ class ProviderPoolManager:
             self._persist()
             return failure_class
 
-        # Freeze legacy clocks before an unrelated failure changes the fallback.
-        for excluded_role in state.role_exclusions:
-            state.role_exclusion_set_at.setdefault(
-                excluded_role, state.last_failure_at or ""
-            )
+        # No clock is backfilled here: a stored exclusion gets its clock when it
+        # is loaded (ProviderStatus.from_dict), and one without a clock counts
+        # as expired, so an unrelated failure can never revive it (issues.md #42).
         state.consecutive_failures += 1
         state.last_failure_at = now.isoformat()
         state.last_checked = now.isoformat()

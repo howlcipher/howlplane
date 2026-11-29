@@ -31,6 +31,8 @@ Scores apply to Pending rows only; Done, Closed, and Merged rows show `—`.
 
 **Last groomed 2026-11-27:** rows 70, 72 and 74 still wait on the owner machine (tallgeese) and the running supervisor, so they stay Pending and are not worked; 66 and 68 are unchanged and still above the floor. New row 86 checks HowlPlane against HowlFrame #320 before the pin moves.
 
+**Last groomed 2026-11-29 (after the roadmap loop):** two items left open in Done bugs were filed here. #87 keeps remediation to the acceptance criteria (from issues.md #23) and waits for an owner decision, because it changes which findings are remediated. #88 checks task constraints against the worker's grants before a run (from issues.md #32). Both score below the 1.5 floor, so neither is worked unless the owner raises it. Rows 70, 72 and 74 are unchanged.
+
 **Last groomed 2026-11-29 (final audit):** #86 is Done (PR #230). #66 is Closed as obsolete and #68 is Closed with evidence (PR #233). Only rows 70, 72 and 74 remain Pending. Each still needs the owner machine (tallgeese) and the running supervisor, so they were not worked and their scores are unchanged.
 
 **Filed 2026-09-29 (not a groom):** rows 70 through 74 are the seat-poll near-term sequence in `documentation/journals/2026-09-29_team_howlplane_backlog.md`. They sit above the older library-hygiene Pending rows because each step unblocks the next. Scores on rows 61 through 69 were not recomputed. Hard nos from that poll are constraints inside the new detail sections, not extra rows.
@@ -38,6 +40,8 @@ Scores apply to Pending rows only; Done, Closed, and Merged rows show `—`.
 | # | Improvement | Status | Score (V×D÷E) | Claude model | Gemini model | ROI rationale |
 | --- | --- | --- | --- | --- | --- | --- |
 | 86 | [Verify HowlPlane against HowlFrame #320 and move the pin](#86-verify-howlplane-against-howlframe-320-and-move-the-pin) | Done (2026-11-27) | — | — | — | HowlFrame `main` moved to `8ec5315` (#320: persistent-vector VM lists, re-entrant backends, restored slopslint gate) after HowlPlane pinned `e64256e`. **Done 2026-11-27:** the check found a replay regression in #320, fixed upstream in howlframe#321; the pin is now that merge, `e8f3349`. |
+| 87 | [Keep remediation to the acceptance criteria](#87-keep-remediation-to-the-acceptance-criteria) | Pending (owner decision) | 0.8 (5×0.5÷3) | — | — | Left open in issues.md #23 (its third option). A MEDIUM finding outside the stated acceptance criteria still drives remediation, which pulled codex into scope creep in OBJ1-CODEX. It changes which findings an owner sees remediated, so it waits for the owner. Recommended: record such findings as follow-ups and show them in the decision packet, never drop them. |
+| 88 | [Check task constraints against the worker's grants before a run](#88-check-task-constraints-against-the-workers-grants-before-a-run) | Pending | 1.0 (4×0.75÷3) | — | — | Left open in issues.md #32. "Run only this test file" is prompt text; nothing checks it against the commands the worker holds, so a contradiction shows only as a refused command mid-run. Recommended: a deterministic pre-run warning for commands quoted in the constraints that no grant allows. |
 | 70 | [Host publish to E2E dogfood of the remote snapshot](#70-host-publish-to-e2e-dogfood-of-the-remote-snapshot) | Pending | 4.0 (8×1.0÷2) | Sonnet 5 | Gemini 3.7 Flash | Sequence 1 of 5. Owner on tallgeese commits the redacted snapshot; Board shows live status and Pending; one remote validate/format-check dry-run. Workers do not publish, take the lock, or start a campaign **2026-09-30:** the snapshot is already committed (6276da3, stopped campaign). Remaining steps are Owner-only: host provenance, Board evidence, one remote dry-run. |
 | 71 | [Lock the remote snapshot contract](#71-lock-the-remote-snapshot-contract) | Done (2026-09-30) | 2.0 (6×1.0÷3) | Sonnet 5 | Gemini 3.7 Flash | Sequence 2 of 5. Lock version, redaction, stale and SNAPSHOT_ABSENT, and tip SHA/path on howlplane.factory.status/v1, plus optional safe Board fields. Depends on 70 |
 | 72 | [Lock Pending admit evidence to the same identity](#72-lock-pending-admit-evidence-to-the-same-identity) | Pending | 2.0 (6×1.0÷3) | Sonnet 5 | Gemini 3.7 Flash | Sequence 3 of 5. Same row id and schema from Board preview through one admit path and thin validate/format-check evidence in Git. No second admit path and no supervisor lock **2026-09-30:** Plane side shipped (`factory pending`). Open: one recorded dry-run in Git by a remote role. |
@@ -992,3 +996,32 @@ The engine was usable only by someone who knew the Factory: `factory start|statu
   * `FRAME_ARTIFACTS.md`.
 * **Artifact.** The TUI artifact rebuilds to identical bytes under the new pin, so its provenance changes only in the recorded revision.
 * **Evidence.** Against a build of `e8f3349`, the TUI and frame-artifact suites passed: 137 passed and 3 skipped, the skips being dogfood repositories absent from the sandbox. The replay suite passed 32 of 32. The full gate result is in the pull request.
+
+### 87. Keep remediation to the acceptance criteria
+
+**Filed** 2026-11-29 from issues.md #23, whose third option was never decided. In `OBJ1-CODEX` the test falsifier raised MEDIUM findings beyond the task's acceptance criteria ("falsy-nonzero operands untested", "exotic `__eq__` unpinned"). Remediation chased them: codex documented `Decimal` and `Fraction` zeros, added a test extra and ran `pip install` in the repository. #23 settled LOW findings at the remediation limit (they become follow-ups) and moved verification ahead of escalation. MEDIUM findings outside the criteria still drive every remediation cycle.
+
+**Why it waits for the owner.** It changes which findings are remediated before the owner decides, which is authority behavior.
+
+**Options.**
+* **Record them as follow-ups (recommended).** A finding that names no acceptance criterion and is not BLOCKER or HIGH becomes a follow-up. It is shown in the decision packet and `follow_ups.md`, never dropped, and the reviewer still sees it next cycle.
+  * Pro: stops scope creep, and nothing is hidden.
+  * Con: a reviewer must say which criterion a finding concerns, and a vague criterion makes that a judgment call.
+* **Ask the reviewer to stay in scope.** Prompt text only.
+  * Pro: no control-flow change.
+  * Con: #33 showed that prompt text does not bind a worker, and the parser already ignores self-reported dispositions (issues.md #42).
+* **Leave it.** Remediation cycles are bounded, and the owner sees everything at the limit.
+
+**Acceptance if chosen.** A MEDIUM finding outside the criteria is recorded as a follow-up and does not start a remediation cycle. BLOCKER and HIGH findings, and any finding tied to a criterion, still drive remediation. Tests cover both, plus the packet text.
+
+### 88. Check task constraints against the worker's grants before a run
+
+**Filed** 2026-11-29 from issues.md #32. HP-SELF-30A told the worker to run only its own test file, while Claude held only `make test` (the grants never reached it, which #32 fixed). Constraints are still prompt text, so a constraint that the grants contradict shows up only when the worker is refused mid-run. #33 now keeps the candidate when that happens, but the run is still slower and noisier than it needed to be.
+
+**Recommended design.**
+* Before the implementation attempt, take each command quoted in backticks in the constraints and acceptance criteria. Natural language stays out, because parsing it is not deterministic.
+* Check each command against the selected worker's execution profile: the same matcher that decides a refusal.
+* Report each one that no grant allows as a `CONSTRAINT_NOT_GRANTED` progress line and an evidence entry before the run starts. Never refuse the run, and never widen a grant.
+* Workers without an execution profile (every backend but Claude Code) are reported as "not checkable".
+
+**Acceptance.** A quoted command outside the grants is reported before the run, one inside them is not, and grants are unchanged. Tests cover a Claude profile, a backend with no profile, and constraints with no quoted command.
