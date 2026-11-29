@@ -31,6 +31,8 @@ Scores apply to Pending rows only; Done, Closed, and Merged rows show `—`.
 
 **Last groomed 2026-11-27:** rows 70, 72 and 74 still wait on the owner machine (tallgeese) and the running supervisor, so they stay Pending and are not worked; 66 and 68 are unchanged and still above the floor. New row 86 checks HowlPlane against HowlFrame #320 before the pin moves.
 
+**Last groomed 2026-11-29 (final audit):** #86 is Done (PR #230). #66 is Closed as obsolete and #68 is Closed with evidence (PR #233). Only rows 70, 72 and 74 remain Pending. Each still needs the owner machine (tallgeese) and the running supervisor, so they were not worked and their scores are unchanged.
+
 **Filed 2026-09-29 (not a groom):** rows 70 through 74 are the seat-poll near-term sequence in `documentation/journals/2026-09-29_team_howlplane_backlog.md`. They sit above the older library-hygiene Pending rows because each step unblocks the next. Scores on rows 61 through 69 were not recomputed. Hard nos from that poll are constraints inside the new detail sections, not extra rows.
 
 | # | Improvement | Status | Score (V×D÷E) | Claude model | Gemini model | ROI rationale |
