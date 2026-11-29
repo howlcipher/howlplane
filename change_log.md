@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `howlplane resume --json` dropped `implementation_timeout_seconds` when the run's `execution_limits.json` was malformed, and raised when the record or the resume document was not a JSON object (issues.md #37). An unreadable record now gives `null`, and an unexpected document passes through untouched. The `--implementation-timeout` tests now also cover the parser's edge cases, refusals under `--execute`, and a timeout stopped at HowlPlane's own deadline.
 - `howlplane work` lost what a reviewer said when every candidate answered unusably, so the failure could not be diagnosed (issues.md #30). Each unusable attempt now keeps a redacted 4000-character excerpt and its length in the review record.
 - Reviewers of a pure Python change got HowlFrame `.howl` rules, because a repository holding any `.howl` file gives every task the HowlFrame skill (issues.md #30). The rules now go only to reviews whose diff changes a `.howl` file.
 - The test suite failed eight unrelated tests when the shell exported a stale `HOWLPLANE_HOME` (issues.md #30). Tests now ignore the operator's control-plane location unless they set one.
