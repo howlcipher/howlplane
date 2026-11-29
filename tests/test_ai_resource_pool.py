@@ -923,6 +923,55 @@ def test_review_success_clears_umbrella_exclusion(role):
     assert not state.role_exclusion_set_at
 
 
+def test_a_review_success_after_a_real_refusal_clears_the_umbrella_but_not_the_refused_role():
+    pool = make_pool([make_profile("resource")])
+    pool.record_result("resource", failed_result("resource", "permission denied"), role="correctness-reviewer")
+    state = pool._provider_states["resource"]
+    assert set(state.role_exclusions) == {"correctness-reviewer", "review"}
+    assert pool.check_capacity_exclusion("resource", "security-reviewer") is not None, "the umbrella blocks it"
+    success = failed_result("resource", "")
+    success.success = True
+
+    pool.record_result("resource", success, role="security-reviewer")
+
+    assert set(state.role_exclusions) == set(state.role_exclusion_set_at) == {"correctness-reviewer"}
+    assert pool.check_capacity_exclusion("resource", "security-reviewer") is None
+    assert pool.check_capacity_exclusion("resource", "correctness-reviewer") is not None
+
+
+def test_a_success_with_no_role_clears_no_role_exclusion():
+    pool = make_pool([make_profile("resource")])
+    pool.record_result("resource", failed_result("resource", "permission denied"), role="implementation")
+    state = pool._provider_states["resource"]
+    before = (dict(state.role_exclusions), dict(state.role_exclusion_set_at))
+    success = failed_result("resource", "")
+    success.success = True
+
+    pool.record_result("resource", success, role=None)
+
+    assert (state.role_exclusions, state.role_exclusion_set_at) == before
+    assert pool.check_capacity_exclusion("resource", "implementation") is not None
+
+
+def test_a_role_exclusion_ends_exactly_when_its_cooldown_has_elapsed(monkeypatch):
+    from howlplane.control_plane.synthesis import provider_pool
+
+    now = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
+
+    class FrozenClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(provider_pool, "datetime", FrozenClock)
+    pool = make_pool([make_profile("resource")], role_exclusion_cooldown_seconds=60)
+    state = pool._provider_states["resource"]
+    state.role_exclusions = {"implementation": "EXECUTION_PERMISSION_REQUIRED"}
+    for age, blocked in ((59.999, True), (60, False), (60.001, False)):
+        state.role_exclusion_set_at = {"implementation": (now - timedelta(seconds=age)).isoformat()}
+        assert (pool.check_capacity_exclusion("resource", "implementation") is not None) == blocked, age
+
+
 @pytest.mark.parametrize("age_hours,blocked", [(1, True), (25, False), (None, False)])
 def test_old_capacity_role_exclusion_uses_failure_time(tmp_path, age_hours, blocked):
     path = tmp_path / "capacity.json"
@@ -1108,7 +1157,12 @@ def test_partial_legacy_timestamp_map_uses_original_failure(age_hours, blocked):
     assert (pool.check_capacity_exclusion("resource", "implementation") is not None) == blocked
 
 
-@pytest.mark.parametrize("last_failure", [None, "2000-01-01T00:00:00+00:00"])
+@pytest.mark.parametrize("last_failure", [
+    None, "2000-01-01T00:00:00+00:00",
+    # A recent failure used to become the clock of an exclusion that had none,
+    # so the unrelated failure below revived it (issues.md #42).
+    pytest.param((datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(), id="recent_failure"),
+])
 def test_runtime_legacy_exclusion_not_refreshed(last_failure):
     pool = make_pool([make_profile("resource")])
     state = pool._provider_states["resource"]

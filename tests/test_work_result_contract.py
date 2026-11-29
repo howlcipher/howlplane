@@ -46,7 +46,14 @@ findings:
 """
 
 
-def _fake_agents(monkeypatch):
+LOW_THEN_HIGH = """
+findings:
+  - {id: "LOW-1", reviewer_role: "test-falsifier", title: "Naming", severity: "low", category: "test_gap"}
+  - {id: "HIGH-1", reviewer_role: "test-falsifier", title: "Token bypass", severity: "high", category: "security"}
+"""
+
+
+def _fake_agents(monkeypatch, falsifier=MEDIUM):
     """`work --execute` with a fake implementer and a falsifier that never relents."""
     real_config = cli.OrchestrationConfig
 
@@ -59,7 +66,7 @@ def _fake_agents(monkeypatch):
         return real_config(
             **kwargs,
             custom_backend=FakeAgentBackend(agent_id="claude_code", side_effect=touch),
-            custom_reviewer_fn=lambda role, diff, task: MEDIUM if role == "test-falsifier" else "findings: []\n",
+            custom_reviewer_fn=lambda role, diff, task: falsifier if role == "test-falsifier" else "findings: []\n",
             custom_remediation_fn=lambda task, cwd, findings: None,
             max_remediation_cycles=0,
         )
@@ -116,6 +123,19 @@ def test_work_execute_json_is_one_v1_document_that_names_the_next_command(tmp_pa
     assert resumed["work_result"]["next_action"]["reason"] == "COMPLETE"
 
 
+def test_live_work_json_reports_the_most_severe_finding_not_the_first(tmp_path, monkeypatch, capsys):
+    # highest_severity changed from the first finding to the most severe one (issues.md #34); live path too (#42).
+    _use_unprobed_pool(monkeypatch)
+    private_control_plane(monkeypatch, tmp_path)
+    _fake_agents(monkeypatch, falsifier=LOW_THEN_HIGH)
+
+    code, doc, _ = _work(capsys, _init_test_git_repo(tmp_path / "repo"), "--execute")
+
+    assert code == doc["exit_code"] == 2 and doc["final_state"] == "awaiting_human"
+    falsifier = next(r for r in doc["reviews"] if r["role"] == "test-falsifier")
+    assert (falsifier["finding_count"], falsifier["highest_severity"]) == (2, "high")
+
+
 def test_work_dry_run_json_reports_the_plan_without_parking_anything(tmp_path, monkeypatch, capsys):
     _use_unprobed_pool(monkeypatch)
     private_control_plane(monkeypatch, tmp_path)
@@ -163,6 +183,7 @@ def test_role_verdicts_report_an_earlier_clean_verdict_and_an_unrun_role():
 
 SEVERITIES = ("blocker", "high", "medium", "low", "informational")  # most severe first
 CORRECTNESS, SECURITY = "correctness-reviewer", "security-reviewer"
+LAST_ATTEMPT = "implementation/attempts/02-claude_code"
 
 
 def _put(run_dir, rel, data):
@@ -199,8 +220,11 @@ def _resumable_run(tmp_path, monkeypatch):
                               exit_code=0, duration_seconds=0.75)]
     _put(run_dir, "verification_result.json",
          VerificationPlan(task_id="HP-RESUME-1", steps=steps, overall_status="passed").to_json())
-    _put(run_dir, "implementation/attempts/01-claude_code/attempt_record.json",
-         {"attempt": 1, "resource_id": "claude_code", "agent_id": "claude_code", "success": True,
+    _put(run_dir, "implementation/attempts/01-codex/attempt_record.json",
+         {"attempt": 1, "resource_id": "codex", "agent_id": "codex", "success": False,
+          "exit_code": 2, "duration_seconds": 3.0, "failure_class": "QUOTA_EXHAUSTED"})
+    _put(run_dir, f"{LAST_ATTEMPT}/attempt_record.json",
+         {"attempt": 2, "resource_id": "claude_code", "agent_id": "claude_code", "success": True,
           "exit_code": 0, "duration_seconds": 7.25, "failure_class": None})
     _put(run_dir, f"reviews/{CORRECTNESS}/result.json", _review(CORRECTNESS, "findings_detected", 3.5, False))
     _put(run_dir, f"reviews/{CORRECTNESS}_findings.yaml",
@@ -257,6 +281,7 @@ def test_resume_json_reports_what_the_run_directory_recorded(tmp_path, monkeypat
          "duration_seconds": cycle_totals[c]} for c in sorted(cycle_totals)]
 
     attempt_files = sorted(run_dir.glob("implementation/attempts/*/attempt_record.json"))
+    assert len(attempt_files) == 2, "the fixture has an earlier failed attempt, so the wrong choice shows"
     attempt = json.loads(attempt_files[-1].read_text(encoding="utf-8"))
     remediation = json.loads((run_dir / "remediation/cycle-01/result.json").read_text(encoding="utf-8"))
     assert work["provider_execution"] == {
@@ -310,6 +335,32 @@ UNRECORDED = {
                           and w["duration_seconds"] is None),
     **{f"{role}_findings_{label}": _bad_findings(content, role)
        for role in (CORRECTNESS, SECURITY) for label, content in (("missing", None), ("empty", ""), ("corrupt", ": [bad"))},
+    "implementation_duration_absent": (lambda d: _edit(d, f"{LAST_ATTEMPT}/attempt_record.json", duration_seconds=...),
+                                       lambda w, d: w["duration_seconds"] is None
+                                       and w["provider_execution"]["duration_seconds"] is None
+                                       and w["provider_execution"]["attempt"] == 2),
+    "last_attempt_record_corrupt": (
+        lambda d: _put(d, f"{LAST_ATTEMPT}/attempt_record.json", "{not json"),
+        lambda w, d: w["duration_seconds"] is None and w["provider_execution"] == {
+            "agent_id": None, "resource_id": None, "attempt": None, "attempts": 2, "success": None,
+            "exit_code": None, "duration_seconds": None, "failure_class": None}),
+    "earlier_attempt_record_corrupt": (
+        lambda d: _put(d, "implementation/attempts/01-codex/attempt_record.json", "{not json"),
+        lambda w, d: w["duration_seconds"] is None
+        and (w["provider_execution"]["attempt"], w["provider_execution"]["attempts"]) == (2, 2)
+        and w["provider_execution"]["duration_seconds"] == 7.25),
+    "failed_reviewer_findings_missing": (
+        lambda d: (_edit(d, f"reviews/{SECURITY}/result.json", status="reviewer_failure"),
+                   (d / f"reviews/{SECURITY}_findings.yaml").unlink()),
+        lambda w, d: {k: v for k, v in next(r for r in w["reviews"] if r["role"] == SECURITY).items()
+                      if k in ("verdict", "finding_count", "highest_severity")}
+        == {"verdict": "failed", "finding_count": None, "highest_severity": None}),
+    "findings_file_in_dict_form": (
+        lambda d: _put(d, f"reviews/{CORRECTNESS}_findings.yaml",
+                       yaml.dump({"findings": [{"id": "A", "severity": "low"}, {"id": "B", "severity": "high"}]})),
+        lambda w, d: {k: v for k, v in next(r for r in w["reviews"] if r["role"] == CORRECTNESS).items()
+                      if k in ("verdict", "finding_count", "highest_severity")}
+        == {"verdict": "findings", "finding_count": 2, "highest_severity": "high"}),
     **{f"reviewer_{status}": (lambda d, s=status: _edit(d, f"reviews/{SECURITY}/result.json", status=s),
                               lambda w, d: next(r for r in w["reviews"] if r["role"] == SECURITY)["verdict"] == "failed")
        for status in ("reviewer_failure", "malformed_output", "output_invalid")},

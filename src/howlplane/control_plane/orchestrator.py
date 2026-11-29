@@ -326,18 +326,30 @@ INDEPENDENT_REVIEW_UNAVAILABLE_MESSAGE = (
 )
 
 
+ESCALATION_INDEPENDENCE_UNAVAILABLE = "independent_review_unavailable"
+ESCALATION_REMEDIATION_LIMIT = "remediation_limit"
+PENDING_ESCALATION_KINDS = frozenset({ESCALATION_INDEPENDENCE_UNAVAILABLE, ESCALATION_REMEDIATION_LIMIT})
+
+
 @dataclass(frozen=True)
 class PendingEscalation:
     """A review outcome the owner must judge, parked only after verification.
 
     ``message`` is what the task reports; ``park_reason`` is what is recorded
-    when it parks. Each path states its own cause once.
+    when it parks. Each path states its own cause once. ``kind`` is one of
+    PENDING_ESCALATION_KINDS; any other is refused when it is built, so a
+    misspelt kind cannot silently take the wrong branch (issues.md #42).
     """
 
     kind: str
     message: str
     park_reason: str
     packet: HumanDecisionPacket
+
+    def __post_init__(self) -> None:
+        if self.kind not in PENDING_ESCALATION_KINDS:
+            raise ValueError(f"unknown pending escalation kind {self.kind!r}; "
+                             f"expected one of {sorted(PENDING_ESCALATION_KINDS)}")
 
 
 def deferrable_follow_ups(cycle_res: "ReviewCycleResult") -> Optional[List[ReviewFinding]]:
@@ -3483,7 +3495,7 @@ class GovernedTaskOrchestrator:
                 # Not parked yet: Stage 6 runs the verification plan first so the
                 # owner decides with its result in hand (issues.md #29).
                 pending_escalation = PendingEscalation(
-                    kind="independent_review_unavailable",
+                    kind=ESCALATION_INDEPENDENCE_UNAVAILABLE,
                     message=INDEPENDENT_REVIEW_UNAVAILABLE_MESSAGE,
                     park_reason=INDEPENDENT_REVIEW_UNAVAILABLE_MESSAGE,
                     packet=decision_pkt,
@@ -3563,7 +3575,7 @@ class GovernedTaskOrchestrator:
                 # in hand rather than "unverified" (issues.md #23). Stage 6 runs
                 # the same gate it always does, then parks with this packet.
                 pending_escalation = PendingEscalation(
-                    kind="remediation_limit",
+                    kind=ESCALATION_REMEDIATION_LIMIT,
                     message=err_msg,
                     park_reason=f"Max remediation cycles exceeded: {err_msg}",
                     packet=decision_pkt,
@@ -3774,7 +3786,7 @@ class GovernedTaskOrchestrator:
             if pending_escalation is not None:
                 # Approving could not overrule a failed gate (resume ends it
                 # failed), so the task fails here and says what else was open.
-                if pending_escalation.kind == "independent_review_unavailable":
+                if pending_escalation.kind == ESCALATION_INDEPENDENCE_UNAVAILABLE:
                     err_msg += ". Independent review was also unavailable."
                 else:
                     err_msg += f". Review also left findings open: {pending_escalation.message}"

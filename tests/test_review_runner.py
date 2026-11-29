@@ -5,6 +5,8 @@ Unit tests for independent review execution, structured findings validation,
 and targeted re-review role determination.
 """
 
+import pytest
+
 from howlplane.control_plane.agent_execution import (
     AgentExecutionResult,
     LAUNCH_OUTCOME_KEY,
@@ -28,6 +30,23 @@ from howlplane.control_plane.review_runner import (
 )
 from howlplane.control_plane.synthesis.provider_pool import ProviderPoolManager
 from howlplane.control_plane.task_spec import TaskSpec
+
+
+@pytest.mark.parametrize("dismissal", ["false_positive", "out_of_scope"])
+def test_a_reviewer_cannot_dismiss_its_own_finding(dismissal):
+    # Dismissal is a reconciliation decision. A reviewer that could mark its own
+    # finding dismissed would decide alone that nothing gets remediated (issues.md #42).
+    raw = f"""findings:
+  - id: "COR-1"
+    title: "Extra helper is untested"
+    severity: "high"
+    status: "{dismissal}"
+    resolution_reason: "the reviewer says so"
+"""
+    findings, err, is_valid = parse_and_validate_findings(raw, "correctness-reviewer")
+
+    assert is_valid and err is None
+    assert [(f.id, f.severity, f.status, f.resolution_reason) for f in findings] == [("COR-1", "high", "open", None)]
 
 
 def test_parse_findings_clean_output():

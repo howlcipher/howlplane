@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `howlplane resume --json` skipped an implementation attempt record it could not read (issues.md #42). It then named an earlier, failed attempt as the run's execution and reported a run duration that left the unreadable attempt out. Such a record now stays in place as unknown, so those values are null.
+- `howlplane reject` said the leftover changes "could not be listed" when the task's `baseline.json` was not UTF-8; a corrupt baseline now says they "could not be determined" (issues.md #42).
 - A failed `howlplane work` task exited with the provider CLI's own exit code (issues.md #39). A remediator stopped at its time limit made it exit 255, and a provider exiting 2 read as "awaiting a human decision". A failed task now exits 1, and the provider's code stays in the attempt record.
 - `howlplane resume`, `approve` or `cancel` on a task that had ended, or on an unknown task id, reported `INTERNAL_ERROR` ("likely a HowlPlane bug") and saved a traceback (issues.md #40). These refusals are now `INVALID_TASK_STATE`, `TASK_NOT_FOUND` or `DECISION_ALREADY_RECORDED`, with the command that lists the task runs.
 - After a cancelled run or an unreadable reply, the TUI told the operator to run `howlplane status <task>`, which `status` refuses (issues.md #41). It now names `howlplane status --verbose`, and a test parses every command the TUI suggests.

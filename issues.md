@@ -12,6 +12,8 @@ Pending bugs carry the same diminishing-returns score defined in `improvements.m
 
 **Last groomed 2026-11-27:** #34 and #26 were fixed by PRs #210 and #212 but their rows still said Pending; both are Done, with their open test-strength follow-ups kept in the detail sections. The `status` worker-count note from #26 is split out as #35. #18 is Done: since #161 (2026-10-07) the optional extras skip with an explicit reason (`tests/_requirements.py`) and the HowlFrame dogfood suite fails closed without the binary by design (`documentation/TESTING.md`); re-checked 2026-11-27 with and without `HOWLFRAME_BIN`. The owner decided the rules for #33 and #31 part 2 on 2026-11-26 (recorded in their sections). #27 is live and next. Ten task journals from 2026-08-20 to 08-25 were for items that are Done (#53, #54, #56, #58, the #60 reasoning campaigns, #61, the progress heartbeat and the August canary). Nine were deleted. The #60A trajectories journal moved to `documentation/journals/`, because `tests/test_reasoning_experiment_recovery.py` reconstructs the experiment from it.
 
+**Last groomed 2026-11-29 (after the roadmap loop):** the detail sections of Done bugs still listed open items the table never showed. Each was checked against the code. #38 (Gemini trusted with read-only roles), #39 (provider exit codes), #40 (refusals reported as `INTERNAL_ERROR`) and #41 (a TUI hint `status` refuses) were live defects and are Done (PRs #236 and #237). The test-strength follow-ups of #25, #26, #29 and #34 are Done as #42, which found three more defects. Two design items moved to improvements: #23's third option (#87, for the owner) and #32's constraint check (#88). No bug is Pending.
+
 **Last groomed 2026-11-29 (final audit of the roadmap loop):** no bug is Pending. Since the 2026-11-27 groom, these are Done: #27 (PR #229), #33 and #36 (#231), #31 part 2 and #35 (#232), #30 (#233) and #37 (#234). Each was verified by its tests, mutation checks and a full serial gate. None had an independent review, because this environment has no non-Claude reviewer and the standing rule forbids calling real AI providers.
 
 | # | Bug | Status | Score (V×D÷E) | Claude model | Gemini model | ROI rationale |
@@ -32,6 +34,7 @@ Pending bugs carry the same diminishing-returns score defined in `improvements.m
 | 39 | [A failed `work` task exits with the provider CLI's exit code, outside HowlPlane's own codes](#39-a-failed-work-task-exits-with-the-provider-clis-exit-code-outside-howlplanes-own-codes) | Done (2026-11-29) | — | — | — | Left open in #32. A remediator stopped at its limit made `work` exit 255, and a provider exiting 2 read as "awaiting a human decision". **Done 2026-11-29:** a failed task exits 1; the provider's code stays in the attempt record. |
 | 40 | [A refused `resume`, `approve` or `cancel` is reported as `INTERNAL_ERROR`](#40-a-refused-resume-approve-or-cancel-is-reported-as-internal_error) | Done (2026-11-29) | — | — | — | Left open in #32. Resuming a failed task said "likely a HowlPlane bug" and saved a traceback. **Done 2026-11-29:** these refusals have their own codes and save nothing. |
 | 41 | [The TUI tells the operator to run `howlplane status <task>`, which `status` refuses](#41-the-tui-tells-the-operator-to-run-howlplane-status-task-which-status-refuses) | Done (2026-11-29) | — | — | — | Found 2026-11-29 while fixing #40. After a cancelled run or an unreadable reply, the suggested command failed with "unrecognized arguments". **Done 2026-11-29:** the TUI names `howlplane status --verbose`, and a test parses every command it suggests. |
+| 42 | [Test-strength follow-ups left in #25, #26, #29 and #34](#42-test-strength-follow-ups-left-in-25-26-29-and-34) | Done (2026-11-29) | — | — | — | Their self-reviews left 16 open items in the detail sections of Done bugs, outside the table. **Done 2026-11-29:** each one is tested, fixed or closed with its reason. Working them found three defects, all fixed: a misreported baseline, a resume document that skipped an unreadable attempt, and a clock that revived an expired exclusion. |
 | 25 | [A shell-less Claude reviewer that asked to run tests had its whole verdict discarded, and was then benched from review for good](#25-a-shell-less-claude-reviewer-that-asked-to-run-tests-had-its-whole-verdict-discarded-and-was-then-benched-from-review-for-good) | Done (2026-11-08) | 4.0 (8×1.0÷2) | Opus 5.5 | Gemini 3.8 Flash | Claude had failed 57 reviews in a row since 2026-10-25, so with Devin and Cursor off only Codex and agy could review. |
 | 24 | [Three `howlplane work` operator-view defects found dogfooding](#24-three-howlplane-work-operator-view-defects-found-dogfooding) | Done (2026-11-07) | 2.0 (4×1.0÷2) | Opus 5.5 | Gemini 3.8 Flash | Each one broke the basic single-task path for a first-time operator: a crash on `--agent`, a READY status over a pending gate, and a clean reviewer shown as not run. |
 | 23 | [One LOW finding left after the remediation limit escalates to the owner before verification runs](#23-one-low-finding-left-after-the-remediation-limit-escalates-to-the-owner-before-verification-runs) | Done | 2.0 (4×1.0÷2) | Opus 5.5 | Gemini 3.8 Flash | Owner approved 2026-11-07: verify before escalating, LOW leftovers become follow-ups. MEDIUM-and-above still escalates. |
@@ -479,7 +482,7 @@ Second run (`OBJ1-CODEX`, same task, codex implementing) sharpened it: the test-
 
 **Resolved 2026-11-07** with the recommended policy, approved by the owner. At the remediation limit, `deferrable_follow_ups` (orchestrator) defers a review whose remaining findings are all LOW or informational, provided every reviewer completed, each was independent, and nothing was routed for human judgment. Those findings go to `follow_ups.md`/`follow_ups.yaml`, the ledger and `summary.md`, and the task continues through verification, the boundary gate and the TIA gate. Every other limit escalation now waits for Stage 6: a pass parks with the verification result and every open finding in the packet, and a failure fails the task (approval could not overrule it). Tests in `tests/test_closed_loop_orchestrator.py`: `test_low_nits_left_at_the_remediation_limit_become_follow_ups_and_the_task_completes`, `test_a_medium_finding_at_the_limit_reaches_the_owner_with_verification_evidence`, `test_failing_verification_at_the_limit_fails_the_task_instead_of_asking_the_owner`, `test_only_a_clean_low_only_review_is_deferred_to_follow_ups`, `test_approving_a_verified_escalation_completes_without_rerunning_the_gate`. The first four failed before the fix.
 
-**Still open:** the third option. MEDIUM findings outside the acceptance criteria still drive remediation and can still pull an implementer into scope creep, as codex showed. Tying the falsifier to the acceptance criteria is a separate change.
+**Still open:** the third option. MEDIUM findings outside the acceptance criteria still drive remediation and can still pull an implementer into scope creep, as codex showed. Tying the falsifier to the acceptance criteria is a separate change, filed on 2026-11-29 as improvement #87 for the owner's decision.
 
 ### 24. Three `howlplane work` operator-view defects found dogfooding
 
@@ -503,7 +506,7 @@ Review roles deliberately hold only `Read`, `Glob` and `Grep` (`tests/test_provi
 
 The same session showed the implementer side (`OBJ1-CLAUDE`): Claude made the edit, then was refused `cat ... ; ls; cat AGENTS.md` and `howlplane tia record ...`, which HowlPlane's own implementation prompt tells every worker to run ("The task cannot complete without a valid Test Impact Assessment"). Fixed by granting mutating roles `Bash(howlplane tia record:*)` (`HOWLPLANE_EVIDENCE_SPECIFIERS`) and naming the held shell commands in Claude's prompt; an implementer that is refused still fails closed. Tests: `test_mutating_roles_may_run_the_tia_command_their_prompt_requires`, `test_an_implementer_is_told_exactly_which_shell_commands_it_holds`. Failover from a pinned `--agent` also dropped the healthy workers without a reason; they are now reported as `EXPLICIT_AGENT_REQUESTED` (`tests/test_ai_resource_pool.py::test_pinned_failover_names_the_workers_it_did_not_offer`).
 
-**Bench lifetime resolved 2026-11-08** (HP-SELF-25, the first task HowlPlane ran on itself: Codex implemented, then independent review, then the owner approved). A role exclusion now expires after `role_exclusion_cooldown_seconds` (24 hours by default). Each exclusion's start time is stored in `role_exclusion_set_at`, and the `role_exclusions` reason mapping is unchanged. Expiry only offers the role again under the existing permission gates. A success clears the role, and a success in any review role also clears the umbrella `review` exclusion. Older capacity files fall back to `last_failure_at`. A missing, future or unparseable timestamp counts as expired. A failure in another role never refreshes an existing exclusion. Tests are in `tests/test_ai_resource_pool.py`. Open LOW follow-ups:
+**Bench lifetime resolved 2026-11-08** (HP-SELF-25, the first task HowlPlane ran on itself: Codex implemented, then independent review, then the owner approved). A role exclusion now expires after `role_exclusion_cooldown_seconds` (24 hours by default). Each exclusion's start time is stored in `role_exclusion_set_at`, and the `role_exclusions` reason mapping is unchanged. Expiry only offers the role again under the existing permission gates. A success clears the role, and a success in any review role also clears the umbrella `review` exclusion. Older capacity files fall back to `last_failure_at`. A missing, future or unparseable timestamp counts as expired. A failure in another role never refreshes an existing exclusion. Tests are in `tests/test_ai_resource_pool.py`. Its LOW follow-ups, all worked on 2026-11-29 as #42:
 - The cooldown boundary (`<` against `<=`) is untested.
 - The umbrella-clear test does not go through a real failure followed by a success.
 - A success with `role=None` is not covered.
@@ -517,14 +520,12 @@ Smaller note from the same run: `status` reports "5 workers available" while the
 
 **Fixed** 2026-11-13 (PR #212, HP-SELF-26D, after 26, 26B and 26C). `howlplane reject` now lists the changes the rejected task left in the working tree, taken from its recorded baseline, and prints the commands that discard exactly those paths (`git -C <repo> --literal-pathspecs restore --staged --worktree -- ...` and `clean -f` or `-fd` for untracked paths). The commands are printed, never run, and nothing is deleted. `--json` keeps its existing output byte for byte and adds a trailing `leftover_changes` object with `determined`. A missing, corrupt or empty baseline, or a failing `git status`, says the changes could not be determined; any failure in the listing leaves the exit code and the recorded rejection untouched.
 
-Open follow-ups from the self-review (independent review was unavailable):
+Follow-ups from the self-review (independent review was unavailable), all worked on 2026-11-29 as #42:
 - a `baseline.json` that is not valid UTF-8 reports "could not be listed" instead of "could not be determined";
 - the `git_status_fails` test corrupts `.git/index` and relies on reject surviving that;
 - the listing helper imports two private `git_baseline` helpers.
 
-The `status` note in this issue (it counts installed CLIs rather than workers the pool would route to) is still open.
-
-The `status` worker-count note moved to #35 on 2026-11-27, so this row is Done.
+The `status` note in this issue (it counts installed CLIs rather than workers the pool would route to) moved to #35 on 2026-11-27 and was fixed there, so this row is Done.
 
 ### 27. `howlplane work` routes review to AGY, which `orchestrate` skips because AGY's review mode is not read-only
 
@@ -572,7 +573,7 @@ Needs:
 
 **Resolved 2026-11-11** (HP-SELF-29C). The branch now records a `PendingEscalation` and leaves the review loop, so Stage 6 runs the plan before the task parks. A pass parks with the real `verification_status`, a `verification <step>: <status>` line per step, and the reviewers' findings kept in the packet. A failure fails the task with `... Independent review was also unavailable.` and is not parked. The park reason now states the true cause instead of the `Max remediation cycles exceeded` prefix. Tests in `tests/test_closed_loop_orchestrator.py`: `test_unavailable_review_with_passing_verification_parks_with_the_result`, `test_unavailable_review_with_failing_verification_fails_instead_of_parking`, `test_remediation_limit_park_reason_is_unchanged`; the existing `tests/test_provider_lifecycle_defects.py::test_orchestrator_stage5_parks_when_independent_review_unavailable` still passes unchanged.
 
-  **Follow-ups left by the reviewers of HP-SELF-29C** (test strength, not defects):
+  **Follow-ups left by the reviewers of HP-SELF-29C** (test strength, not defects), all worked on 2026-11-29 as #42:
   - `test_remediation_limit_park_reason_is_unchanged` is a characterization test and also passes on the old code.
   - The packet checks use substrings (the trigger names) rather than exact text.
   - The finding filter (`false_positive`, `out_of_scope`) and the no-reviewer variant (empty `all_findings`) are not exercised, nor is the timeout-candidate rollback combined with a pending escalation.
@@ -683,7 +684,7 @@ Still needs (part 2, HP-SELF-31B):
 Also found in that run:
 - `howlplane resume` on a FAILED task reports `INTERNAL_ERROR` ("likely a HowlPlane bug") instead of a clean refusal that names the re-run command. Fixed 2026-11-29 as #40.
 - A timed-out `work --json` result carries `exit_code: -1`, which the shell sees as 255, outside the documented 0 to 3 exit codes. Fixed 2026-11-29 as #39.
-- Task constraints such as "run only this test file" are prompt text only. Nothing checks them against the commands the agent is granted, so a contradiction is not reported before the run.
+- Task constraints such as "run only this test file" are prompt text only. Nothing checks them against the commands the agent is granted, so a contradiction is not reported before the run. Filed on 2026-11-29 as improvement #88.
 
 ### 33. A refused shell command ends the whole worker attempt and discards its finished work
 
@@ -732,7 +733,7 @@ Also found in that run:
 - `resume --json` builds `work_result.verification` and `reviews` from the run directory's records. A duration is null when the records do not hold it; a corrupt `verification_result.json` reports `unreadable` with the reason, a missing one `none`; unrecorded findings are never shown as a pass.
 - A bad `--task-class` is refused as a usage error that lists the allowed values, in `main()` and in `cmd_work`, before any pin, repository access or run directory.
 
-Open follow-ups from the self-review (independent review was unavailable):
+Follow-ups from the self-review (independent review was unavailable), all worked on 2026-11-29 as #42:
 - the fixture has one implementation attempt, so choosing the wrong attempt would go unnoticed;
 - unrecorded findings are untested for a failed reviewer and for the dict-form findings file;
 - null run duration and some `unreadable` edge cases are not all covered;
@@ -846,3 +847,58 @@ One existing test changed with the behavior. `tests/test_self_host_isolation.py:
   * a new test reads every whole `howlplane ...` command in the TUI sources and parses it with HowlPlane's own parser. A command written to be followed by a task id gets one appended before parsing. A suggestion the CLI refuses therefore fails the suite.
 
   The old source fails the new test.
+
+### 42. Test-strength follow-ups left in #25, #26, #29 and #34
+
+**Filed** 2026-11-29. The self-reviews of #25, #26, #29 and #34 listed follow-ups in their detail sections, where the table never showed them. Each was checked against the code before it was worked.
+
+**Defects found and fixed:**
+* **#26: a corrupt baseline was reported as a failed listing.**
+  * `baseline.json` was read outside the error handling. A file that is not UTF-8 made `reject` print "The leftover changes could not be listed", the outer guard's text, instead of "could not be determined", the text for a corrupt baseline.
+  * The read moved inside the handling. A baseline that is a directory still reaches the guard, as its test pins.
+* **#34: `resume --json` skipped an unreadable attempt record.**
+  * The reader dropped an attempt record it could not read. With the last record unreadable, `provider_execution` named the earlier, failed attempt with `attempts: 1`, and `duration_seconds` was a total that left that attempt out.
+  * The record now stays in place as unknown:
+    * a run duration that depends on it is null;
+    * the last attempt's fields are null when its record is the unreadable one;
+    * `attempts` counts every record.
+* **#25: an unrelated failure could revive an expired role exclusion.**
+  * `record_result` backfilled the clock of any exclusion that had none with the last failure time. An exclusion without a clock already counts as expired, and a stored one gets its clock when it is loaded. So with a recent failure on record, an unrelated failure gave the expired exclusion a fresh clock and benched the role again.
+  * No production path makes such a state, so this was dead code with one wrong effect. It was removed, and `test_runtime_legacy_exclusion_not_refreshed` gains the recent-failure case. That case fails with the old backfill.
+
+**Tested:**
+* **#25:**
+  * the cooldown boundary: an exclusion ends exactly when its cooldown has elapsed, checked against a frozen clock at 59.999, 60 and 60.001 seconds;
+  * a review success after a real refusal clears the umbrella `review` exclusion but not the refused role;
+  * a success with no role clears nothing.
+* **#29:**
+  * `PendingEscalation.kind` now accepts only its two kinds (`PENDING_ESCALATION_KINDS`), so a misspelt kind is refused when the escalation is built instead of quietly taking the other branch;
+  * a reviewer cannot dismiss its own finding: the parser records every reviewer finding as open, whatever `status` or `resolution_reason` the reviewer wrote.
+* **#34:**
+  * the resume fixture has an earlier failed attempt, so choosing the wrong attempt now fails the main test;
+  * a failed reviewer with no findings file;
+  * a findings file in `{findings: [...]}` form;
+  * a missing implementation duration;
+  * an unreadable earlier or last attempt record;
+  * a live `work --json` run whose falsifier reports a low finding before a high one reports `high`.
+
+**Closed with their reason:**
+* **#25, the redundant backfill:** removed, as above.
+* **#26, `git_status_fails` corrupts `.git/index`:** kept. It uses a really broken repository, and `reject` surviving that is behavior worth pinning.
+* **#26, private `git_baseline` helpers:** kept. Both are stable, and renaming them would touch every caller for no change in behavior.
+* **#29, the characterization test:** kept on purpose. It guards the remediation-limit path that #29 had to leave unchanged, so it is meant to pass before and after.
+* **#29, substring checks of the packet:** kept. The steps and the verification status are checked as whole lines. The trigger names are matched inside the packet text, which is where they appear.
+* **#29, the finding filter and the no-reviewer variant:**
+  * The no-reviewer variants were added in #31 part 2 (a clean review and a failed review).
+  * The `false_positive` and `out_of_scope` filters cannot be reached from a live review, since the parser never reports a dismissed finding (now pinned). The `deferrable_follow_ups` unit tests cover them.
+* **#29, a timed-out candidate with a pending escalation:** not combined. The rollback runs after the escalation's message is built and does not depend on it. `test_broken_timeout_candidate_is_rejected_and_rolled_back` covers the rollback, and `test_unavailable_review_with_failing_verification_fails_instead_of_parking` covers the message.
+* **#34, the single-caller `_work_result_fields`:** kept, because it holds the document's field list in one place. The duration list that mixed implementation and remediation is now named `worker_durations`, with a comment saying which part `provider_execution` reads.
+
+**Mutation checks:**
+* changing the cooldown test to `<=` fails the boundary test;
+* removing the umbrella clear fails 4 tests;
+* a role-less success that clears every exclusion fails 1;
+* the old baseline read fails 1;
+* the old attempt reader fails 2;
+* the old backfill fails 1;
+* honoring a reviewer's own status fails 2.

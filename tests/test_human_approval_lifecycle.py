@@ -460,6 +460,8 @@ def _reject_scenario(tmp_path: Path, capsys, pre, ops, baseline, as_json: bool) 
         baseline_file.mkdir()
     elif baseline is None:
         baseline_file.write_text(json.dumps(capture_baseline(repo).to_dict()), encoding="utf-8")
+    elif isinstance(baseline, bytes):
+        baseline_file.write_bytes(baseline)
     elif baseline != "missing":
         baseline_file.write_text(baseline, encoding="utf-8")
     pre_task = _tree_state(repo)
@@ -521,6 +523,7 @@ _LEFTOVER_CASES = pytest.mark.parametrize("pre, ops, baseline, tail, leftover", 
     pytest.param([], [_MOD], "missing", _UNDETERMINED, None, id="baseline_missing"),
     pytest.param([], [_MOD], "{not json", _UNDETERMINED, None, id="baseline_corrupt"),
     pytest.param([], [_MOD], "", _UNDETERMINED, None, id="baseline_empty"),
+    pytest.param([], [_MOD], b'{"head": "\xff\xfe"}', _UNDETERMINED, None, id="baseline_not_utf8"),
     pytest.param([], [_MOD, ("corrupt_index",)], None, _UNDETERMINED, None, id="git_status_fails"),
     pytest.param([], [_MOD], "dir", _NOT_LISTED, None, id="listing_fails_baseline_is_a_directory"),
 ])

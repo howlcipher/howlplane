@@ -750,6 +750,14 @@ def test_remediation_limit_park_reason_is_unchanged(tmp_path):
     assert _UNAVAILABLE not in task_yaml
 
 
+@pytest.mark.parametrize("kind", ["remediation-limit", "independent_review", ""])
+def test_a_pending_escalation_of_an_unknown_kind_cannot_be_built(kind):
+    from howlplane.control_plane.orchestrator import PENDING_ESCALATION_KINDS, PendingEscalation
+    assert PENDING_ESCALATION_KINDS == {"independent_review_unavailable", "remediation_limit"}
+    with pytest.raises(ValueError, match="unknown pending escalation kind"):
+        PendingEscalation(kind=kind, message="m", park_reason="r", packet=None)
+
+
 def _cycle(*findings, status="has_findings", non_independent=()):
     from howlplane.control_plane.reconciliation import ReviewReconciler
     from howlplane.control_plane.review_runner import ReviewCycleResult
