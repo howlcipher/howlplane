@@ -6,6 +6,7 @@ Specialized independent reviewer roles and prompt definitions.
 Designed to challenge assumptions, falsify correctness, and identify subtle defects.
 """
 
+import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 from howlplane.control_plane.task_spec import TaskSpec
@@ -192,12 +193,27 @@ def list_reviewer_roles() -> List[ReviewerRole]:
     return list(REVIEWER_ROLES.values())
 
 
-def build_skill_context(task: TaskSpec) -> Optional[str]:
-    """Constructs relevant domain guidance based on task required skills."""
+def diff_touches_howl(diff_content: str) -> bool:
+    """True when a unified diff changes a `.howl` file: a file header names one on either side."""
+    return any(
+        line.startswith(("diff --git ", "--- ", "+++ ")) and re.search(r'\.howl"?(?:\s|$)', line)
+        for line in diff_content.splitlines()
+    )
+
+
+def build_skill_context(task: TaskSpec, diff_content: Optional[str] = None) -> Optional[str]:
+    """Constructs relevant domain guidance based on task required skills.
+
+    The HowlFrame rules are about `.howl` source. A repository holding any
+    `.howl` file gives every task the skill, so a review gets those rules only
+    when its diff changes a `.howl` file, or when there is no diff yet: a pure
+    Python change was being reviewed against HowlFrame rules (issues.md #30).
+    """
     parts: List[str] = []
     if task.required_skills:
         parts.append(f"Required Skills: {', '.join(task.required_skills)}")
-    if "howlframe-app-development" in (task.required_skills or []) or "howlframe" in (task.required_skills or []):
+    howlframe = "howlframe-app-development" in (task.required_skills or []) or "howlframe" in (task.required_skills or [])
+    if howlframe and (diff_content is None or diff_touches_howl(diff_content)):
         parts.append(
             "HowlFrame Application Rules & Invariants:\n"
             "- Exactly one root form (`http_server`, `web_app`, `cli_app`, or `module`) per `.howl` file.\n"
