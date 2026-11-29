@@ -35,6 +35,7 @@ Pending bugs carry the same diminishing-returns score defined in `improvements.m
 | 40 | [A refused `resume`, `approve` or `cancel` is reported as `INTERNAL_ERROR`](#40-a-refused-resume-approve-or-cancel-is-reported-as-internal_error) | Done (2026-11-29) | — | — | — | Left open in #32. Resuming a failed task said "likely a HowlPlane bug" and saved a traceback. **Done 2026-11-29:** these refusals have their own codes and save nothing. |
 | 41 | [The TUI tells the operator to run `howlplane status <task>`, which `status` refuses](#41-the-tui-tells-the-operator-to-run-howlplane-status-task-which-status-refuses) | Done (2026-11-29) | — | — | — | Found 2026-11-29 while fixing #40. After a cancelled run or an unreadable reply, the suggested command failed with "unrecognized arguments". **Done 2026-11-29:** the TUI names `howlplane status --verbose`, and a test parses every command it suggests. |
 | 42 | [Test-strength follow-ups left in #25, #26, #29 and #34](#42-test-strength-follow-ups-left-in-25-26-29-and-34) | Done (2026-11-29) | — | — | — | Their self-reviews left 16 open items in the detail sections of Done bugs, outside the table. **Done 2026-11-29:** each one is tested, fixed or closed with its reason. Working them found three defects, all fixed: a misreported baseline, a resume document that skipped an unreadable attempt, and a clock that revived an expired exclusion. |
+| 43 | [The snapshot reader named a shallow clone's boundary commit as the snapshot's tip](#43-the-snapshot-reader-named-a-shallow-clones-boundary-commit-as-the-snapshots-tip) | Done (2026-11-29) | — | — | — | Found 2026-11-29 while recording the remote evidence for improvements #70 and #72. In a shallow clone of `main`, `factory snapshot` reported `cafca95`, where the clone's history starts, instead of `6276da3`, the commit that published the snapshot. Board shows that tip as its proof of reading the Git tip. **Done 2026-11-29:** where shallow history may hide the real commit, the tip is null, as the reader's own contract already said for missing history. |
 | 25 | [A shell-less Claude reviewer that asked to run tests had its whole verdict discarded, and was then benched from review for good](#25-a-shell-less-claude-reviewer-that-asked-to-run-tests-had-its-whole-verdict-discarded-and-was-then-benched-from-review-for-good) | Done (2026-11-08) | 4.0 (8×1.0÷2) | Opus 5.5 | Gemini 3.8 Flash | Claude had failed 57 reviews in a row since 2026-10-25, so with Devin and Cursor off only Codex and agy could review. |
 | 24 | [Three `howlplane work` operator-view defects found dogfooding](#24-three-howlplane-work-operator-view-defects-found-dogfooding) | Done (2026-11-07) | 2.0 (4×1.0÷2) | Opus 5.5 | Gemini 3.8 Flash | Each one broke the basic single-task path for a first-time operator: a crash on `--agent`, a READY status over a pending gate, and a clean reviewer shown as not run. |
 | 23 | [One LOW finding left after the remediation limit escalates to the owner before verification runs](#23-one-low-finding-left-after-the-remediation-limit-escalates-to-the-owner-before-verification-runs) | Done | 2.0 (4×1.0÷2) | Opus 5.5 | Gemini 3.8 Flash | Owner approved 2026-11-07: verify before escalating, LOW leftovers become follow-ups. MEDIUM-and-above still escalates. |
@@ -902,3 +903,34 @@ One existing test changed with the behavior. `tests/test_self_host_isolation.py:
 * the old attempt reader fails 2;
 * the old backfill fails 1;
 * honoring a reviewer's own status fails 2.
+
+### 43. The snapshot reader named a shallow clone's boundary commit as the snapshot's tip
+
+**Found** 2026-11-29, while recording the remote evidence for improvements.md #70 and #72 from a cloud session's clone of `main` at `3f671d1` (`documentation/journals/2026-11-29_remote_snapshot_dogfood.md`).
+
+**Evidence.**
+* The clone was shallow, and its history started at `cafca95`, a merge from 2026-10-07. `howlplane factory snapshot --json` reported `tip_sha` `cafca95...`.
+* After `git fetch --unshallow`, the same command reported `6276da3d`, the 2026-09-29 commit "chore(factory): publish HOWL-011 remote-snapshot (#125)" that `factory/REMOTE_OBSERVATION.md` names. The file is byte-identical at that commit and at HEAD.
+
+**Root cause.**
+* `status_publish._git_identity` took the tip from `git log -1 -- <path>`. A commit where shallow history stops has no parents in the clone, so `git log` sees it add every file.
+* Board shows `tip_sha` to prove it is projecting the Git tip. This session's clone was shallow, and `actions/checkout` fetches one commit by default, so readers in such checkouts showed a wrong proof.
+* The function's docstring already said the tip is None "when Git or history is unavailable".
+
+**Fix.**
+* When the clone is shallow and the commit `git log` finds is one where its history stops, `tip_sha` is null.
+  * That includes a boundary commit that did change the file, because the clone cannot show that it did.
+  * A shallow clone deep enough to hold the commit before it still reports the real tip.
+* When the clone is shallow and its list of boundary commits cannot be read, the tip is null too.
+* `howlplane factory snapshot` without `--json` prints "Tip: unknown" and names `git fetch --unshallow`.
+* `head_sha`, the freshness rule and the snapshot document are unchanged.
+
+**Tests** (`tests/test_factory_remote_status.py`):
+* real clones of a five-commit history, at full depth and at depths 4 to 1;
+* an unreadable boundary list;
+* the plain output.
+
+**Mutation checks:**
+* removing the check fails 5 tests;
+* trusting an unreadable boundary list fails 1;
+* never treating a clone as shallow fails 5.

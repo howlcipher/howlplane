@@ -59,6 +59,9 @@ def cmd_factory_snapshot(args: argparse.Namespace) -> int:
             print(f"State: {result['snapshot'].get('state')}")
             if result["tip_sha"]:
                 print(f"Tip: {result['tip_sha'][:12]} ({result['path']})")
+            elif result["path"]:
+                print(f"Tip: unknown, this clone's history does not show when {result['path']} last changed"
+                      " (a shallow clone needs `git fetch --unshallow`)")
             if result["freshness"] == status_publish.STALE:
                 print("Stale: the Factory host has not published recently. Do not assume it is running.")
     return 0 if result["freshness"] == status_publish.FRESH else 1
