@@ -103,8 +103,11 @@ def _follow_ups(run_dir: Optional[Path]) -> List[Dict[str, Any]]:
         items = (yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get("follow_ups") or []
     except Exception:
         return []
-    keys = ("id", "severity", "title", "reviewer_role", "location", "suggested_fix")
-    return [{k: item.get(k) for k in keys} for item in items if isinstance(item, dict)]
+    keys = ("id", "severity", "title", "reviewer_role", "location", "suggested_fix", "criterion")
+    # Entries written before improvements.md #87 carry no reason; they were LOW
+    # findings left at the remediation limit.
+    return [{**{k: item.get(k) for k in keys}, "reason": item.get("follow_up_reason") or "low_at_remediation_limit"}
+            for item in items if isinstance(item, dict)]
 
 
 def next_action(task_id: str, final_state: str, run_dir: Optional[Path]) -> Dict[str, Any]:

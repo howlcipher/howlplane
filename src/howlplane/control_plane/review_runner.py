@@ -323,6 +323,48 @@ class SingleReviewResult:
         }
 
 
+# Keep remediation to the acceptance criteria (improvements.md #87). A finding
+# the reviewer says concerns none of the criteria is recorded as a follow-up
+# instead of driving remediation, unless it is BLOCKER or HIGH, or about
+# security or a regression the change introduced: those are always fixed.
+SCOPE_FOLLOW_UP_SEVERITIES = frozenset({"medium", "low", "informational"})
+SECURITY_CATEGORIES = frozenset({"security", "vuln", "auth"})
+REGRESSION_CATEGORIES = frozenset({"regression", "breaking_change"})
+ALWAYS_REMEDIATED_ROLES = frozenset({"security-reviewer", "regression-reviewer"})
+# Reconciliation moves an open finding to likely or confirmed in place, and the
+# per-role files a resume reloads carry those statuses.
+REMEDIABLE_FINDING_STATUSES = frozenset({"open", "likely", "confirmed"})
+_CRITERION = re.compile(r"(?:ac)?\s*0*([1-9][0-9]*)", re.IGNORECASE)
+
+
+def normalize_criterion(raw: Any) -> Optional[str]:
+    """A reviewer's ``criterion`` answer as "AC<n>" or "none", or None without a usable one.
+
+    YAML turns ``no`` and ``false`` into booleans and ``null`` or an empty
+    value into None; none of those is an answer, so none of them can place a
+    finding outside the criteria.
+    """
+    if isinstance(raw, bool) or not isinstance(raw, (str, int)):
+        return None
+    text = str(raw).strip()
+    if text.lower() == "none":
+        return "none"
+    match = _CRITERION.fullmatch(text)
+    return f"AC{int(match.group(1))}" if match else None
+
+
+def is_outside_acceptance_criteria(finding: ReviewFinding, task: TaskSpec) -> bool:
+    """Whether a finding is recorded as a follow-up instead of driving remediation."""
+    return (
+        bool(task.acceptance_criteria)
+        and finding.criterion == "none"
+        and finding.severity in SCOPE_FOLLOW_UP_SEVERITIES
+        and finding.status in REMEDIABLE_FINDING_STATUSES
+        and finding.reviewer_role not in ALWAYS_REMEDIATED_ROLES
+        and (finding.category or "").lower() not in SECURITY_CATEGORIES | REGRESSION_CATEGORIES
+    )
+
+
 @dataclass
 class ReviewCycleResult:
     """Consolidated result of a complete review cycle across multiple reviewers."""
@@ -340,10 +382,22 @@ class ReviewCycleResult:
     reviewing_provider_families: Dict[str, str] = field(default_factory=dict)
     independent_review_required: bool = True
     independent_review_satisfied: bool = True
+    # Findings outside the acceptance criteria, recorded as follow-ups instead
+    # of driving remediation (improvements.md #87). They stay in all_findings.
+    scope_follow_ups: List[ReviewFinding] = field(default_factory=list)
     timestamp: str = field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
     schema: str = REVIEW_RUN_SCHEMA_VERSION
+
+    @property
+    def remediation_findings(self) -> List[ReviewFinding]:
+        """Every finding that drives remediation: all of them but the follow-ups.
+
+        Compared by identity, not by id, because reviewers reuse ids such as F001.
+        """
+        held = {id(f) for f in self.scope_follow_ups}
+        return [f for f in self.all_findings if id(f) not in held]
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -357,6 +411,7 @@ class ReviewCycleResult:
             "independent_review_satisfied": self.independent_review_satisfied,
             "reviewer_results": {k: v.to_dict() for k, v in self.reviewer_results.items()},
             "all_findings": [f.to_dict() for f in self.all_findings],
+            "scope_follow_ups": [f.to_dict() for f in self.scope_follow_ups],
             "reconciliation": self.reconciliation.to_dict() if self.reconciliation else None,
             "timestamp": self.timestamp,
             "schema": self.schema,
@@ -476,9 +531,11 @@ def parse_and_validate_findings(
 
         f_id = str(item.get("id") or f"F{idx:03d}")
         title = str(item.get("title") or f"Issue found by {reviewer_role}")
-        severity = str(item.get("severity") or "medium").lower().strip()
-        if severity not in VALID_SEVERITIES:
-            severity = "medium"
+        written_severity = str(item.get("severity") or "").lower().strip()
+        severity = written_severity if written_severity in VALID_SEVERITIES else "medium"
+        # A criterion answer counts only beside a severity the reviewer actually
+        # gave: a missing or unknown one defaults to medium (improvements.md #87).
+        criterion = normalize_criterion(item.get("criterion")) if written_severity in VALID_SEVERITIES else None
 
         category = str(item.get("category") or "correctness").lower().strip()
         description = str(item.get("description") or item.get("claim") or title)
@@ -501,6 +558,7 @@ def parse_and_validate_findings(
             evidence=evidence,
             suggested_fix=suggested_fix,
             status="open",
+            criterion=criterion,
         )
         validated_findings.append(finding)
 
@@ -1208,13 +1266,18 @@ class ReviewRunner:
         # never ran/parsed successfully must never be silently indistinguishable
         # from "ran cleanly, found nothing" -- has_failure alone must gate here,
         # independent of whether any findings exist to reconcile.
+        # Findings outside the acceptance criteria become follow-ups and do not
+        # call for remediation on their own (improvements.md #87). They are
+        # never BLOCKER or HIGH, so the unresolved counts are unaffected.
+        scope_follow_ups = [f for f in all_findings if is_outside_acceptance_criteria(f, task)]
+        held = {id(f) for f in scope_follow_ups}
         requires_remediation = False
         if has_failure:
             requires_remediation = True
         if reconciliation:
             if reconciliation.unresolved_blockers > 0 or reconciliation.unresolved_highs > 0:
                 requires_remediation = True
-            elif reconciliation.confirmed or reconciliation.likely:
+            elif any(id(f) not in held for f in reconciliation.confirmed + reconciliation.likely):
                 requires_remediation = True
 
         from howlplane.control_plane.agent_registry import AgentRegistry
@@ -1258,6 +1321,7 @@ class ReviewRunner:
             reviewing_provider_families=reviewing_provider_families,
             independent_review_required=preserve_indep,
             independent_review_satisfied=independent_review_satisfied,
+            scope_follow_ups=scope_follow_ups,
         )
 
     @classmethod
@@ -1280,11 +1344,11 @@ class ReviewRunner:
             if role:
                 selected.add(role)
 
-            if cat in ("security", "vuln", "auth"):
+            if cat in SECURITY_CATEGORIES:
                 selected.update(["security-reviewer", "correctness-reviewer", "test-falsifier"])
             elif cat in ("architecture", "coupling", "boundary"):
                 selected.update(["architecture-reviewer", "regression-reviewer", "correctness-reviewer"])
-            elif cat in ("regression", "breaking_change"):
+            elif cat in REGRESSION_CATEGORIES:
                 selected.update(["regression-reviewer", "correctness-reviewer"])
             elif cat in ("test_gap", "missing_test", "vacuous_test"):
                 selected.update(["test-falsifier", "correctness-reviewer"])

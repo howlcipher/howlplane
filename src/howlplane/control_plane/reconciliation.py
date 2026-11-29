@@ -53,6 +53,11 @@ class ReviewFinding(DataClassSerializationMixin):
     related_finding_ids: List[str] = field(default_factory=list)
     redundancy_status: str = "independent"  # "independent", "duplicate", "overlapping"
     resolution_reason: Optional[str] = None
+    # The acceptance criterion the reviewer says this finding concerns: "AC<n>",
+    # "none" for work the task did not ask for, or None when it gave no usable
+    # answer (improvements.md #87). Not validated here: a finding that fails
+    # validation is dropped when a resume reloads it.
+    criterion: Optional[str] = None
     schema: str = REVIEW_FINDING_SCHEMA_VERSION
 
     def __post_init__(self):
