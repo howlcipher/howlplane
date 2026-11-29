@@ -166,7 +166,8 @@ from the implementer. Routing records `review_diversity_achieved` truthfully. A
 same-provider/model request is not described as independent, and unavailable
 diversity does not weaken required review.
 When `howlplane work` cannot get independent review, it still remediates
-the concrete findings that the available reviewers raised, within the usual
+the concrete findings that the available reviewers raised (those inside the
+acceptance criteria; the rest become follow-ups, improvements.md #87), within the usual
 remediation cycle limit, and has those reviewers review each remediation
 again. Only then does the task park as independent review unavailable. It
 parks after deterministic verification, and the decision packet carries the

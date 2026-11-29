@@ -370,21 +370,73 @@ def deferrable_follow_ups(cycle_res: "ReviewCycleResult") -> Optional[List[Revie
         or reconciliation.requires_human_judgment
     ):
         return None
-    dismissed = {f.id for f in reconciliation.false_positives + reconciliation.out_of_scope}
-    standing = [f for f in reconciliation.findings if f.id not in dismissed]
+    # By identity: reviewers reuse ids such as F001, so matching ids would also
+    # set aside another reviewer's finding. Findings outside the acceptance
+    # criteria are already follow-ups (improvements.md #87).
+    set_aside = {id(f) for f in reconciliation.false_positives + reconciliation.out_of_scope}
+    set_aside |= {id(f) for f in getattr(cycle_res, "scope_follow_ups", None) or []}
+    standing = [f for f in reconciliation.findings if id(f) not in set_aside]
     if not standing or any(f.severity not in FOLLOW_UP_SEVERITIES for f in standing):
         return None
     return standing
 
 
-def _follow_up_lines(findings: List[ReviewFinding]) -> List[str]:
+FOLLOW_UP_OUTSIDE_CRITERIA = "outside_acceptance_criteria"
+FOLLOW_UP_LOW_AT_LIMIT = "low_at_remediation_limit"
+FOLLOW_UP_REASON_TEXT = {
+    FOLLOW_UP_OUTSIDE_CRITERIA: "outside the acceptance criteria",
+    FOLLOW_UP_LOW_AT_LIMIT: "left open at the remediation limit",
+}
+
+
+@dataclass
+class FollowUp:
+    """A finding recorded for a later task instead of being fixed in this one."""
+
+    finding: ReviewFinding
+    reason: str
+    cycle: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {**self.finding.to_dict(), "follow_up_reason": self.reason, "follow_up_cycle": self.cycle}
+
+
+def _follow_up_key(entry: Dict[str, Any]) -> tuple:
+    # Entries written before improvements.md #87 carry no reason; they were LOW
+    # findings left at the remediation limit.
+    return (entry.get("reviewer_role"), entry.get("id"), entry.get("title"),
+            entry.get("follow_up_reason") or FOLLOW_UP_LOW_AT_LIMIT)
+
+
+def _follow_up_lines(entries: List[Dict[str, Any]]) -> List[str]:
     lines = []
-    for f in findings:
-        where = f" at `{f.location}`" if f.location else ""
-        lines.append(f"- [{f.severity.upper()}] {f.title} ({f.reviewer_role}){where}")
-        if f.suggested_fix:
-            lines.append(f"  - Suggested fix: {f.suggested_fix}")
+    for e in entries:
+        reason = FOLLOW_UP_REASON_TEXT.get(e.get("follow_up_reason") or FOLLOW_UP_LOW_AT_LIMIT, "")
+        where = f" at `{e['location']}`" if e.get("location") else ""
+        severity = str(e.get("severity") or "").upper()
+        lines.append(f"- [{severity}] {e.get('title')} ({e.get('reviewer_role')}){where}: {reason}")
+        if e.get("suggested_fix"):
+            lines.append(f"  - Suggested fix: {e['suggested_fix']}")
     return lines
+
+
+def _follow_up_evidence(entries: List[Dict[str, Any]]) -> List[str]:
+    """Decision packet lines for the follow-ups, so the owner sees them too."""
+    return [
+        f"Follow-up ({FOLLOW_UP_REASON_TEXT.get(e.get('follow_up_reason') or FOLLOW_UP_LOW_AT_LIMIT, '')}): "
+        f"[{str(e.get('severity') or '').upper()}] {e.get('title')} ({e.get('reviewer_role')})"
+        for e in entries
+    ]
+
+
+def _scope_follow_up_section(findings: List[ReviewFinding]) -> str:
+    """The reconciliation report's note that these findings do not drive remediation."""
+    if not findings:
+        return ""
+    lines = ["", "## Recorded as Follow-ups (Outside the Acceptance Criteria)",
+             "These findings are listed above as well. They do not drive remediation in this task."]
+    lines.extend(f"- **[{f.severity.upper()}] {f.id}**: {f.title} ({f.reviewer_role})" for f in findings)
+    return "\n".join(lines) + "\n"
 
 
 class VerificationPlanMissingError(RuntimeError):
@@ -778,24 +830,39 @@ class GovernedTaskOrchestrator:
         self,
         task_spec: TaskSpec,
         run_dir: Path,
-        findings: List[ReviewFinding],
-        remediation_count: int,
-    ) -> None:
-        """Persists LOW findings left at the remediation limit as follow-ups.
+        follow_ups: List[FollowUp],
+    ) -> List[Dict[str, Any]]:
+        """Adds follow-ups to follow_ups.yaml and .md; returns every follow-up of the run.
 
-        They are not dropped: they stay in findings.yaml and reconciliation,
-        and are written here and into the evidence ledger, so a later task can
-        pick them up. The task itself continues to the verification gate.
+        They are not dropped: they stay in findings.yaml and reconciliation, and
+        are written here and into the evidence ledger, so a later task can pick
+        them up. The files are merged with what is already on disk, so a finding
+        set aside in an earlier cycle, or before a resume, survives later
+        rewrites, and only new entries reach the ledger.
         """
-        (run_dir / "follow_ups.yaml").write_text(
-            yaml.dump({"follow_ups": [f.to_dict() for f in findings]}, sort_keys=False),
-            encoding="utf-8",
-        )
+        path = run_dir / "follow_ups.yaml"
+        entries: List[Dict[str, Any]] = []
+        if path.is_file():
+            try:
+                loaded = (yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get("follow_ups") or []
+            except Exception:
+                loaded = []
+            entries = [e for e in loaded if isinstance(e, dict)]
+        known = {_follow_up_key(e) for e in entries}
+        new: List[Dict[str, Any]] = []
+        for follow_up in follow_ups:
+            entry = follow_up.to_dict()
+            if _follow_up_key(entry) not in known:
+                known.add(_follow_up_key(entry))
+                new.append(entry)
+        if not new:
+            return entries
+        entries.extend(new)
+        path.write_text(yaml.dump({"follow_ups": entries}, sort_keys=False), encoding="utf-8")
         (run_dir / "follow_ups.md").write_text(
             "# Follow-ups\n\n"
-            f"Review left these LOW findings open after {remediation_count} remediation "
-            "cycles. They did not block the task; take them up separately.\n\n"
-            + "\n".join(_follow_up_lines(findings)) + "\n",
+            "Review raised these findings without them blocking the task; take them up separately.\n\n"
+            + "\n".join(_follow_up_lines(entries)) + "\n",
             encoding="utf-8",
         )
         self._record_event(
@@ -805,11 +872,13 @@ class GovernedTaskOrchestrator:
             artifact=str(run_dir / "follow_ups.md"),
             spec=task_spec,
             metadata={
-                "cycle": remediation_count,
-                "finding_ids": [f.id for f in findings],
-                "severities": sorted({f.severity for f in findings}),
+                "cycle": max(e["follow_up_cycle"] for e in new),
+                "finding_ids": [e.get("id") for e in new],
+                "severities": sorted({e.get("severity") for e in new}),
+                "reasons": sorted({e["follow_up_reason"] for e in new}),
             },
         )
+        return entries
 
     def _get_scratch_base_path(self) -> Path:
         """Determines the root directory for external provider scratch workspaces.
@@ -3308,8 +3377,9 @@ class GovernedTaskOrchestrator:
         current_reviewers = list(routing.recommended_reviewers)
         # Set when the remediation limit leaves findings the owner must judge.
         pending_escalation: Optional[PendingEscalation] = None
-        # LOW findings the limit left open, recorded rather than escalated.
-        follow_ups_recorded: List[ReviewFinding] = []
+        # Every follow-up the run recorded: LOW findings the limit left open, and
+        # findings outside the acceptance criteria (improvements.md #87).
+        follow_up_entries: List[Dict[str, Any]] = []
 
         def _make_parked_review_exit(park_msg: str) -> OrchestrationResult:
             return self._make_result(
@@ -3399,7 +3469,10 @@ class GovernedTaskOrchestrator:
             # remediated (HOWLFRAM-BUG-50). An empty cycle now says it is empty.
             if cycle_res.reconciliation:
                 (run_dir / "reconciliation.json").write_text(json.dumps(cycle_res.reconciliation.to_dict(), indent=2), encoding="utf-8")
-                (run_dir / "reconciliation_report.md").write_text(cycle_res.reconciliation.render_markdown(), encoding="utf-8")
+                (run_dir / "reconciliation_report.md").write_text(
+                    cycle_res.reconciliation.render_markdown() + _scope_follow_up_section(cycle_res.scope_follow_ups),
+                    encoding="utf-8",
+                )
             else:
                 (run_dir / "reconciliation.json").write_text(
                     json.dumps(
@@ -3419,6 +3492,13 @@ class GovernedTaskOrchestrator:
                     f"(cycle status: `{cycle_res.status}`).\n",
                     encoding="utf-8",
                 )
+
+            # Recorded every cycle: a role that raised only follow-ups is not
+            # re-run, so its follow-ups would otherwise be lost (improvements.md #87).
+            if cycle_res.scope_follow_ups:
+                follow_up_entries = self._record_follow_ups(task_spec, run_dir, [
+                    FollowUp(f, FOLLOW_UP_OUTSIDE_CRITERIA, cycle_idx) for f in cycle_res.scope_follow_ups
+                ])
 
             findings_summary = {
                 "total": len(cycle_res.all_findings),
@@ -3449,7 +3529,7 @@ class GovernedTaskOrchestrator:
                 and not self.config.custom_reviewer_fn
                 and not getattr(cycle_res, "independent_review_satisfied", True)
             )
-            open_findings = [f for f in cycle_res.all_findings if f.status not in ("false_positive", "out_of_scope")]
+            open_findings = [f for f in cycle_res.remediation_findings if f.status not in ("false_positive", "out_of_scope")]
             # Remediate, then park (issues.md #31, owner decision 2026-11-26).
             # Concrete findings from the reviewers that did run are still worth
             # fixing when no independent reviewer can confirm the result. So
@@ -3478,6 +3558,7 @@ class GovernedTaskOrchestrator:
                     )
                 # Findings the reviewers did raise stay in front of the owner.
                 evidence.extend(f"[{f.severity.upper()}] {f.title} ({f.reviewer_role})" for f in open_findings)
+                evidence.extend(_follow_up_evidence(follow_up_entries))
                 decision_pkt = HumanDecisionPacket(
                     task_id=task_spec.task_id,
                     objective=task_spec.objective,
@@ -3510,8 +3591,9 @@ class GovernedTaskOrchestrator:
             if remediation_count >= self.config.max_remediation_cycles:
                 follow_ups = deferrable_follow_ups(cycle_res)
                 if follow_ups is not None:
-                    self._record_follow_ups(task_spec, run_dir, follow_ups, remediation_count)
-                    follow_ups_recorded = follow_ups
+                    follow_up_entries = self._record_follow_ups(task_spec, run_dir, [
+                        FollowUp(f, FOLLOW_UP_LOW_AT_LIMIT, remediation_count) for f in follow_ups
+                    ])
                     break
                 err_msg = (
                     f"Remediation limit reached ({self.config.max_remediation_cycles} cycles) with "
@@ -3529,9 +3611,9 @@ class GovernedTaskOrchestrator:
                 # open by MEDIUM findings does not say "None recorded".
                 evidence = [
                     f"[{f.severity.upper()}] {f.title} ({f.reviewer_role})"
-                    for f in cycle_res.all_findings
+                    for f in cycle_res.remediation_findings
                     if f.status not in ("false_positive", "out_of_scope")
-                ]
+                ] + _follow_up_evidence(follow_up_entries)
                 if findings_summary["high"] > 0 or findings_summary["blocker"] > 0:
                     triggers.append("security_policy_exception")
                     risks.append("Unresolved reviewer findings may indicate defects or security vulnerabilities.")
@@ -3596,7 +3678,7 @@ class GovernedTaskOrchestrator:
 
             task_spec.transition_to(
                 "remediating",
-                f"Remediation cycle {remediation_count}: resolving {len(cycle_res.all_findings)} review findings",
+                f"Remediation cycle {remediation_count}: resolving {len(cycle_res.remediation_findings)} review findings",
             )
             task_spec.save_to_file(str(run_dir / "task.yaml"))
 
@@ -3607,7 +3689,7 @@ class GovernedTaskOrchestrator:
                 spec=task_spec,
                 metadata={
                     "cycle": remediation_count,
-                    "findings_count": len(cycle_res.all_findings),
+                    "findings_count": len(cycle_res.remediation_findings),
                     # True when this cycle runs before parking on missing
                     # independent review (issues.md #31).
                     "remediating_without_independent_review": independence_unavailable,
@@ -3627,10 +3709,12 @@ class GovernedTaskOrchestrator:
             remediation_timeout = None
             remediated_delta: Optional[RepositoryDelta] = None
             if not self.config.custom_remediation_fn:
-                rem_prompt = self._build_remediation_prompt(task_spec, current_delta.diff_content, cycle_res.all_findings)
+                rem_prompt = self._build_remediation_prompt(
+                    task_spec, current_delta.diff_content, cycle_res.remediation_findings
+                )
                 affected_files = set(current_delta.files_modified + current_delta.files_added)
                 remediation_timeout = compute_remediation_timeout(
-                    self.config, cycle_res.all_findings, affected_files
+                    self.config, cycle_res.remediation_findings, affected_files
                 )
             with progress.operation(
                 phase=TaskPhase.REMEDIATING,
@@ -3641,7 +3725,7 @@ class GovernedTaskOrchestrator:
                 deadline_seconds=remediation_timeout,
             ):
                 if self.config.custom_remediation_fn:
-                    self.config.custom_remediation_fn(task_spec, self.target_repo, cycle_res.all_findings)
+                    self.config.custom_remediation_fn(task_spec, self.target_repo, cycle_res.remediation_findings)
                 else:
                     self._record_event(
                         task_id=task_spec.task_id,
@@ -3651,7 +3735,7 @@ class GovernedTaskOrchestrator:
                         metadata={
                             "cycle": remediation_count,
                             "timeout_seconds": remediation_timeout,
-                            "findings_count": len(cycle_res.all_findings),
+                            "findings_count": len(cycle_res.remediation_findings),
                             "affected_files_count": len(affected_files),
                             "run_mode": self.config.run_mode,
                             "remediation_timeout_ceiling": (
@@ -3749,7 +3833,7 @@ class GovernedTaskOrchestrator:
                 self.config.failure_injection_hook("post_remediation", run_dir, task_spec)
 
             current_reviewers = ReviewRunner.determine_re_review_roles(
-                cycle_res.all_findings,
+                cycle_res.remediation_findings,
                 routing.recommended_reviewers,
             )
             task_spec.transition_to("reviewing", f"Re-review cycle {remediation_count + 1} for targeted roles: {current_reviewers}")
@@ -3913,6 +3997,9 @@ class GovernedTaskOrchestrator:
             task_spec.save_to_file(str(run_dir / "task.yaml"))
 
             if boundary_res.decision_packet:
+                boundary_res.decision_packet.evidence = (
+                    list(boundary_res.decision_packet.evidence or []) + _follow_up_evidence(follow_up_entries)
+                )
                 (run_dir / "decision_packet.md").write_text(boundary_res.decision_packet.render_markdown(), encoding="utf-8")
 
             self._record_human_boundary_events(
@@ -3985,7 +4072,7 @@ class GovernedTaskOrchestrator:
             verif_plan=verif_plan,
             remediation_count=remediation_count,
             hf_status=hf_audit_status,
-            follow_ups=follow_ups_recorded,
+            follow_ups=follow_up_entries,
         )
         (run_dir / "summary.md").write_text(summary_md, encoding="utf-8")
 
@@ -4307,7 +4394,7 @@ class GovernedTaskOrchestrator:
         verif_plan: VerificationPlan,
         remediation_count: int,
         hf_status: Optional[str],
-        follow_ups: Optional[List[ReviewFinding]] = None,
+        follow_ups: Optional[List[Dict[str, Any]]] = None,
     ) -> str:
         # One authoritative answer, not a per-line re-derivation. `actual_agent`
         # mirrors the effective implementer once implementation settles; the
@@ -4350,7 +4437,7 @@ class GovernedTaskOrchestrator:
             for role, res in sorted(last_cycle.reviewer_results.items()):
                 lines.append(f"  - `{role}`: {res.status} ({len(res.findings)} findings)")
         if follow_ups:
-            lines.extend(["", "## Follow-ups (LOW findings left at the remediation limit)"])
+            lines.extend(["", "## Follow-ups"])
             lines.extend(_follow_up_lines(follow_ups))
 
         lines.extend([

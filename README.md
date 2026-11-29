@@ -518,8 +518,10 @@ when there is no command:
 | `prepared` | dry run only: rerun with `--execute` |
 
 The document also carries `changes`, each reviewer's verdict in `reviews`,
-`verification` with every step, `follow_ups` (LOW findings left at the
-remediation limit) and `error`. `howlplane resume --json` prints the same
+`verification` with every step, `follow_ups` and `error`. A follow-up is a
+finding recorded instead of fixed in this task, with its `reason`: a LOW
+finding left at the remediation limit, or a finding the reviewer placed outside
+the task's acceptance criteria (its `criterion` is then `none`). `howlplane resume --json` prints the same
 document under `work_result`, alongside its existing output. Additive changes
 keep `v1`; removing or renaming a key needs `v2`.
 

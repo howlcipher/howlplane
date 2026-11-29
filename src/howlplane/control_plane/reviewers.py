@@ -31,7 +31,21 @@ class ReviewerRole:
         """
         Renders a standardized, non-leading review brief for this reviewer role.
         """
-        criteria_str = "\n".join(f"- {c}" for c in task.acceptance_criteria) or "None specified."
+        # Numbered, so a finding can name the criterion it concerns (improvements.md #87).
+        criteria_str = "\n".join(
+            f"AC{n}. {c}" for n, c in enumerate(task.acceptance_criteria, 1)
+        ) or "None specified."
+        criterion_line, criterion_note = "", ""
+        if task.acceptance_criteria:
+            criterion_line = (
+                '\n    criterion: "AC1" # the acceptance criterion this finding shows is not met,'
+                ' or "none" if fixing it is work the task did not ask for'
+            )
+            criterion_note = (
+                "\nA finding with `criterion: none` is still reported in full. Unless it is a blocker or high, "
+                "or about security or a regression, it is recorded as a follow-up for a later task instead of "
+                "being fixed in this one.\n"
+            )
         constraints_str = "\n".join(f"- {c}" for c in task.constraints) or "None specified."
         verif_str = "\n".join(f"- {v}" for v in task.verification_requirements) or "Standard project test suite."
         context_str = f"\n### Relevant Architecture & Context\n{context}\n" if context else ""
@@ -76,9 +90,9 @@ findings:
     claim: "Specific claim being made"
     location: "path/to/file.py:123"
     evidence: "Concrete snippet or proof demonstrating the failure"
-    suggested_fix: "Concrete remediating code"
+    suggested_fix: "Concrete remediating code"{criterion_line}
 ```
-"""
+{criterion_note}"""
         return brief
 
 

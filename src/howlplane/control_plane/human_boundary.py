@@ -1491,13 +1491,18 @@ class HumanLifecycleManager:
                     if not summary_file.is_file():
                         # "Verified" is read off the executed plan, never
                         # asserted because a human approved continuation.
+                        follow_ups_note = (
+                            "- **Follow-ups:** recorded in `follow_ups.md`\n"
+                            if (run_dir / "follow_ups.md").is_file() else ""
+                        )
                         summary_file.write_text(
                             f"# Governed Task Run Summary: `{task_id}`\n\n"
                             f"- **Objective:** {task_spec.objective}\n"
                             f"- **Final State:** `COMPLETE` "
                             f"(Human Approved; Deterministic Verification "
                             f"`{verif_status}`)\n"
-                            f"- **Approved At:** {decision.timestamp}\n",
+                            f"- **Approved At:** {decision.timestamp}\n"
+                            f"{follow_ups_note}",
                             encoding="utf-8",
                         )
 

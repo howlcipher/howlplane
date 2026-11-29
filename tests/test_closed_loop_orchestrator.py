@@ -602,15 +602,21 @@ findings:
 
 
 class _ScriptedReviewer(FakeAgentBackend):
-    """A reviewer whose successive answers are scripted; the last one repeats."""
+    """A reviewer whose successive answers are scripted; the last one repeats.
+
+    A dict answers per role instead, and a role it does not name reviews clean.
+    """
 
     def __init__(self, agent_id, answers):
         super().__init__(agent_id=agent_id)
-        self.answers = list(answers)
+        self.answers = dict(answers) if isinstance(answers, dict) else list(answers)
 
     def execute(self, task, cwd, role="implementation", **kwargs):
         result = super().execute(task, cwd, role=role, **kwargs)
-        result.stdout = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        if isinstance(self.answers, dict):
+            result.stdout = self.answers.get(role, "findings: []\n")
+        else:
+            result.stdout = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
         return result
 
 

@@ -40,7 +40,7 @@ Scores apply to Pending rows only; Done, Closed, and Merged rows show `—`.
 | # | Improvement | Status | Score (V×D÷E) | Claude model | Gemini model | ROI rationale |
 | --- | --- | --- | --- | --- | --- | --- |
 | 86 | [Verify HowlPlane against HowlFrame #320 and move the pin](#86-verify-howlplane-against-howlframe-320-and-move-the-pin) | Done (2026-11-27) | — | — | — | HowlFrame `main` moved to `8ec5315` (#320: persistent-vector VM lists, re-entrant backends, restored slopslint gate) after HowlPlane pinned `e64256e`. **Done 2026-11-27:** the check found a replay regression in #320, fixed upstream in howlframe#321; the pin is now that merge, `e8f3349`. |
-| 87 | [Keep remediation to the acceptance criteria](#87-keep-remediation-to-the-acceptance-criteria) | Pending (owner decision) | 0.8 (5×0.5÷3) | — | — | Left open in issues.md #23 (its third option). A MEDIUM finding outside the stated acceptance criteria still drives remediation, which pulled codex into scope creep in OBJ1-CODEX. It changes which findings an owner sees remediated, so it waits for the owner. Recommended: record such findings as follow-ups and show them in the decision packet, never drop them. |
+| 87 | [Keep remediation to the acceptance criteria](#87-keep-remediation-to-the-acceptance-criteria) | Done (2026-11-29) | — | — | — | Left open in issues.md #23 (its third option); the owner approved it on 2026-11-29. **Done 2026-11-29:** a finding the reviewer places outside the acceptance criteria becomes a follow-up unless it is blocker, high, security or regression; follow-ups reach every report and packet. |
 | 88 | [Check task constraints against the worker's grants before a run](#88-check-task-constraints-against-the-workers-grants-before-a-run) | Pending | 1.0 (4×0.75÷3) | — | — | Left open in issues.md #32. "Run only this test file" is prompt text; nothing checks it against the commands the worker holds, so a contradiction shows only as a refused command mid-run. Recommended: a deterministic pre-run warning for commands quoted in the constraints that no grant allows. |
 | 70 | [Host publish to E2E dogfood of the remote snapshot](#70-host-publish-to-e2e-dogfood-of-the-remote-snapshot) | Pending | 4.0 (8×1.0÷2) | Sonnet 5 | Gemini 3.7 Flash | Sequence 1 of 5. Owner on tallgeese commits the redacted snapshot; Board shows live status and Pending; one remote validate/format-check dry-run. Workers do not publish, take the lock, or start a campaign **2026-09-30:** the snapshot is already committed (6276da3, stopped campaign). Remaining steps are Owner-only: host provenance, Board evidence, one remote dry-run. |
 | 71 | [Lock the remote snapshot contract](#71-lock-the-remote-snapshot-contract) | Done (2026-09-30) | 2.0 (6×1.0÷3) | Sonnet 5 | Gemini 3.7 Flash | Sequence 2 of 5. Lock version, redaction, stale and SNAPSHOT_ABSENT, and tip SHA/path on howlplane.factory.status/v1, plus optional safe Board fields. Depends on 70 |
@@ -1013,6 +1013,21 @@ The engine was usable only by someone who knew the Factory: `factory start|statu
 * **Leave it.** Remediation cycles are bounded, and the owner sees everything at the limit.
 
 **Acceptance if chosen.** A MEDIUM finding outside the criteria is recorded as a follow-up and does not start a remediation cycle. BLOCKER and HIGH findings, and any finding tied to a criterion, still drive remediation. Tests cover both, plus the packet text.
+
+**Done 2026-11-29** (the owner chose the recommended option).
+* **The question.** The reviewer brief numbers the criteria (`AC1`, ...). It asks each finding for `criterion`: the criterion it shows is not met, or `none` when fixing it is work the task did not ask for. The parser keeps the answer only beside a severity the reviewer actually gave, and ignores YAML booleans, null and out-of-range values.
+* **The rule.** When the task has criteria, a medium, low or informational finding answered `none` becomes a follow-up.
+  * Exempt: findings from `security-reviewer` or `regression-reviewer`, and findings in the categories `security`, `vuln`, `auth` or `regression`. A regression the change introduces matches no criterion but is never optional.
+  * The rule is applied after reconciliation, which changes statuses in place. The split is by object identity, because reviewers reuse ids such as `F001`.
+  * The limit deferral of #23 had the same id bug, and now matches by identity too.
+* **Remediation.** The prompt, the time budget, the custom remediation hook, the re-review roles and the counts all use only the findings inside the criteria.
+* **Follow-ups.** They are recorded every cycle, merged with `follow_ups.yaml`, and logged once each as `findings_deferred_as_follow_ups`, with a reason. So one raised by a role that is not re-run, or before a resume, survives. They reach:
+  * `follow_ups.yaml` and `.md`;
+  * the reconciliation report;
+  * the run summary;
+  * `work --json` (`reason`, `criterion`);
+  * all three decision packets (unavailable independence, remediation limit, Stage 7).
+* **Tests:** `tests/test_remediation_scope.py`, 52 cases covering the parser, the brief, the rule, the deferral, the merge and the closed loop end to end. Mutation checks: matching by id, accepting only `open`, recording only when the loop stops, overwriting instead of merging, dropping the exemptions, the severity gate, or the Stage 7 lines each fail at least one test.
 
 ### 88. Check task constraints against the worker's grants before a run
 
