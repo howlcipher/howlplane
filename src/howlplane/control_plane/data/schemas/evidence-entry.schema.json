@@ -65,6 +65,8 @@
         "implementation_completed",
         "implementation_failed_with_partial_work",
         "implementation_refusals_recorded",
+        "constraint_command_not_granted",
+        "constraint_commands_unchecked",
         "implementation_failover",
         "implementation_recovered",
         "out_of_scope_edits_reverted",

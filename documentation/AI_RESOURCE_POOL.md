@@ -198,6 +198,19 @@ read-only Git commands, and `howlplane tia record`, which the implementation
 prompt requires before a task can complete. Claude's prompt names the exact
 shell commands it holds.
 
+Before each implementation attempt, `howlplane work` checks the commands the
+task's constraints and acceptance criteria tell the worker to run against that
+worker's execution profile (improvements.md #88). A command counts when it is
+quoted in backticks after "run", "execute" or "invoke", as in "Run only
+`pytest tests/test_auth.py`". Each one that no grant allows is reported as a
+`CONSTRAINT NOT GRANTED` progress line and a `constraint_command_not_granted`
+evidence entry.
+
+This is a warning only: the run goes ahead and no grant changes. A command with
+shell operators always counts as not granted. A worker with no execution
+profile (every CLI except Claude Code) is recorded as
+`constraint_commands_unchecked`.
+
 Review roles hold file tools only (Read, Glob, Grep) and are told so. A
 reviewer refused a command it was never granted keeps its answer, and the
 refused commands are recorded as `read_only_role_denials`; the review parser

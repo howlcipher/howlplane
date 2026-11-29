@@ -273,6 +273,15 @@ class TaskProgressTracker:
         with self._lock:
             self._emit_event("failover", " | ".join(parts[1:]))
 
+    def emit_constraint_not_granted(self, resource_id: str, command: str) -> None:
+        """Warns that the task says to run a command the worker holds no grant for (improvements.md #88)."""
+        from howlplane.control_plane.presentation.redact import redact_operator_text
+
+        detail = f"{resource_id} | {redact_operator_text(command)} is named in the task, but no grant allows it"
+        self._write_stream(f"[HowlPlane] CONSTRAINT NOT GRANTED | {detail}")
+        with self._lock:
+            self._emit_event("constraint_not_granted", detail)
+
     def emit_implementation_failed(
         self,
         resource_id: str,
