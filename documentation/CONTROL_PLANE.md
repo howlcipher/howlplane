@@ -216,6 +216,18 @@ Synthesizes findings across multiple reviewer roles:
 - **`requires_human_judgment`**: Security or policy disputes routed to human authority.
 - **`false_positive` / `out_of_scope`**: **Strict Rule:** Any dismissal of a `blocker` or `high` finding requires an explicit, non-empty `resolution_reason`. Silent dismissal is forbidden.
 
+**Remediation keeps to the acceptance criteria** (improvements.md #87).
+- **The question.** The reviewer brief numbers the task's criteria (`AC1`, `AC2`, ...). It asks each finding which criterion it shows is not met, or `none` when fixing it is work the task did not ask for.
+- **The rule.** A medium, low or informational finding answered `none` is recorded as a follow-up instead of driving remediation. These are always remediated, as before:
+  - blocker and high findings;
+  - anything from `security-reviewer` or `regression-reviewer`;
+  - anything in the categories `security`, `vuln`, `auth` or `regression`;
+  - a finding with no answer or an unusable one.
+
+  A task without criteria is unaffected.
+- **Nothing is dropped.** Follow-ups stay in the findings and the reconciliation report. They are written to `follow_ups.yaml` and `follow_ups.md` with their reason, and to the evidence ledger, the run summary and `work --json`. A task that parks lists them in its decision packet.
+- **No self-dismissal.** A reviewer still cannot dismiss its own finding: the parser records every finding it returns as `open`.
+
 ### 3.6 Deterministic Verification Plan (`VerificationPlan`)
 Separates review claims from verifiable command outcomes:
 - **Status lifecycle:** `claimed` → `tested` → `observed` → `verified` (or `failed`).
