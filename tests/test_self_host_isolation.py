@@ -694,10 +694,12 @@ def test_real_entry_runs_the_command_in_the_pinned_child(tmp_path):
     assert [p for p in named if p.is_relative_to(pin / 'src')], result.stderr
     assert not [p for p in named if p.is_relative_to((repo / 'src').resolve())], result.stderr
     assert result.returncode == 1
-    diagnostics = list(dirs['diagnostics'].glob('HP-*.txt'))
-    assert len(diagnostics) == 1
-    text = diagnostics[0].read_text()
-    assert 'TaskRunNotFoundError' in text and 'NO-SUCH-TASK' in text
+    # The child explains the missing task as a refusal and saves no traceback,
+    # here or anywhere else under the temporary directories (issues.md #40).
+    # This test used to count the diagnostic that refusal saved.
+    assert 'Code: TASK_NOT_FOUND' in result.stderr and 'NO-SUCH-TASK' in result.stderr
+    assert not any(dirs['diagnostics'].iterdir())
+    assert not list(tmp_path.rglob('HP-*.txt'))
 
 
 def test_main_without_arguments_reads_sys_argv(stub, monkeypatch, capfd):

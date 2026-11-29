@@ -48,7 +48,11 @@ or `--color never` to disable color. A recommended command is printed only when
 it exists and is valid for the situation. If something unexpected fails you get
 an `INTERNAL_ERROR` with a diagnostic id (`HP-...`); re-run with `--debug` for
 the traceback, which is also saved, redacted, in
-`~/.local/state/howlplane/diagnostics/`.
+`~/.local/state/howlplane/diagnostics/`. A request HowlPlane refuses on purpose
+is not one of those: resuming or approving a task that has already ended is
+`INVALID_TASK_STATE`, an unknown task id is `TASK_NOT_FOUND`, and a decision
+that contradicts the recorded one is `DECISION_ALREADY_RECORDED`. They save no
+traceback.
 
 ---
 

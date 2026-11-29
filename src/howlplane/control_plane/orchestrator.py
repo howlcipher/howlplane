@@ -2978,10 +2978,13 @@ class GovernedTaskOrchestrator:
                         salvage_last_attempted_id = current_impl_resource_id
                         final_impl_resource_id = fallback_producer
                         break
+                    # Exit 1, HowlPlane's code for a failed task. The provider's
+                    # own exit code stays in the attempt records; passed through,
+                    # its timeout (-1) reached the shell as 255 and a CLI that
+                    # exits 2 read as "awaiting a human decision" (issues.md #39).
                     return fail_implementation(
                         err_msg,
                         self._map_failure_class_to_orchestrator_class(normalized_failure),
-                        exit_code=impl_res.exit_code if impl_res and impl_res.exit_code != 0 else 1,
                         termination_reason=TERMINATION_NON_FAILOVER_FAILURE,
                     )
 
@@ -3705,9 +3708,11 @@ class GovernedTaskOrchestrator:
                     task_id=task_spec.task_id, agent_id=rem_resource_id,
                     action="remediation_failed", spec=task_spec, metadata=disposition,
                 )
+                # Exit 1 whatever the remediator exited with; its code is in
+                # this cycle's result.json (issues.md #39).
                 return self._fail_task(
                     task_spec, run_dir, error, start_time,
-                    exit_code=rem_res.exit_code or 1, progress_tracker=progress,
+                    exit_code=1, progress_tracker=progress,
                     stage="remediating", routing=routing, current_delta=current_delta,
                     review_cycles=review_cycles, verif_plan=verif_plan,
                     remediation_count=remediation_count, provider_execution=rem_res,
