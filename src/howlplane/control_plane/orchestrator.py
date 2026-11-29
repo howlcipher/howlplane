@@ -58,6 +58,7 @@ from howlplane.control_plane.locking import (
 )
 from howlplane.control_plane.process_manager import ProcessTracker
 from howlplane.control_plane.project_adapter import ProjectAdapter, ProjectContext
+from howlplane.control_plane.provider_execution_profile import command_is_granted, quoted_commands
 from howlplane.control_plane.reconciliation import ReviewFinding, ReconciliationResult, ReviewReconciler
 from howlplane.control_plane.recovery import CrashRecoveryEngine
 from howlplane.control_plane.review_runner import ReviewRunner, ReviewCycleResult, SingleReviewResult
@@ -879,6 +880,51 @@ class GovernedTaskOrchestrator:
             },
         )
         return entries
+
+    def _report_ungranted_constraint_commands(
+        self,
+        task_spec: TaskSpec,
+        backend: Any,
+        resource_id: str,
+        progress: Any,
+    ) -> None:
+        """Warns before an attempt about each command the task says to run that the worker may not.
+
+        A warning only: nothing is refused and no grant changes. Before this, a
+        contradiction showed only as a refusal partway through the run
+        (issues.md #32, improvements.md #88).
+        """
+        commands = quoted_commands(list(task_spec.constraints) + list(task_spec.acceptance_criteria))
+        if not commands:
+            return
+        build = getattr(backend, "build_execution_profile", None)
+        profile = None
+        reason = "no execution profile"
+        if callable(build):
+            try:
+                profile = build(task_spec, self.target_repo, "implementation")
+            except Exception as exc:  # the attempt reports its own failures
+                reason = f"execution profile unavailable: {type(exc).__name__}"
+        if profile is None:
+            self._record_event(
+                task_id=task_spec.task_id,
+                agent_id=resource_id,
+                action="constraint_commands_unchecked",
+                spec=task_spec,
+                metadata={"resource_id": resource_id, "commands": commands, "reason": reason},
+            )
+            return
+        for command in commands:
+            if command_is_granted(command, profile):
+                continue
+            progress.emit_constraint_not_granted(resource_id, command)
+            self._record_event(
+                task_id=task_spec.task_id,
+                agent_id=resource_id,
+                action="constraint_command_not_granted",
+                spec=task_spec,
+                metadata={"resource_id": resource_id, "command": command},
+            )
 
     def _get_scratch_base_path(self) -> Path:
         """Determines the root directory for external provider scratch workspaces.
@@ -2847,6 +2893,9 @@ class GovernedTaskOrchestrator:
                         action="implementation_started",
                         spec=task_spec,
                         metadata={"attempt": attempt_num},
+                    )
+                    self._report_ungranted_constraint_commands(
+                        task_spec, impl_backend, current_impl_resource_id, progress
                     )
 
                     attempt_scratch = self._provider_scratch_dir(

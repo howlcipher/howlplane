@@ -46,6 +46,7 @@ Two bounds are enforced here, and one is assumed of the provider:
   express that bound, so it is stated here rather than left implicit.
 """
 
+import re
 import shlex
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
@@ -392,3 +393,78 @@ def build_execution_profile(
             "denied_applied": tuple(denied),
         },
     )
+
+
+# --- Constraint commands against grants (improvements.md #88) ---------------------------------
+
+# A command the task's constraints or acceptance criteria tell the worker to
+# run: backticked, after "run", "execute" or "invoke" in the same sentence.
+# Other backticked text, such as a file name, is not a command, and natural
+# language without backticks cannot be read deterministically.
+_RUN_VERB = re.compile(
+    r"\b(?:run|runs|ran|running|execute|executes|executed|executing|invoke|invokes|invoked|invoking)\b",
+    re.IGNORECASE,
+)
+_INLINE_CODE = re.compile(r"(?<!`)`([^`\n]+)`(?!`)")
+_FENCED_CODE = re.compile(r"```.*?```", re.DOTALL)
+_SENTENCE_END = re.compile(r"[.!?;:](?:\s|$)")
+
+
+def quoted_commands(texts: Iterable[Any]) -> List[str]:
+    """The commands the texts tell the worker to run, normalised, in order and without repeats."""
+    found: List[str] = []
+    for text in texts:
+        if not isinstance(text, str):
+            continue
+        text = _FENCED_CODE.sub(" ", text)
+        for match in _INLINE_CODE.finditer(text):
+            before = text[:match.start()]
+            sentence = before[max((m.end() for m in _SENTENCE_END.finditer(before)), default=0):]
+            if not _RUN_VERB.search(sentence):
+                continue
+            try:
+                tokens = shlex.split(match.group(1))
+            except ValueError:
+                continue
+            command = shlex.join(tokens) if tokens else ""
+            if command and command not in found:
+                found.append(command)
+    return found
+
+
+def _normalised(text: str) -> str:
+    try:
+        return shlex.join(shlex.split(text))
+    except ValueError:
+        return text.strip()
+
+
+def _bash_rule_admits(rule: str, line: str) -> bool:
+    """``Bash(x:*)`` admits ``x`` itself and ``x ...``; ``Bash(x)`` admits exactly ``x``."""
+    rule = rule.strip()
+    if not (rule.startswith("Bash(") and rule.endswith(")")):
+        return False
+    inner = rule[len("Bash("):-1]
+    if inner.endswith(":*"):
+        prefix = _normalised(inner[:-2])
+        return line == prefix or line.startswith(prefix + " ")
+    return line == _normalised(inner)
+
+
+def command_is_granted(command: str, profile: ProviderExecutionProfile) -> bool:
+    """Whether a worker holding this profile may run the command.
+
+    It follows the profile's own Bash rules, so it never widens anything. A deny
+    rule wins, and a bare ``Bash`` deny refuses every command. A command with
+    shell metacharacters counts as not granted: for a warning, a false "not
+    granted" is safe and a false "granted" is not.
+    """
+    if any(ch in command for ch in _SHELL_METACHARACTERS):
+        return False
+    line = _normalised(command)
+    if not line:
+        return False
+    if any(rule.strip() == "Bash" or _bash_rule_admits(rule, line) for rule in profile.disallowed_tools):
+        return False
+    allowed = profile.tools + profile.bash_specifiers
+    return any(rule.strip() == "Bash" or _bash_rule_admits(rule, line) for rule in allowed)

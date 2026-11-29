@@ -684,7 +684,7 @@ Still needs (part 2, HP-SELF-31B):
 Also found in that run:
 - `howlplane resume` on a FAILED task reports `INTERNAL_ERROR` ("likely a HowlPlane bug") instead of a clean refusal that names the re-run command. Fixed 2026-11-29 as #40.
 - A timed-out `work --json` result carries `exit_code: -1`, which the shell sees as 255, outside the documented 0 to 3 exit codes. Fixed 2026-11-29 as #39.
-- Task constraints such as "run only this test file" are prompt text only. Nothing checks them against the commands the agent is granted, so a contradiction is not reported before the run. Filed on 2026-11-29 as improvement #88.
+- Task constraints such as "run only this test file" are prompt text only. Nothing checks them against the commands the agent is granted, so a contradiction is not reported before the run. Done on 2026-11-29 as improvement #88: `work` now warns before each attempt about every command the task quotes that the worker's grants do not allow.
 
 ### 33. A refused shell command ends the whole worker attempt and discards its finished work
 

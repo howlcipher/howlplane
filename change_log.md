@@ -32,6 +32,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- `howlplane work` warns before each implementation attempt about every command the task's constraints or acceptance criteria tell the worker to run (quoted after "run", "execute" or "invoke") that the worker's execution profile does not grant (improvements.md #88). It prints `CONSTRAINT NOT GRANTED` and records `constraint_command_not_granted`; nothing is refused and no grant changes. Workers with no execution profile are recorded as `constraint_commands_unchecked`.
 - `howlplane tui` operator improvements (ADR 0010 amendment):
   - a pasted `y` or `yes` can no longer confirm a run, because the runtime now marks pasted lines;
   - line editing with the usual shell keys, and session-only history on Up and Down;
