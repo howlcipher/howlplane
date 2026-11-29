@@ -598,6 +598,22 @@ def _with_timeout(document: Dict[str, Any], seconds: Optional[int]) -> Dict[str,
     return document
 
 
+def _recorded_implementation_timeout(run_dir: Optional[str]) -> Optional[int]:
+    """The limit `work` recorded for a run, or None when the record is missing or unreadable.
+
+    A malformed record used to drop the field from the resume document, and a
+    record that was not a JSON object made `resume` raise (issues.md #37).
+    """
+    if not run_dir:
+        return None
+    try:
+        data = json.loads((Path(run_dir) / EXECUTION_LIMITS_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    seconds = data.get("implementation_timeout_seconds") if isinstance(data, dict) else None
+    return seconds if isinstance(seconds, int) and not isinstance(seconds, bool) else None
+
+
 def cmd_resume_with_limit(args: argparse.Namespace) -> int:
     """`resume`, whose --json work_result also names the limit recorded by `work`."""
     if not getattr(args, "json", False):
@@ -609,14 +625,9 @@ def cmd_resume_with_limit(args: argparse.Namespace) -> int:
     try:
         document = json.loads(text)
         work_result = document["work_result"]
-        recorded = None
-        if work_result.get("run_dir"):
-            record = Path(work_result["run_dir"]) / EXECUTION_LIMITS_FILE
-            if record.is_file():
-                recorded = json.loads(record.read_text(encoding="utf-8")).get("implementation_timeout_seconds")
-        _with_timeout(work_result, recorded)
+        _with_timeout(work_result, _recorded_implementation_timeout(work_result.get("run_dir")))
         text = json.dumps(document, indent=2) + "\n"
-    except (ValueError, KeyError, TypeError, OSError):
+    except (ValueError, KeyError, TypeError, AttributeError, OSError):
         pass  # not the expected document: pass the original output through untouched
     sys.stdout.write(text)
     return code
