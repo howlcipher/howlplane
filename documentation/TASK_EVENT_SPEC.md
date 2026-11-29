@@ -62,8 +62,8 @@ resumable regardless of which provider executed it:
 > `progress.json` (where the task is now), and since 2026-11-23 the
 > `howlplane.task_progress_event/v1` stream in `progress_events.jsonl` (how it
 > got there: one owner-only JSON line per change of phase, state, resource,
-> role, cycle or details, plus `failover`, `implementation_failed` and
-> `provider_unusable` events, each with a per-task `seq` that a resumed task
+> role, cycle or details, plus `failover`, `implementation_failed`,
+> `provider_unusable` and `constraint_not_granted` events, each with a per-task `seq` that a resumed task
 > continues). `howlplane tui` reads the stream. Its session events are
 > `howlplane.tui_event/v1`. The stream does not supersede `ai.run_event/v1`.
 
