@@ -6,6 +6,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- A failed `howlplane work` task exited with the provider CLI's own exit code (issues.md #39). A remediator stopped at its time limit made it exit 255, and a provider exiting 2 read as "awaiting a human decision". A failed task now exits 1, and the provider's code stays in the attempt record.
+- `howlplane resume`, `approve` or `cancel` on a task that had ended, or on an unknown task id, reported `INTERNAL_ERROR` ("likely a HowlPlane bug") and saved a traceback (issues.md #40). These refusals are now `INVALID_TASK_STATE`, `TASK_NOT_FOUND` or `DECISION_ALREADY_RECORDED`, with the command that lists the task runs.
+- After a cancelled run or an unreadable reply, the TUI told the operator to run `howlplane status <task>`, which `status` refuses (issues.md #41). It now names `howlplane status --verbose`, and a test parses every command the TUI suggests.
 - `howlplane work` could give Gemini CLI a review, planning or acceptance role, although HowlPlane launches it with no read-only mode (issues.md #38). Gemini now declares that it does not enforce read-only operation, so the pool excludes it from those roles, as it does AGY.
 - `howlplane resume --json` dropped `implementation_timeout_seconds` when the run's `execution_limits.json` was malformed, and raised when the record or the resume document was not a JSON object (issues.md #37). An unreadable record now gives `null`, and an unexpected document passes through untouched. The `--implementation-timeout` tests now also cover the parser's edge cases, refusals under `--execute`, and a timeout stopped at HowlPlane's own deadline.
 - `howlplane work` lost what a reviewer said when every candidate answered unusably, so the failure could not be diagnosed (issues.md #30). Each unusable attempt now keeps a redacted 4000-character excerpt and its length in the review record.
