@@ -29,6 +29,9 @@ Pending bugs carry the same diminishing-returns score defined in `improvements.m
 | 36 | [The factory SIGTERM test can signal a resumed supervisor mid-startup](#36-the-factory-sigterm-test-can-signal-a-resumed-supervisor-mid-startup) | Done (2026-11-27) | — | — | — | Failed once on CI (Python 3.14, howlplane#230) on a change that never touches the factory, blocking a merge. **Done 2026-11-27:** the test waits for a tick by the process it is about to signal. |
 | 37 | [Test-strength follow-ups for `work --implementation-timeout`](#37-test-strength-follow-ups-for-work---implementation-timeout) | Done (2026-11-29) | — | — | — | Moved from #31 on 2026-11-27. The flag works, but its self-review left five paths untested, among them the `resume` fallbacks and the parser's edge cases. **Done 2026-11-29:** each follow-up is tested, and writing them found two `resume` edge cases, now fixed. |
 | 38 | [Gemini CLI is trusted with read-only roles although its launcher has no read-only mode](#38-gemini-cli-is-trusted-with-read-only-roles-although-its-launcher-has-no-read-only-mode) | Done (2026-11-29) | — | — | — | Left open in #27. Installed and enabled, Gemini could be given a review that runs exactly like an implementation. **Done 2026-11-29:** Gemini declares that it does not enforce read-only operation, so the pool never offers it a role that may not change the repository. |
+| 39 | [A failed `work` task exits with the provider CLI's exit code, outside HowlPlane's own codes](#39-a-failed-work-task-exits-with-the-provider-clis-exit-code-outside-howlplanes-own-codes) | Done (2026-11-29) | — | — | — | Left open in #32. A remediator stopped at its limit made `work` exit 255, and a provider exiting 2 read as "awaiting a human decision". **Done 2026-11-29:** a failed task exits 1; the provider's code stays in the attempt record. |
+| 40 | [A refused `resume`, `approve` or `cancel` is reported as `INTERNAL_ERROR`](#40-a-refused-resume-approve-or-cancel-is-reported-as-internal_error) | Done (2026-11-29) | — | — | — | Left open in #32. Resuming a failed task said "likely a HowlPlane bug" and saved a traceback. **Done 2026-11-29:** these refusals have their own codes and save nothing. |
+| 41 | [The TUI tells the operator to run `howlplane status <task>`, which `status` refuses](#41-the-tui-tells-the-operator-to-run-howlplane-status-task-which-status-refuses) | Done (2026-11-29) | — | — | — | Found 2026-11-29 while fixing #40. After a cancelled run or an unreadable reply, the suggested command failed with "unrecognized arguments". **Done 2026-11-29:** the TUI names `howlplane status --verbose`, and a test parses every command it suggests. |
 | 25 | [A shell-less Claude reviewer that asked to run tests had its whole verdict discarded, and was then benched from review for good](#25-a-shell-less-claude-reviewer-that-asked-to-run-tests-had-its-whole-verdict-discarded-and-was-then-benched-from-review-for-good) | Done (2026-11-08) | 4.0 (8×1.0÷2) | Opus 5.5 | Gemini 3.8 Flash | Claude had failed 57 reviews in a row since 2026-10-25, so with Devin and Cursor off only Codex and agy could review. |
 | 24 | [Three `howlplane work` operator-view defects found dogfooding](#24-three-howlplane-work-operator-view-defects-found-dogfooding) | Done (2026-11-07) | 2.0 (4×1.0÷2) | Opus 5.5 | Gemini 3.8 Flash | Each one broke the basic single-task path for a first-time operator: a crash on `--agent`, a READY status over a pending gate, and a clean reviewer shown as not run. |
 | 23 | [One LOW finding left after the remediation limit escalates to the owner before verification runs](#23-one-low-finding-left-after-the-remediation-limit-escalates-to-the-owner-before-verification-runs) | Done | 2.0 (4×1.0÷2) | Opus 5.5 | Gemini 3.8 Flash | Owner approved 2026-11-07: verify before escalating, LOW leftovers become follow-ups. MEDIUM-and-above still escalates. |
@@ -677,9 +680,9 @@ Still needs (part 2, HP-SELF-31B):
 - **Cause:** `AgentBackendRegistry` built its shared `ClaudeCodeBackend()` with no operator settings, and nothing set them later. The `[ai_resources.providers.claude_code.execution_profile]` grants in `~/.config/howlplane/config.toml`, including `pytest:*` added on 2026-10-11, never reached Claude. The prompt then told the agent its shell held only `make test` and a few read-only commands, and that any other command fails the task. So each remediation ran the 16-minute full suite, although the task said to run only its own test file.
 - **Fix (direct, as a self-hosting bootstrap blocker):** the registry instance now passes `FROM_OPERATOR_CONFIG`, and the backend reads the operator config each time it builds a profile. An unreadable config grants nothing extra. A directly built backend still uses only the settings it is given. Tests: `tests/test_claude_operator_execution_profile.py`.
 
-Also found in that run, still open:
-- `howlplane resume` on a FAILED task reports `INTERNAL_ERROR` ("likely a HowlPlane bug") instead of a clean refusal that names the re-run command.
-- A timed-out `work --json` result carries `exit_code: -1`, which the shell sees as 255, outside the documented 0 to 3 exit codes.
+Also found in that run:
+- `howlplane resume` on a FAILED task reports `INTERNAL_ERROR` ("likely a HowlPlane bug") instead of a clean refusal that names the re-run command. Fixed 2026-11-29 as #40.
+- A timed-out `work --json` result carries `exit_code: -1`, which the shell sees as 255, outside the documented 0 to 3 exit codes. Fixed 2026-11-29 as #39.
 - Task constraints such as "run only this test file" are prompt text only. Nothing checks them against the commands the agent is granted, so a contradiction is not reported before the run.
 
 ### 33. A refused shell command ends the whole worker attempt and discards its finished work
@@ -798,3 +801,48 @@ Needs: a test for each, through the CLI where the behavior is a CLI contract.
   * Gemini, reported as installed, is excluded from review, the named reviewer roles, planning and acceptance.
 
   Mutation check: removing the declaration fails all three.
+
+### 39. A failed `work` task exits with the provider CLI's exit code, outside HowlPlane's own codes
+
+**Found** 2026-11-09 in HP-SELF-30A (recorded under #32), confirmed in code 2026-11-29. Two failure paths in the closed-loop orchestrator passed the provider CLI's own exit code through as the task's:
+* a failure that does not fail over, such as an engineering error, used the implementer's code;
+* a failed remediation used the remediator's code.
+
+So HP-SELF-30A's third remediation, stopped at its time limit (-1), made `work --json` say `exit_code: -1`, which the shell sees as 255. A provider that exits 2 or 3 would have read as HowlPlane's "awaiting a human decision" or "blocked by a gate" (`howlplane interop --json` lists the codes; #21 reserved 2 for the owner).
+
+**Fixed 2026-11-29.** Both paths exit 1, HowlPlane's code for a failed task. The provider's own exit code stays where it was already recorded: the attempt's `result.json` and its attempt record. Tests in `tests/test_work_exit_codes.py`, through the real `howlplane work --execute --json`:
+* a failed implementation exits 1 when the provider exited 2, 3, 127 or -1, and its `result.json` keeps the provider's code (127 is a missing-executable failure, which takes the failover path; it is included to show that path also exits 1);
+* a remediator stopped at its limit fails the task with exit 1, its record keeping -1.
+
+Mutation checks: restoring the implementation pass-through fails 4 tests, and the remediation pass-through fails 1.
+
+### 40. A refused `resume`, `approve` or `cancel` is reported as `INTERNAL_ERROR`
+
+**Found** 2026-11-09 in HP-SELF-30A (recorded under #32), confirmed in code 2026-11-29. `HumanLifecycleManager` refuses a request that does not fit the task's state on purpose: resuming or approving a FAILED, CANCELLED or rejected task, cancelling a COMPLETE one, a task id with no run, or a decision that contradicts the recorded one. The error presenter (`presentation/errors.explain`) knew none of those exceptions, so each became `INTERNAL_ERROR`: "likely a HowlPlane bug", with a traceback saved to the diagnostics directory.
+
+**Fixed 2026-11-29.** Three refusals now have their own explanation, still exit 1 and save no traceback:
+* `TASK_NOT_FOUND`: the id has no run in this repository. The command named is `howlplane status --verbose`, which lists the task runs. It is safe to retry.
+* `INVALID_TASK_STATE`: the task is not in a state the command can act on, and its state was not changed. The next step names `howlplane work` for trying the work again as a new task, and the command is again `howlplane status --verbose`. Never retry it automatically.
+* `DECISION_ALREADY_RECORDED`: the opposite decision is already recorded, and a recorded decision is final. Never retry it automatically.
+
+`howlplane status` takes no task id, so no command can name the task itself.
+
+**Tests:**
+* `tests/test_operator_errors.py`: the codes, the retry safety, and that the suggested command parses.
+* `tests/test_work_exit_codes.py`: `resume` and `approve` on a really failed task, and `resume` of an unknown id, through `cli.main`, with no diagnostics file written.
+
+Mutation check: dropping the `INVALID_TASK_STATE` mapping fails 4 tests.
+
+One existing test changed with the behavior. `tests/test_self_host_isolation.py::test_real_entry_runs_the_command_in_the_pinned_child` makes the pinned child fail by resuming an unknown task, and it counted the traceback that failure used to save. It now checks that the child reports `TASK_NOT_FOUND` and that no diagnostic is saved anywhere under its temporary directories. Its pinned-child checks (the pin, the traceback frames, the exit code) are unchanged, and dropping the `TASK_NOT_FOUND` mapping fails it.
+
+### 41. The TUI tells the operator to run `howlplane status <task>`, which `status` refuses
+
+**Found** 2026-11-29 while fixing #40. After a cancelled run, or a run or cancel whose reply could not be read, the TUI's explanation named `howlplane status <task id>` as the command to run. `howlplane status` takes no task id, so that command failed with "unrecognized arguments". Two replay tests asserted that text, so they enshrined the defect.
+
+**Fixed 2026-11-29.**
+* **The TUI.** It now names `howlplane status --verbose`, which lists the task runs, and the next step still names the task to inspect. `tui_app.hfbc`, its packaged copy and `ARTIFACT_PROVENANCE.json` were rebuilt with the pinned HowlFrame (`scripts/build_tui_app.sh`).
+* **Tests** in `tests/test_tui_logic.py`:
+  * the two replay tests check the new command and that the task is still named;
+  * a new test reads every whole `howlplane ...` command in the TUI sources and parses it with HowlPlane's own parser. A command written to be followed by a task id gets one appended before parsing. A suggestion the CLI refuses therefore fails the suite.
+
+  The old source fails the new test.

@@ -341,8 +341,10 @@
     (type_hints (state dict) (ev dict) (return dict))
     (let (id (map_get ev "id"))
       (let (r (if (or (= id "run") (= id "cancel"))
-                (call reply ev (str_join (list "howlplane status " (to_string (map_get state "task_id"))) "")
-                      "Inspect the task's evidence before retrying." "RECONCILE_FIRST")
+                (call reply ev "howlplane status --verbose"
+                      (str_join (list "Inspect the evidence of " (to_string (map_get state "task_id"))
+                                      " (its run is listed by the command below) before retrying.") "")
+                      "RECONCILE_FIRST")
                 (call reply ev "howlplane doctor" "Check readiness with the command below, then /refresh." "SAFE_TO_RETRY")))
         (do
           (cond
@@ -389,8 +391,8 @@
                   (dict ("schema" "howlplane.error/v1") ("code" "RUN_CANCELLED")
                         ("message" (str_join (list "Run " (map_get state "task_id") " was cancelled.") ""))
                         ("why" "The operator stopped the run from the TUI; HowlPlane recorded the cancellation.")
-                        ("next_action" "Review the task's evidence before starting it again.")
-                        ("command" (str_join (list "howlplane status " (map_get state "task_id")) ""))
+                        ("next_action" "Review the task's evidence (its run is listed by the command below) before starting it again.")
+                        ("command" "howlplane status --verbose")
                         ("retry_safe" "RECONCILE_FIRST"))))
                 (when (!= (map_get ev "exit_code") 0)
                   (call note state "howlplane cancel reported a problem; check `howlplane status`."))

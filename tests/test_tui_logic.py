@@ -8,11 +8,13 @@ back as `process_exit` events.
 """
 
 import json
+import re
 import subprocess
 from pathlib import Path
 
 import pytest
 
+from howlplane.control_plane.cli import build_parser
 from howlplane.control_plane.howlframe_runner import find_howlframe_binary
 from howlplane.control_plane.tui import howlframe_engine
 
@@ -24,6 +26,24 @@ CFG = {"cli": [ENTRY], "repo": REPO, "task_runs": f"{REPO}/.task_runs", "log_pat
        "session_id": "s1", "max_objective_chars": 64, "poll_ms": 500, "cancel_grace_ms": 3000,
        "cancel_reason": howlframe_engine.CANCEL_REASON}
 OBJECTIVE = "Add a /health endpoint"
+# `howlplane status` takes no task id; it lists the task runs with --verbose (issues.md #41).
+STATUS_COMMAND = "howlplane status --verbose"
+TUI_SOURCES = sorted((FIXTURES.parents[1] / "tui").glob("*.howl"))
+# A whole command the TUI shows the operator, for example "howlplane doctor". A literal
+# that ends in a space is joined with one more argument, such as a task id.
+SUGGESTED_COMMAND = re.compile(r'"(howlplane(?: --?[a-z][a-z-]*| [a-z][a-z-]*)+ ?)"')
+
+
+def test_every_command_the_tui_suggests_is_one_howlplane_accepts():
+    suggested = [match for path in TUI_SOURCES for match in SUGGESTED_COMMAND.findall(path.read_text(encoding="utf-8"))]
+    assert STATUS_COMMAND in suggested and "howlplane doctor" in suggested, suggested
+    parser = build_parser()
+    for command in suggested:
+        argv = command.split()[1:] + (["TASK-1"] if command.endswith(" ") else [])
+        try:
+            parser.parse_args(argv)
+        except SystemExit:
+            pytest.fail(f"the TUI suggests {command!r}, which howlplane refuses")
 
 
 def doc(name):
@@ -268,7 +288,7 @@ def test_cancel_interrupts_waits_kills_then_records(replay):
     assert cancel["argv"] == [ENTRY, "cancel", "--json", "--repo", REPO, "--reason", howlframe_engine.CANCEL_REASON, "--", task]
     assert r.effects(9, kind="tail"), "the last progress is read after the run ends"
     failure = r.state()["failure"]
-    assert (failure["code"], failure["retry"], failure["command"]) == ("RUN_CANCELLED", "RECONCILE_FIRST", f"howlplane status {task}")
+    assert (failure["code"], failure["retry"], failure["command"]) == ("RUN_CANCELLED", "RECONCILE_FIRST", STATUS_COMMAND)
     assert r.state()["mode"] == "idle" and r.effects(kind="quit") == []
     codes = [json.loads(e["line"])["code"] for i in range(len(r.records)) for e in r.effects(i, kind="append_log")]
     assert codes[-2:] == ["TUI_RUN_CANCEL_REQUESTED", "TUI_RUN_CANCELLED"]
@@ -318,7 +338,8 @@ def test_unreadable_replies_name_the_right_next_step(replay):
     assert (failure["code"], failure["command"], failure["retry"]) == ("RUN_OUTPUT_UNREADABLE", "howlplane doctor", "SAFE_TO_RETRY")
     r, task = run_started(replay, exited("run", "garbage", code=1))
     failure = r.state()["failure"]
-    assert (failure["code"], failure["command"], failure["retry"]) == ("RUN_OUTPUT_UNREADABLE", f"howlplane status {task}", "RECONCILE_FIRST")
+    assert (failure["code"], failure["command"], failure["retry"]) == ("RUN_OUTPUT_UNREADABLE", STATUS_COMMAND, "RECONCILE_FIRST")
+    assert task in failure["next"], "the task the operator should inspect is still named"
     assert failure["why"] == "The child exited with 1 and no JSON reply."
 
 

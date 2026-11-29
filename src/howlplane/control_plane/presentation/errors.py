@@ -20,7 +20,11 @@ ERROR_SCHEMA = "howlplane.error/v1"
 
 # recovery.RetryClassification names; duplicated as text so this module stays import-light.
 SAFE_TO_RETRY = "SAFE_TO_RETRY"
+NEVER_AUTO_RETRY = "NEVER_AUTO_RETRY"
 HUMAN_DECISION_REQUIRED = "HUMAN_DECISION_REQUIRED"
+
+# Lists this repository's task runs; no command shows a single task.
+TASK_RUNS_COMMAND = "howlplane status --verbose"
 
 
 @dataclass(frozen=True)
@@ -184,6 +188,25 @@ def explain(exc: BaseException) -> Optional[OperatorError]:
         return OperatorError("APPROVAL_STALE", text, "The repository changed after the approval was recorded.",
                              "Review the change, then approve the task again (howlplane approve TASK_ID).",
                              "howlplane status", retry_safe=HUMAN_DECISION_REQUIRED)
+    # Refused lifecycle requests (resume, approve, reject or cancel on a task that
+    # has ended or does not exist) are not HowlPlane bugs, and they leave the
+    # task's state unchanged (issues.md #40).
+    if isinstance(exc, human_boundary.TaskRunNotFoundError):
+        return OperatorError("TASK_NOT_FOUND", text, "No task run with that id exists in this repository.",
+                             "Check the task id and the repository (--repo PATH). The command below lists "
+                             "this repository's task runs.", TASK_RUNS_COMMAND, retry_safe=SAFE_TO_RETRY)
+    if isinstance(exc, human_boundary.InvalidTaskStateError):
+        return OperatorError("INVALID_TASK_STATE", text,
+                             "The task is not in a state this command can act on, so its state was not changed.",
+                             "See how the task ended in the list below. A task that has ended cannot be resumed "
+                             "or approved; to try the work again, start a new task with howlplane work.",
+                             TASK_RUNS_COMMAND, retry_safe=NEVER_AUTO_RETRY)
+    if isinstance(exc, human_boundary.ContradictoryDecisionError):
+        return OperatorError("DECISION_ALREADY_RECORDED", text,
+                             "The opposite decision is already recorded for this task, and a recorded decision "
+                             "is final, so nothing was changed.",
+                             "Leave the recorded decision in place. To try the work again, start a new task "
+                             "with howlplane work.", TASK_RUNS_COMMAND, retry_safe=NEVER_AUTO_RETRY)
     if isinstance(exc, AgentUnavailableError):
         return OperatorError("PROVIDER_UNAVAILABLE", text, "The selected worker could not be used.",
                              "Check which workers are ready.", "howlplane agents doctor")
