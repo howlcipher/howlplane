@@ -392,6 +392,19 @@ def _isolate_agent_readiness_cache(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _ignore_the_operators_control_plane_home(monkeypatch):
+    """No test reads the operator's own control-plane location from the environment.
+
+    A shell profile exporting a stale `HOWLPLANE_HOME` failed eight unrelated
+    tests, because the CLI refuses an invalid one (issues.md #30). Tests that need
+    a control plane set it with `private_control_plane` or `monkeypatch.setenv`,
+    which win over this fixture.
+    """
+    for name in ("HOWLPLANE_HOME", "HOWLPLANE_DIR", "AI_KNOWLEDGE_LIBRARY"):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_workspace_trust(monkeypatch, tmp_path_factory):
     """Keep every test away from real vendor trust stores and HowlPlane authorizations.
 

@@ -608,6 +608,20 @@ def _current_capacity_block(
 # A review attempt that changed the repository it was reviewing (issues.md #27).
 MUTATED_REPOSITORY_OUTCOME = "read_only_role_mutated_repository"
 
+# How much of an unusable reviewer answer an attempt keeps. When every candidate
+# answered unusably, failover returns no result, so this excerpt is the only
+# record of what the reviewers said (issues.md #30).
+REVIEW_OUTPUT_EXCERPT_CHARS = 4000
+
+
+def _keep_unusable_output(attempt: Dict[str, Any], output: Optional[str]) -> None:
+    """Records the tail of an answer that could not be used, redacted, on its attempt."""
+    from howlplane.control_plane.presentation.redact import redact_operator_text
+    text = output or ""
+    attempt["output_chars"] = len(text)
+    if text.strip():
+        attempt["output_excerpt"] = redact_operator_text(text[-REVIEW_OUTPUT_EXCERPT_CHARS:])
+
 
 def _repository_fingerprint(cwd: Union[str, Path]) -> Optional[str]:
     """The fingerprint of the working tree a reviewer must leave unchanged, or None outside Git."""
@@ -786,10 +800,12 @@ def invoke_reviewer_with_failover(
         _findings, parse_err, is_valid_output = parse_and_validate_findings(agent_res.stdout, role_id)
         if parse_err:
             attempt["outcome"] = "malformed_output"
+            _keep_unusable_output(attempt, agent_res.stdout)
             attempts_log.append(attempt)
             continue
         if not is_valid_output:
             attempt["outcome"] = "output_invalid"
+            _keep_unusable_output(attempt, agent_res.stdout)
             attempts_log.append(attempt)
             continue
 
@@ -1000,7 +1016,7 @@ class ReviewRunner:
         has_failure = False
         non_independent_roles: List[str] = []
 
-        skill_context = build_skill_context(task)
+        skill_context = build_skill_context(task, diff_content)
 
         # Establish cycle directory for incremental checkpointing
         cycle_dir: Optional[Path] = None

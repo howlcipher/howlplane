@@ -5,19 +5,23 @@ Deterministic tests verifying Improvement #54:
 1. General HowlFrame application development skill exists with valid frontmatter.
 2. Skill is indexed in skills manifest and .agents/skills.json.
 3. ProjectAdapter automatically assigns 'howlframe-app-development' to discovered HowlFrame projects.
-4. ReviewRunner exposes HowlFrame application rules in reviewer briefs.
+4. ReviewRunner exposes HowlFrame application rules in reviewer briefs, for diffs that change `.howl` source.
 5. GovernedTaskOrchestrator provides HowlFrame guidance in implementation prompts.
 6. Real HowlNotes repository discovers 'howlframe-app-development' skill.
 """
 
 import json
 from pathlib import Path
+
+import pytest
 import yaml
+
+from howlplane.control_plane.agent_execution import AgentExecutionResult
 
 from howlplane.control_plane.orchestrator import GovernedTaskOrchestrator, OrchestrationConfig
 from howlplane.control_plane.project_adapter import ProjectAdapter
 from howlplane.control_plane.review_runner import ReviewRunner
-from howlplane.control_plane.reviewers import get_reviewer_role
+from howlplane.control_plane.reviewers import build_skill_context, diff_touches_howl
 from howlplane.control_plane.task_spec import TaskSpec
 
 
@@ -71,41 +75,77 @@ def test_project_adapter_auto_selects_howlframe_skill(tmp_path: Path):
     assert "howlframe-app-development" in ctx.skills
 
 
-def test_review_runner_context_exposure():
-    """Proves ReviewRunner passes HowlFrame application rules in context to reviewer briefs."""
+HOWL_DIFF = (
+    "diff --git a/apps/notes/backend.howl b/apps/notes/backend.howl\n"
+    "--- a/apps/notes/backend.howl\n+++ b/apps/notes/backend.howl\n"
+    "@@ -1 +1,2 @@\n+(route '/tags' (lambda (req) (res_json 200 (list))))\n"
+)
+PYTHON_DIFF = (
+    "diff --git a/src/tags.py b/src/tags.py\n--- a/src/tags.py\n+++ b/src/tags.py\n"
+    "@@ -1 +1,2 @@\n+def tags():\n+    return []\n"
+)
+
+
+class _BriefCapture:
+    """A reviewer backend that keeps the brief it is given and answers clean."""
+
+    agent_id = "claude_code"
+    enforces_read_only = True
+
+    def __init__(self):
+        self.briefs = []
+
+    def is_available(self):
+        return True
+
+    def execute(self, task, cwd, role, prompt_override=None, **kwargs):
+        self.briefs.append(prompt_override)
+        return AgentExecutionResult(agent_id=self.agent_id, role=role, command="capture", exit_code=0,
+                                    stdout="findings: []\n", stderr="", duration_seconds=0.1, success=True)
+
+
+@pytest.mark.parametrize("diff, rules", [(HOWL_DIFF, True), (PYTHON_DIFF, False)],
+                         ids=["howl_change", "python_change"])
+def test_review_runner_context_exposure(tmp_path, diff, rules):
+    """Reviewers get the HowlFrame rules only for a diff that changes `.howl` source (issues.md #30).
+
+    A repository holding any `.howl` file gives every task the skill, so a pure
+    Python change was reviewed against HowlFrame rules. The brief is captured
+    from the real path. An earlier version of this test rebuilt the context
+    inside its own reviewer function, so it checked nothing ReviewRunner did.
+    """
     task = TaskSpec(
         task_id="TASK-HF-01",
         repository="howlnotes",
         objective="Add tag filtering to notes backend",
         required_skills=["howlframe-app-development"],
     )
+    backend = _BriefCapture()
+    ReviewRunner.execute_review_cycle(task=task, diff_content=diff, reviewer_roles=["correctness-reviewer"],
+                                      cwd=tmp_path, backend=backend)
 
-    captured_briefs = []
-
-    def mock_reviewer_fn(role_id, diff, t):
-        role = get_reviewer_role(role_id)
-        # Capture the brief that was rendered
-        skill_context_parts = []
-        if t.required_skills:
-            skill_context_parts.append(f"Required Skills: {', '.join(t.required_skills)}")
-        if "howlframe-app-development" in (t.required_skills or []):
-            skill_context_parts.append("HowlFrame Application Rules & Invariants")
-        brief = role.render_brief(task=t, diff_content=diff, context="\n\n".join(skill_context_parts))
-        captured_briefs.append((role_id, brief))
-        return "findings: []"
-
-    ReviewRunner.execute_review_cycle(
-        task=task,
-        diff_content="+ (route '/tags' (lambda (req) (res_json 200 (list))))",
-        reviewer_roles=["correctness-reviewer"],
-        cwd=REPO_ROOT,
-        custom_reviewer_fn=mock_reviewer_fn,
-    )
-
-    assert len(captured_briefs) == 1
-    role_id, brief = captured_briefs[0]
+    (brief,) = backend.briefs
     assert "howlframe-app-development" in brief
-    assert "HowlFrame Application Rules & Invariants" in brief
+    assert ("HowlFrame Application Rules & Invariants" in brief) is rules
+
+
+@pytest.mark.parametrize("diff, touches", [
+    (HOWL_DIFF, True),
+    (PYTHON_DIFF, False),
+    ("diff --git a/old.howl b/new.py\n--- a/old.howl\n+++ b/new.py\n", True),   # renamed away
+    ("diff --git a/gone.howl b/gone.howl\ndeleted file mode 100644\n--- a/gone.howl\n+++ /dev/null\n", True),
+    ('diff --git "a/my app.howl" "b/my app.howl"\n', True),                       # quoted path
+    ("diff --git a/notes.md b/notes.md\n+see backend.howl for details\n", False),  # only mentioned
+], ids=["changed", "python", "renamed_away", "deleted", "quoted", "mentioned_only"])
+def test_a_diff_touches_howl_source_only_through_its_file_headers(diff, touches):
+    assert diff_touches_howl(diff) is touches
+
+
+def test_no_diff_yet_keeps_the_rules():
+    task = TaskSpec(task_id="T", repository="r", objective="o", required_skills=["howlframe-app-development"])
+    assert "HowlFrame Application Rules & Invariants" in build_skill_context(task)
+    plain = TaskSpec(task_id="T", repository="r", objective="o", required_skills=["python"])
+    assert "HowlFrame" not in (build_skill_context(plain, HOWL_DIFF) or "")
 
 
 def test_orchestrator_implementation_prompt_guidance():

@@ -17,6 +17,7 @@ from howlplane.control_plane.atomic_io import safe_load_json
 from howlplane.control_plane.reconciliation import ReviewFinding
 from howlplane.control_plane.resource_models import ProviderFailureClass
 from howlplane.control_plane.review_runner import (
+    REVIEW_OUTPUT_EXCERPT_CHARS,
     REVIEW_TIMEOUT_SECONDS,
     ReviewRunner,
     SingleReviewResult,
@@ -464,6 +465,37 @@ def test_a_quota_failure_is_distinguishable_from_a_timeout_in_evidence(tmp_path)
     assert fast[-1]["timed_out"] is False
     assert slow[-1]["timed_out"] is True
     assert fast[-1]["failure_class"] != slow[-1]["failure_class"]
+
+
+def _answered(agent_id, stdout):
+    """A reviewer that ran to completion and answered `stdout`."""
+    return AgentExecutionResult(agent_id=agent_id, role="correctness-reviewer", command=agent_id, exit_code=0,
+                                stdout=stdout, stderr="", duration_seconds=1.0, success=True)
+
+
+def test_an_unusable_answer_is_kept_on_its_attempt_redacted_and_bounded(tmp_path):
+    """HP-SELF-25: every reviewer answered unusably, so failover returned no result, and what they
+    said was lost: `output_present: false` and an empty transcript (issues.md #30)."""
+    answer = "x" * (REVIEW_OUTPUT_EXCERPT_CHARS + 100) + "\napi_key: sk-" + "b" * 40 + "\nfindings: maybe"
+    winner, agent_res, attempts = _invoke(
+        {"codex": _answered("codex", answer), "claude_code": _answered("claude_code", "")},
+        ["codex", "claude_code"],
+    )
+    assert winner is None and agent_res is None
+    malformed, empty = attempts
+    assert (malformed["outcome"], empty["outcome"]) == ("malformed_output", "output_invalid")
+    assert malformed["output_chars"] == len(answer)
+    excerpt = malformed["output_excerpt"]
+    assert excerpt.endswith("findings: maybe") and len(excerpt) <= REVIEW_OUTPUT_EXCERPT_CHARS
+    assert "sk-" not in excerpt and "[REDACTED]" in excerpt, "the excerpt is redacted"
+    assert empty["output_chars"] == 0 and "output_excerpt" not in empty
+
+    single = SingleReviewResult(reviewer_role="correctness-reviewer", reviewer_name="Correctness Reviewer",
+                                status="reviewer_failure", attempts=attempts)
+    write_review_result(tmp_path, "correctness-reviewer", single)
+    persisted = safe_load_json(tmp_path / "correctness-reviewer" / "result.json")
+    assert persisted["failover"]["attempts"][0]["output_excerpt"] == excerpt, "and it reaches the durable record"
+    assert persisted["output_present"] is False, "output_present still means an accepted answer"
 
 
 def test_resume_cannot_read_a_failed_review_as_clean(tmp_path):
