@@ -462,3 +462,90 @@ def test_factory_pending_cli_validate_exit_codes(tmp_path, capsys):
     assert main(["factory", "pending", "--repo", str(repo), "--validate", "3", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["schema"] == "howlplane.backlog.validation/v1"
     assert main(["factory", "pending", "--repo", str(repo), "--validate", "4"]) == 1
+
+
+# --- Row 72: the published snapshot carries the admit path's Pending rows ---
+
+def _identity(row):
+    return row["item_id"], row["source_file"], row["task_id"]
+
+
+def test_a_published_snapshot_names_the_same_pending_rows_as_validation(tmp_path):
+    from howlplane.control_plane import backlog_source
+    repo = _backlog_repo(tmp_path)
+    _git(repo, "init", "-q")
+
+    written = publish_status({"state": "idle"}, default_publish_path(repo))
+
+    pending = json.loads(written.read_text(encoding="utf-8"))["pending"]
+    eligible = [r for r in backlog_source.pending_projection(repo)["rows"] if r["eligible"]]
+    assert [(*_identity(r), r["rank"], r["score"]) for r in pending["rows"]] == [
+        (*_identity(r), r["rank"], r["score"]) for r in eligible]
+    first = pending["rows"][0]
+    assert _identity(backlog_source.validate_pending_row(repo, first["item_id"])) == _identity(first)
+    assert (pending["files_read"], pending["excluded_count"], pending["truncated"]) == (["improvements.md"], 1, False)
+
+
+def test_the_snapshot_pending_rows_carry_no_titles_or_status_text(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "improvements.md").write_text("\n".join([
+        "## Ranked Backlog",
+        "| # | Title | Status | Score | Rationale |",
+        "| --- | --- | --- | --- | --- |",
+        f"| 7 | [Leak {GITHUB_TOKEN} {HOST_PATH}](#7-leak) | Pending | 2.0 | {BEARER} |",
+        f"| 8 | [Near miss](#8-near-miss) | Pending, waiting on {HOME_PATH} | 2.0 | wait |",
+    ]), encoding="utf-8")
+    _git(repo, "init", "-q")
+
+    body = publish_status({"state": "idle"}, default_publish_path(repo)).read_text(encoding="utf-8")
+
+    pending = json.loads(body)["pending"]
+    assert pending["rows"] == [
+        {"item_id": "7", "source_file": "improvements.md", "task_id": "HOWLFRAM-IMP-7", "rank": 1, "score": 2.0}]
+    assert pending["excluded_count"] == 1
+    for text in (GITHUB_TOKEN, BEARER, HOST_PATH, HOME_PATH, "tallgeese", "Leak", "Near miss", "waiting on"):
+        assert text not in body
+
+
+def _row(n, **changes):
+    return {"item_id": str(n), "source_file": "improvements.md", "task_id": f"HOWLFRAM-IMP-{n}", "rank": n,
+            "score": 1.0, "eligible": True, "title": "a title", **changes}
+
+
+def test_the_snapshot_lists_at_most_forty_pending_rows():
+    pending = build_redacted_status({"state": "idle"}, pending={"rows": [_row(n) for n in range(1, 46)]})["pending"]
+
+    assert [r["item_id"] for r in pending["rows"]] == [str(n) for n in range(1, 41)]
+    assert pending["truncated"] is True
+
+
+@pytest.mark.parametrize("change", [
+    {"item_id": "7/../8"}, {"item_id": 7}, {"source_file": "README.md"}, {"source_file": "/etc/passwd"},
+    {"task_id": "HOWLFRAM-IMP-7 " + GITHUB_TOKEN}, {"task_id": None}, {"rank": True}, {"rank": "1"},
+    {"score": "high"}, {"score": True},
+])
+def test_the_snapshot_drops_a_pending_row_it_cannot_vouch_for(change):
+    projection = {"rows": [_row(7, **change), _row(9)], "files_read": ["improvements.md", "/etc/passwd"]}
+
+    pending = build_redacted_status({"state": "idle"}, pending=projection)["pending"]
+
+    assert [r["item_id"] for r in pending["rows"]] == ["9"]
+    assert pending["files_read"] == ["improvements.md"]
+
+
+def test_a_snapshot_publishes_with_null_pending_outside_git_or_on_a_backlog_error(tmp_path, monkeypatch):
+    outside = publish_status({"state": "idle"}, tmp_path / "pub" / "remote-snapshot.json")
+    assert json.loads(outside.read_text(encoding="utf-8"))["pending"] is None
+    assert build_redacted_status({"state": "idle"})["pending"] is None
+
+    repo = _backlog_repo(tmp_path)
+    _git(repo, "init", "-q")
+
+    def unreadable(_repo):
+        raise OSError("backlog unreadable")
+
+    monkeypatch.setattr(status_publish, "pending_projection", unreadable)
+    written = publish_status({"state": "idle"}, default_publish_path(repo))
+    snapshot = json.loads(written.read_text(encoding="utf-8"))
+    assert snapshot["pending"] is None and snapshot["state"] == "idle"
