@@ -82,7 +82,9 @@ A file cannot contain the SHA of the commit that stores it, so the reader
 derives identity from Git: `path` (repository-relative), `tip_sha` (the commit
 that last touched the snapshot) and `head_sha`. Board shows `tip_sha` to prove
 it is projecting the Git tip and not a side channel. These values are not
-fields in the v1 document.
+fields in the v1 document. In a shallow clone whose history may stop before
+that commit, `tip_sha` is null instead of the commit where the clone's history
+starts; `git fetch --unshallow` makes it readable (issues.md #43).
 
 ### Pending row identity and validation evidence
 

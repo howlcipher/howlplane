@@ -341,6 +341,76 @@ def test_factory_snapshot_cli_absent_is_not_healthy(tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)["freshness"] == "SNAPSHOT_ABSENT"
 
 
+# --- A shallow clone's boundary is not the snapshot's tip (issues.md #43) ---
+
+def _git(repo, *args):
+    import subprocess
+    return subprocess.run(["git", "-C", str(repo), "-c", "user.email=a@b", "-c", "user.name=n", *args],
+                          capture_output=True, text=True, check=True).stdout.strip()
+
+
+@pytest.fixture
+def snapshot_history(tmp_path):
+    """root, pre, the snapshot commit, then two commits that leave the snapshot alone."""
+    from datetime import datetime, timezone
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    _git(origin, "init", "-q")
+    shas = {}
+    for name in ("root", "pre", "snapshot", "a", "b"):
+        if name == "snapshot":
+            _snapshot_file(origin, datetime.now(timezone.utc).isoformat())
+        else:
+            (origin / name).write_text(name)
+        _git(origin, "add", "-A")
+        _git(origin, "commit", "-q", "-m", name)
+        shas[name] = _git(origin, "rev-parse", "HEAD")
+    return origin, shas
+
+
+@pytest.mark.parametrize("depth, tip", [
+    (None, "snapshot"),  # full history
+    (4, "snapshot"),  # history stops at "pre", so "snapshot" really changed the file
+    (3, None),  # history stops at "snapshot" itself: whether it changed the file cannot be seen
+    (2, None),  # history stops at "a", which git log would name as the tip
+    (1, None),  # history stops at "b", which git log would name as the tip
+])
+def test_a_shallow_clone_never_reports_its_boundary_as_the_snapshot_tip(tmp_path, snapshot_history, depth, tip):
+    origin, shas = snapshot_history
+    clone = tmp_path / "clone"
+    _git(tmp_path, "clone", "-q", *(["--depth", str(depth)] if depth else []), f"file://{origin}", str(clone))
+
+    result = status_publish.read_snapshot(clone / "factory" / "status" / "remote-snapshot.json", repo_root=clone)
+
+    assert result["tip_sha"] == (shas[tip] if tip else None)
+    assert result["head_sha"] == shas["b"] and result["freshness"] == status_publish.FRESH
+
+
+def test_a_shallow_clone_whose_boundary_cannot_be_read_reports_no_tip(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    path = _snapshot_file(tmp_path, datetime.now(timezone.utc).isoformat())
+    answers = {"log": "a" * 40, "rev-parse HEAD": "b" * 40, "rev-parse --is-shallow-repository": "true",
+               "rev-parse --git-path shallow": str(tmp_path / "missing-shallow-file")}
+    monkeypatch.setattr(status_publish, "git_stdout",
+                        lambda repo, args, timeout=10: answers["log" if args[0] == "log" else " ".join(args)])
+
+    result = status_publish.read_snapshot(path, repo_root=tmp_path)
+
+    assert (result["tip_sha"], result["head_sha"]) == (None, "b" * 40)
+
+
+def test_factory_snapshot_cli_says_when_the_tip_is_unknown(tmp_path, snapshot_history, capsys):
+    origin, _ = snapshot_history
+    clone = tmp_path / "clone"
+    _git(tmp_path, "clone", "-q", "--depth", "1", f"file://{origin}", str(clone))
+
+    assert main(["factory", "snapshot", "--repo", str(clone)]) == 0
+
+    out = capsys.readouterr().out
+    assert "Tip: unknown" in out and "git fetch --unshallow" in out
+    assert _git(clone, "rev-parse", "HEAD")[:12] not in out
+
+
 # --- Row 72: Pending identity and validation evidence (read-only, same admit path) ---
 
 def _backlog_repo(tmp_path):

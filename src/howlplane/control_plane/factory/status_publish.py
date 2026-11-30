@@ -174,14 +174,35 @@ def _git_identity(repo_root: Path, path: Path) -> dict:
     """Tip SHA of the commit that last touched the snapshot, plus repository HEAD.
 
     A file cannot contain the SHA of the commit that stores it, so the reader
-    derives it from Git. Both are None when Git or history is unavailable.
+    derives it from Git. Both are None when Git or history is unavailable,
+    including a shallow clone whose history may stop before that commit.
     """
     try:
         rel = path.resolve().relative_to(repo_root.resolve()).as_posix()
     except ValueError:
         return {"path": None, "tip_sha": None, "head_sha": None}
-    return {"path": rel, "tip_sha": git_stdout(repo_root, ["log", "-1", "--format=%H", "--", rel]),
-            "head_sha": git_stdout(repo_root, ["rev-parse", "HEAD"])}
+    tip = git_stdout(repo_root, ["log", "-1", "--format=%H", "--", rel])
+    if tip is not None and _cut_by_shallow_history(repo_root, tip):
+        tip = None
+    return {"path": rel, "tip_sha": tip, "head_sha": git_stdout(repo_root, ["rev-parse", "HEAD"])}
+
+
+def _cut_by_shallow_history(repo_root: Path, commit: str) -> bool:
+    """Whether `commit` is, or may be, where a shallow clone's history stops.
+
+    Such a commit has no parents in the clone, so `git log` sees it add every
+    file: when it is the commit found for the snapshot, the real one may be
+    older and outside the clone. A shallow clone whose list of boundary
+    commits cannot be read counts as cut too.
+    """
+    if git_stdout(repo_root, ["rev-parse", "--is-shallow-repository"]) != "true":
+        return False
+    shallow = git_stdout(repo_root, ["rev-parse", "--git-path", "shallow"])
+    try:
+        boundary = (repo_root / shallow).read_text(encoding="utf-8").split() if shallow else None
+    except OSError:
+        boundary = None
+    return boundary is None or commit in boundary
 
 
 def read_snapshot(
