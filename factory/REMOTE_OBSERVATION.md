@@ -51,6 +51,7 @@ Schema: `howlplane.factory.status/v1`.
 | `published_at` | When the snapshot was written. The freshness clock |
 | `redacted` | Always `true`; a reader must reject a snapshot without it |
 | `operator` | Stable summary shared with the CLI: `label`, `severity`, `reason_code`, `owner_required`. No free text |
+| `pending` | The ranked `Pending` rows the admit path reads in the checkout that holds the snapshot. `rows` (at most 40) gives each row's `item_id`, `source_file`, `task_id`, `rank` and `score`; `files_read`, `excluded_count` and `truncated` complete it. No titles, statuses or reasons. Null when that checkout is not a Git checkout or its backlog cannot be read |
 
 The writer does not copy workspace paths, worktree paths, process command
 lines, provider inventory, or raw task output (`recent_completed`,
@@ -96,7 +97,10 @@ existing `BacklogSource` admit path already reads: `item_id` plus
 would accept it, the detail-section hash, who recorded it and the repository
 HEAD. Committing that output gives a record rebuildable from Git. These
 commands are read-only: there is still one admit path, no second queue, no
-supervisor lock, and no trusted `owner_direction`.
+supervisor lock, and no trusted `owner_direction`. The published snapshot
+carries the same rows under `pending`, read the same way on the host, so a
+reader can match a row id across the snapshot, `factory pending` and the
+validation evidence from Git alone.
 
 ### Ownership: Plane, Board, Factory
 

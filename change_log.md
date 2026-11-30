@@ -33,6 +33,8 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- The published Factory snapshot carries the admit path's `Pending` rows under `pending` (improvements.md #72). Each row gives only its `item_id`, `source_file`, `task_id`, rank and score, read from the checkout that holds the snapshot, so a remote reader can match a row id across the snapshot, `factory pending` and `--validate` evidence from Git. Titles, statuses and exclusion reasons stay out, at most 40 rows are listed, and a backlog that cannot be read leaves the field null without stopping the publish. The schema stays `howlplane.factory.status/v1`; the field is additive.
+
 - `howlplane work` warns before each implementation attempt about every command the task's constraints or acceptance criteria tell the worker to run (quoted after "run", "execute" or "invoke") that the worker's execution profile does not grant (improvements.md #88). It prints `CONSTRAINT NOT GRANTED` and records `constraint_command_not_granted`; nothing is refused and no grant changes. Workers with no execution profile are recorded as `constraint_commands_unchecked`.
 - `howlplane tui` operator improvements (ADR 0010 amendment):
   - a pasted `y` or `yes` can no longer confirm a run, because the runtime now marks pasted lines;

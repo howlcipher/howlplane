@@ -9,13 +9,17 @@ Callers on the Factory host publish it; remote roles only read the file.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence, Union
 
 from howlplane.control_plane.atomic_io import atomic_write_text
+from howlplane.control_plane.backlog_source import DEFAULT_BACKLOG_FILES, pending_projection
 from howlplane.control_plane.git_env import git_stdout
+
+logger = logging.getLogger(__name__)
 
 
 STATUS_SCHEMA = "howlplane.factory.status/v1"
@@ -32,6 +36,9 @@ SNAPSHOT_INVALID = "SNAPSHOT_INVALID"
 OWNER_REQUIRED = "OWNER_REQUIRED"
 _MAX_TEXT = 500
 _MAX_BLOCKERS = 40
+_MAX_PENDING_ROWS = 40
+_PENDING_ITEM_ID = re.compile(r"^[0-9]{1,9}$")
+_PENDING_TASK_ID = re.compile(r"^[A-Z]{1,20}-(?:BUG|IMP)-[0-9]{1,9}$")
 _MISSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 _AUTHORITY_VALUES = frozenset({
     "strict",
@@ -113,8 +120,13 @@ def build_redacted_status(
     *,
     mission_campaign_id: Optional[str] = None,
     published_at: Optional[str] = None,
+    pending: Optional[Mapping[str, Any]] = None,
 ) -> dict:
-    """Project supervisor status onto the public snapshot shape."""
+    """Project supervisor status onto the public snapshot shape.
+
+    `pending` is a `backlog_source.pending_projection`; only its identity
+    fields reach the snapshot.
+    """
     repository = repository_slug(status)
     dispatch = status.get("current_dispatch_id")
     if isinstance(dispatch, str) and dispatch.strip():
@@ -167,7 +179,62 @@ def build_redacted_status(
         "run_mode": _plain(status.get("run_mode")),
         "authority": authority if authority in _AUTHORITY_VALUES else None,
         "operator": _operator_summary(status),
+        "pending": _pending_summary(pending),
     }
+
+
+def _pending_summary(projection: Optional[Mapping[str, Any]]) -> Optional[dict]:
+    """Identity-only view of the admit path's Pending rows, or None.
+
+    Each listed row carries the identity a validation record also carries, so
+    the snapshot, `factory pending` and `--validate` can be compared from Git.
+    Titles stay out. An exclusion reason embeds the row's status cell, which is
+    free text, so excluded rows are only counted.
+    """
+    if not isinstance(projection, Mapping) or not isinstance(projection.get("rows"), list):
+        return None
+    rows = [row for row in projection["rows"] if isinstance(row, Mapping)]
+    kept = [summary for summary in (_pending_row(row) for row in rows if row.get("eligible") is True)
+            if summary is not None]
+    files = projection.get("files_read")
+    return {
+        "files_read": [name for name in files if name in DEFAULT_BACKLOG_FILES] if isinstance(files, list) else [],
+        "rows": kept[:_MAX_PENDING_ROWS],
+        "truncated": len(kept) > _MAX_PENDING_ROWS,
+        "excluded_count": sum(1 for row in rows if row.get("eligible") is False),
+    }
+
+
+def _pending_row(row: Mapping[str, Any]) -> Optional[dict]:
+    item_id, source_file, task_id = row.get("item_id"), row.get("source_file"), row.get("task_id")
+    rank, score = row.get("rank"), row.get("score")
+    identity_ok = (isinstance(item_id, str) and _PENDING_ITEM_ID.match(item_id) is not None
+                   and source_file in DEFAULT_BACKLOG_FILES
+                   and isinstance(task_id, str) and _PENDING_TASK_ID.match(task_id) is not None)
+    rank_ok = isinstance(rank, int) and not isinstance(rank, bool)
+    score_ok = score is None or (isinstance(score, (int, float)) and not isinstance(score, bool))
+    if not (identity_ok and rank_ok and score_ok):
+        return None
+    return {"item_id": item_id, "source_file": source_file, "task_id": task_id, "rank": rank, "score": score}
+
+
+def _checkout_pending(destination: Path) -> Optional[dict]:
+    """Pending projection of the Git checkout that holds the snapshot, or None.
+
+    The same read `factory pending` and `--validate` use. A failure leaves the
+    snapshot's `pending` null and never stops the publish.
+    """
+    start = destination.parent
+    while not start.is_dir() and start != start.parent:
+        start = start.parent
+    top = git_stdout(start, ["rev-parse", "--show-toplevel"])
+    if top is None:
+        return None
+    try:
+        return pending_projection(Path(top))
+    except Exception:
+        logger.warning("the snapshot's Pending rows could not be read", exc_info=True)
+        return None
 
 
 def _git_identity(repo_root: Path, path: Path) -> dict:
@@ -292,6 +359,7 @@ def publish_status(
         status,
         mission_campaign_id=mission_campaign_id,
         published_at=published_at,
+        pending=_checkout_pending(destination),
     )
     payload = json.dumps(snapshot, indent=2, ensure_ascii=True) + "\n"
     atomic_write_text(destination, payload)
