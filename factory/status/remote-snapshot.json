@@ -1,7 +1,7 @@
 {
   "schema": "howlplane.factory.status/v1",
   "redacted": true,
-  "published_at": "2026-09-29T20:52:57.875992+00:00",
+  "published_at": "2026-12-01T01:48:08.651913+00:00",
   "campaign_id": "626fbc7d0aed64d2d8dcbd09",
   "mission_campaign_id": "2026-09-27-continuous-improvement",
   "repository": "howlcipher/howlplane",
@@ -27,9 +27,51 @@
   "last_successful_tick_at": "2026-09-28T21:26:04.141954+00:00",
   "last_error": null,
   "failure_count": 0,
+  "backoff": {
+    "reason": null,
+    "attempt": null,
+    "delay_seconds": null
+  },
   "stopped_reason": "operator_stop",
   "objective": "Continuously develop Grocery Optimizer and improve the Howl ecosystem, HowlPlane, and HowlFrame based on verified evidence, always selecting the highest-value justified executable work across the four repositories.",
   "target_mode": "ecosystem",
   "run_mode": "continuous",
-  "authority": null
+  "authority": null,
+  "operator": {
+    "label": "OWNER REQUIRED",
+    "severity": "attention",
+    "reason_code": "OWNER_REQUIRED",
+    "owner_required": true
+  },
+  "pending": {
+    "files_read": [
+      "issues.md",
+      "improvements.md"
+    ],
+    "rows": [
+      {
+        "item_id": "70",
+        "source_file": "improvements.md",
+        "task_id": "HOWLFRAM-IMP-70",
+        "rank": 1,
+        "score": 4.0
+      },
+      {
+        "item_id": "72",
+        "source_file": "improvements.md",
+        "task_id": "HOWLFRAM-IMP-72",
+        "rank": 2,
+        "score": 2.0
+      },
+      {
+        "item_id": "74",
+        "source_file": "improvements.md",
+        "task_id": "HOWLFRAM-IMP-74",
+        "rank": 3,
+        "score": 1.0
+      }
+    ],
+    "truncated": false,
+    "excluded_count": 0
+  }
 }
