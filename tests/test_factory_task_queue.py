@@ -671,3 +671,42 @@ def test_supersede_never_leaves_two_resumable_sessions_on_one_worktree(tmp_path,
     factory_for(path, launcher=launcher).run(no_progress=True)
 
     assert observed == [[]], "the old revision is retired before the new session is created"
+
+
+def test_factory_fresh_launch_records_exact_session(tmp_path, env, monkeypatch):
+    repo = repository(tmp_path)
+    queue = write_queue(tmp_path, [task("A", repo)])
+    factory = factory_for(queue)
+    get_sessions = module._sessions
+
+    def launch(args):
+        assert factory.ledger.records[-1]["session_id"] == args._factory_session_id
+        code = orchestration.command(args)
+        monkeypatch.setattr(module, "_sessions", lambda path: [
+            {"id": "0" * 32, "status": "HANDOFF REQUIRED"}, *get_sessions(path),
+        ])
+        return code
+
+    factory.launcher = launch
+    [result] = factory.run(no_progress=True)["results"]
+
+    assert result["session_id"] == factory.ledger.records[0]["session_id"]
+    assert load_session(result["session_id"])["goal"] == "Goal A"
+    assert result["status"] == "COMPLETE"
+
+
+def test_factory_interrupted_start_does_not_guess_session(tmp_path, env, monkeypatch):
+    repo = repository(tmp_path)
+    queue = write_queue(tmp_path, [task("A", repo)])
+    factory = factory_for(queue)
+    queued = factory.tasks[0]
+    factory.ledger.append({"event": "started", "task_id": queued.id,
+                           "fingerprint": queued.fingerprint, "session_id": "1" * 32})
+    monkeypatch.setattr(module, "_find_session", lambda *args, **kwargs: {
+        "id": "0" * 32, "status": "COMPLETE",
+    })
+
+    outcome = factory.ledger.outcome(queued)
+
+    assert outcome["status"] == module.INTERRUPTED
+    assert outcome["session_id"] is None

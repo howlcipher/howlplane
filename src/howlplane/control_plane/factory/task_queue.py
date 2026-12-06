@@ -38,6 +38,7 @@ import json
 import os
 import re
 import sys
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, TextIO
@@ -285,7 +286,9 @@ class Ledger:
             return None
         latest = runs[-1]
         if latest["event"] == "started":
-            session = _load_session(latest.get("session_id")) or _find_session(task, since=latest["at"])
+            session_id = latest.get("session_id")
+            session = (_load_session(session_id) if session_id
+                       else _find_session(task, since=latest["at"]))
             status = session["status"] if session else INTERRUPTED
             return {**latest, "event": "finished", "status": status, "session_id": session and session["id"],
                     "live": bool(session)}
@@ -583,11 +586,9 @@ class QueueFactory:
 
     def _launch(self, dispatch: Dispatch, args: argparse.Namespace) -> dict[str, Any]:
         task = dispatch.task
-        before = {doc["id"] for doc in _sessions(task.repo)}
+        session_id = dispatch.session_id or uuid.uuid4().hex
         started = {"event": "started", "task_id": task.id, "fingerprint": task.fingerprint, "action": dispatch.action,
-                   "run_id": self.run_id, "repo": str(task.repo)}
-        if dispatch.session_id:
-            started["session_id"] = dispatch.session_id
+                   "run_id": self.run_id, "repo": str(task.repo), "session_id": session_id}
         if self.mission:
             mapping = self.mission.contract["tasks"][task.id]
             started.update(mission_id=self.mission.contract["mission_id"],
@@ -597,16 +598,13 @@ class QueueFactory:
         self.ledger.append(started)
         error = None
         try:
-            exit_code = self.launcher(args)
+            launch_args = argparse.Namespace(**vars(args), _factory_session_id=session_id)
+            exit_code = self.launcher(launch_args)
         except KeyboardInterrupt:
             exit_code = 130
         except Exception as exc:  # the session's own failure is evidence, not a factory crash
             exit_code, error = 1, str(exc)
-        if dispatch.session_id:
-            session = _load_session(dispatch.session_id)
-        else:
-            created = [doc for doc in _sessions(task.repo) if doc["id"] not in before]
-            session = created[0] if created else None
+        session = _load_session(session_id)
         if session:
             status = session["status"]
         else:
