@@ -782,7 +782,8 @@ def test_factory_retains_legacy_start_recovery(tmp_path, env, monkeypatch):
     assert factory.ledger.outcome(queued)["session_id"] == "0" * 32
 
 
-def test_factory_refuses_creation_over_existing_reserved_session(tmp_path, env, monkeypatch):
+@pytest.mark.parametrize("operation", ["start", "symlink", "inspect", "discard", "resume"])
+def test_factory_rejects_invalid_reserved_session_operations(tmp_path, env, monkeypatch, operation):
     repo = repository(tmp_path)
     queue = write_queue(tmp_path, [task("A", repo)])
     factory = factory_for(queue)
@@ -793,8 +794,19 @@ def test_factory_refuses_creation_over_existing_reserved_session(tmp_path, env, 
     args = factory.tasks[0].launch_args(True, True, 30)
     args._factory_session_id = existing_id
     monkeypatch.setattr(orchestration, "setup", lambda *args: pytest.fail("unexpected setup"))
+    message = "already exists"
+    if operation == "symlink":
+        args._factory_session_id = "f" * 32
+        orchestration.path_for(orchestration.state_root(), args._factory_session_id).symlink_to(manifest)
+    elif operation in {"inspect", "discard"}:
+        args.input = operation
+        message = "requires a start or resume"
+    elif operation == "resume":
+        args.input = operation
+        monkeypatch.setattr(orchestration, "active_sessions", lambda *args: [{"id": "0" * 32}])
+        message = "No unfinished session"
 
-    with pytest.raises(orchestration.OrchestrateRequestError, match="already exists"):
+    with pytest.raises(orchestration.OrchestrateRequestError, match=message):
         orchestration.command(args)
 
     assert manifest.read_bytes() == original
