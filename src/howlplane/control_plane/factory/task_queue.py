@@ -598,7 +598,7 @@ class QueueFactory:
         self.ledger.append(started)
         error = None
         try:
-            launch_args = argparse.Namespace(**vars(args), _factory_session_id=session_id)
+            launch_args = argparse.Namespace(**{**vars(args), "_factory_session_id": session_id})
             exit_code = self.launcher(launch_args)
         except KeyboardInterrupt:
             exit_code = 130

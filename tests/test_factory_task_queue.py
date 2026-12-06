@@ -125,10 +125,10 @@ def test_runs_only_approved_tasks_in_priority_order_and_records_sessions(tmp_pat
     assert summary["skipped"] == {"DRAFT": "status PROPOSED is not APPROVED"}
     assert summary["stop_reason"] == "no eligible task remains"
     assert path.read_bytes() == original, "the factory must never write the human-owned queue"
-    starts = {row["task_id"]: row["session_id"] for row in factory_for(path).ledger.records
+    starts = {row["task_id"]: row for row in factory_for(path).ledger.records
               if row["event"] == "started"}
     for result in summary["results"]:
-        assert result["session_id"] == starts[result["task_id"]]
+        assert result["session_id"] == starts[result["task_id"]]["session_id"]
         session = orchestration.safe_load_json(orchestration.path_for(orchestration.state_root(), result["session_id"]))
         assert session["goal"] == f"Goal {result['task_id']}" and session["status"] == "COMPLETE"
 
@@ -742,3 +742,59 @@ def test_factory_resume_selects_recorded_active_session(tmp_path, env, monkeypat
     assert result["session_id"] == session_id
     assert selected == [session_id]
     assert "error" not in result
+
+
+def test_factory_recovers_reserved_session_without_finish(tmp_path, env):
+    repo = repository(tmp_path)
+    queue = write_queue(tmp_path, [task("A", repo)])
+    factory = factory_for(queue)
+
+    class CoordinatorStopped(BaseException):
+        pass
+
+    def launch(args):
+        orchestration.command(args)
+        raise CoordinatorStopped
+
+    factory.launcher = launch
+    with pytest.raises(CoordinatorStopped):
+        factory.run(no_progress=True)
+
+    recovered = factory_for(queue)
+    [started] = recovered.ledger.records
+    outcome = recovered.ledger.outcome(recovered.tasks[0])
+    assert started["event"] == "started"
+    assert outcome["session_id"] == started["session_id"]
+    assert outcome["status"] == "COMPLETE"
+    assert outcome["live"] is True
+
+
+def test_factory_retains_legacy_start_recovery(tmp_path, env, monkeypatch):
+    repo = repository(tmp_path)
+    queue = write_queue(tmp_path, [task("A", repo)])
+    factory = factory_for(queue)
+    queued = factory.tasks[0]
+    factory.ledger.append({"event": "started", "task_id": queued.id,
+                           "fingerprint": queued.fingerprint})
+    monkeypatch.setattr(module, "_find_session", lambda *args, **kwargs: {
+        "id": "0" * 32, "status": "COMPLETE",
+    })
+    assert factory.ledger.outcome(queued)["session_id"] == "0" * 32
+
+
+def test_factory_refuses_creation_over_existing_reserved_session(tmp_path, env, monkeypatch):
+    repo = repository(tmp_path)
+    queue = write_queue(tmp_path, [task("A", repo)])
+    factory = factory_for(queue)
+    [result] = factory.run(no_progress=True)["results"]
+    existing_id = result["session_id"]
+    manifest = orchestration.path_for(orchestration.state_root(), existing_id)
+    original = manifest.read_bytes()
+    args = factory.tasks[0].launch_args(True, True, 30)
+    args._factory_session_id = existing_id
+    monkeypatch.setattr(orchestration, "setup", lambda *args: pytest.fail("unexpected setup"))
+
+    with pytest.raises(orchestration.OrchestrateRequestError, match="already exists"):
+        orchestration.command(args)
+
+    assert manifest.read_bytes() == original
