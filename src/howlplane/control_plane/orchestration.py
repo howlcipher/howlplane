@@ -2097,6 +2097,8 @@ def command(args: argparse.Namespace) -> int:
     with locked(root):
         active = active_sessions(root, repo)
         operation = args.input if args.input in {"resume", "inspect", "discard"} else None
+        if factory_session_id and operation in {"inspect", "discard"}:
+            raise OrchestrateRequestError("Factory session binding requires a start or resume")
         if active and operation is None and not factory_session_id and not args.separate and sys.stdin.isatty():
             choice = question("Unfinished session: Resume, Inspect, Discard, or Start separate", "Resume").lower()
             if choice == "start separate":
@@ -2202,11 +2204,13 @@ def command(args: argparse.Namespace) -> int:
                 raise OrchestrateRequestError("Unfinished session exists. Use orchestrate resume, inspect, discard, or a separate Git worktree",
                                                 "Resume, inspect or discard it, or use a distinct Git worktree with --separate.",
                                                 "howlplane orchestrate inspect")
+            if factory_session_id:
+                reserved = path_for(root, factory_session_id)
+                if reserved.exists() or reserved.is_symlink():
+                    raise OrchestrateRequestError("Orchestration session ID already exists")
             doc = setup(args, repo)
             doc["retain_report"] = args.retain_report
             path = path_for(root, doc["id"])
-            if path.exists() or path.is_symlink():
-                raise ValueError("Orchestration session ID already exists")
             save(path, doc, doc["lease"]["token"])
     progress = SessionProgress(
         doc,

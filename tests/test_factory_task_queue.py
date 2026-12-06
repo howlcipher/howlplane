@@ -125,7 +125,10 @@ def test_runs_only_approved_tasks_in_priority_order_and_records_sessions(tmp_pat
     assert summary["skipped"] == {"DRAFT": "status PROPOSED is not APPROVED"}
     assert summary["stop_reason"] == "no eligible task remains"
     assert path.read_bytes() == original, "the factory must never write the human-owned queue"
+    starts = {row["task_id"]: row["session_id"] for row in factory_for(path).ledger.records
+              if row["event"] == "started"}
     for result in summary["results"]:
+        assert result["session_id"] == starts[result["task_id"]]
         session = orchestration.safe_load_json(orchestration.path_for(orchestration.state_root(), result["session_id"]))
         assert session["goal"] == f"Goal {result['task_id']}" and session["status"] == "COMPLETE"
 
@@ -710,3 +713,32 @@ def test_factory_interrupted_start_does_not_guess_session(tmp_path, env, monkeyp
 
     assert outcome["status"] == module.INTERRUPTED
     assert outcome["session_id"] is None
+
+
+def test_factory_resume_selects_recorded_active_session(tmp_path, env, monkeypatch):
+    repo = repository(tmp_path)
+    queue, session_id = handed_off(tmp_path, monkeypatch, env, repo)
+    sessions = orchestration.active_sessions
+    worker_run = orchestration.run
+    selected = []
+
+    def resume(args):
+        def competing_first(root, path, **kwargs):
+            return [{"id": "0" * 32}, *sessions(root, path, **kwargs)]
+
+        def assert_selected(document, *args):
+            selected.append(document["id"])
+            return worker_run(document, *args)
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(orchestration, "active_sessions", competing_first)
+            scoped.setattr(orchestration, "run", assert_selected)
+            return orchestration.command(args)
+
+    monkeypatch.setattr(orchestration, "execute_assignment", worker(env))
+    factory = factory_for(queue, retry={"A"}, launcher=resume)
+    [result] = factory.run(no_progress=True)["results"]
+
+    assert result["session_id"] == session_id
+    assert selected == [session_id]
+    assert "error" not in result
