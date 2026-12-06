@@ -676,10 +676,14 @@ def test_supersede_never_leaves_two_resumable_sessions_on_one_worktree(tmp_path,
     assert observed == [[]], "the old revision is retired before the new session is created"
 
 
-def test_factory_fresh_launch_records_exact_session(tmp_path, env, monkeypatch):
+@pytest.fixture
+def single_factory(tmp_path, env):
     repo = repository(tmp_path)
-    queue = write_queue(tmp_path, [task("A", repo)])
-    factory = factory_for(queue)
+    return factory_for(write_queue(tmp_path, [task("A", repo)]))
+
+
+def test_factory_fresh_launch_records_exact_session(single_factory, monkeypatch):
+    factory = single_factory
     get_sessions = module._sessions
     launch_args = module.QueueTask.launch_args
 
@@ -691,7 +695,7 @@ def test_factory_fresh_launch_records_exact_session(tmp_path, env, monkeypatch):
     monkeypatch.setattr(module.QueueTask, "launch_args", args_with_old_binding)
 
     def launch(args):
-        [started] = factory_for(queue).ledger.records
+        [started] = module.Ledger(factory.ledger.path).records
         assert started["event"] == "started"
         assert started["session_id"] == args._factory_session_id != "0" * 32
         code = orchestration.command(args)
@@ -708,21 +712,22 @@ def test_factory_fresh_launch_records_exact_session(tmp_path, env, monkeypatch):
     assert result["status"] == "COMPLETE"
 
 
-def test_factory_interrupted_start_does_not_guess_session(tmp_path, env, monkeypatch):
-    repo = repository(tmp_path)
-    queue = write_queue(tmp_path, [task("A", repo)])
-    factory = factory_for(queue)
+@pytest.mark.parametrize("recorded", [True, False], ids=["reserved", "legacy"])
+def test_factory_interrupted_start_recovery(single_factory, monkeypatch, recorded):
+    factory = single_factory
     queued = factory.tasks[0]
-    factory.ledger.append({"event": "started", "task_id": queued.id,
-                           "fingerprint": queued.fingerprint, "session_id": "1" * 32})
+    started = {"event": "started", "task_id": queued.id, "fingerprint": queued.fingerprint}
+    if recorded:
+        started["session_id"] = "1" * 32
+    factory.ledger.append(started)
     monkeypatch.setattr(module, "_find_session", lambda *args, **kwargs: {
         "id": "0" * 32, "status": "COMPLETE",
     })
 
     outcome = factory.ledger.outcome(queued)
 
-    assert outcome["status"] == module.INTERRUPTED
-    assert outcome["session_id"] is None
+    assert outcome["status"] == (module.INTERRUPTED if recorded else "COMPLETE")
+    assert outcome["session_id"] == (None if recorded else "0" * 32)
 
 
 def test_factory_resume_selects_recorded_active_session(tmp_path, env, monkeypatch):
@@ -754,10 +759,8 @@ def test_factory_resume_selects_recorded_active_session(tmp_path, env, monkeypat
     assert "error" not in result
 
 
-def test_factory_recovers_reserved_session_without_finish(tmp_path, env, monkeypatch):
-    repo = repository(tmp_path)
-    queue = write_queue(tmp_path, [task("A", repo)])
-    factory = factory_for(queue)
+def test_factory_recovers_reserved_session_without_finish(single_factory, monkeypatch):
+    factory = single_factory
 
     class CoordinatorStopped(BaseException):
         pass
@@ -770,34 +773,19 @@ def test_factory_recovers_reserved_session_without_finish(tmp_path, env, monkeyp
     with pytest.raises(CoordinatorStopped):
         factory.run(no_progress=True)
 
-    recovered = factory_for(queue)
-    [started] = recovered.ledger.records
+    recovered = module.Ledger(factory.ledger.path)
+    [started] = recovered.records
     monkeypatch.setattr(module, "_find_session", lambda *args, **kwargs: pytest.fail("unexpected search"))
-    outcome = recovered.ledger.outcome(recovered.tasks[0])
+    outcome = recovered.outcome(factory.tasks[0])
     assert started["event"] == "started"
     assert outcome["session_id"] == started["session_id"]
     assert outcome["status"] == "COMPLETE"
     assert outcome["live"] is True
 
 
-def test_factory_retains_legacy_start_recovery(tmp_path, env, monkeypatch):
-    repo = repository(tmp_path)
-    queue = write_queue(tmp_path, [task("A", repo)])
-    factory = factory_for(queue)
-    queued = factory.tasks[0]
-    factory.ledger.append({"event": "started", "task_id": queued.id,
-                           "fingerprint": queued.fingerprint})
-    monkeypatch.setattr(module, "_find_session", lambda *args, **kwargs: {
-        "id": "0" * 32, "status": "COMPLETE",
-    })
-    assert factory.ledger.outcome(queued)["session_id"] == "0" * 32
-
-
 @pytest.mark.parametrize("operation", ["start", "symlink", "inspect", "discard", "resume", "tty"])
-def test_factory_rejects_invalid_reserved_session_operations(tmp_path, env, monkeypatch, operation):
-    repo = repository(tmp_path)
-    queue = write_queue(tmp_path, [task("A", repo)])
-    factory = factory_for(queue)
+def test_factory_rejects_invalid_reserved_session_operations(tmp_path, single_factory, monkeypatch, operation):
+    factory = single_factory
     [result] = factory.run(no_progress=True)["results"]
     existing_id = result["session_id"]
     manifest = orchestration.path_for(orchestration.state_root(), existing_id)
