@@ -782,7 +782,7 @@ def test_factory_retains_legacy_start_recovery(tmp_path, env, monkeypatch):
     assert factory.ledger.outcome(queued)["session_id"] == "0" * 32
 
 
-@pytest.mark.parametrize("operation", ["start", "symlink", "inspect", "discard", "resume"])
+@pytest.mark.parametrize("operation", ["start", "symlink", "inspect", "discard", "resume", "tty"])
 def test_factory_rejects_invalid_reserved_session_operations(tmp_path, env, monkeypatch, operation):
     repo = repository(tmp_path)
     queue = write_queue(tmp_path, [task("A", repo)])
@@ -805,6 +805,11 @@ def test_factory_rejects_invalid_reserved_session_operations(tmp_path, env, monk
         args.input = operation
         monkeypatch.setattr(orchestration, "active_sessions", lambda *args: [{"id": "0" * 32}])
         message = "No unfinished session"
+    elif operation == "tty":
+        monkeypatch.setattr(orchestration, "active_sessions", lambda *args: [{"id": "0" * 32}])
+        monkeypatch.setattr(orchestration.sys.stdin, "isatty", lambda: True)
+        monkeypatch.setattr(orchestration, "question", lambda *args: pytest.fail("unexpected prompt"))
+        message = "Unfinished session exists"
 
     with pytest.raises(orchestration.OrchestrateRequestError, match=message):
         orchestration.command(args)
