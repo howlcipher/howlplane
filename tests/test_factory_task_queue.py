@@ -125,7 +125,10 @@ def test_runs_only_approved_tasks_in_priority_order_and_records_sessions(tmp_pat
     assert summary["skipped"] == {"DRAFT": "status PROPOSED is not APPROVED"}
     assert summary["stop_reason"] == "no eligible task remains"
     assert path.read_bytes() == original, "the factory must never write the human-owned queue"
+    starts = {row["task_id"]: row["session_id"] for row in factory_for(path).ledger.records
+              if row["event"] == "started"}
     for result in summary["results"]:
+        assert result["session_id"] == starts[result["task_id"]]
         session = orchestration.safe_load_json(orchestration.path_for(orchestration.state_root(), result["session_id"]))
         assert session["goal"] == f"Goal {result['task_id']}" and session["status"] == "COMPLETE"
 
@@ -671,3 +674,149 @@ def test_supersede_never_leaves_two_resumable_sessions_on_one_worktree(tmp_path,
     factory_for(path, launcher=launcher).run(no_progress=True)
 
     assert observed == [[]], "the old revision is retired before the new session is created"
+
+
+@pytest.fixture
+def single_factory(tmp_path, env):
+    repo = repository(tmp_path)
+    return factory_for(write_queue(tmp_path, [task("A", repo)]))
+
+
+def test_factory_fresh_launch_records_exact_session(single_factory, monkeypatch):
+    factory = single_factory
+    get_sessions = module._sessions
+    launch_args = module.QueueTask.launch_args
+
+    def args_with_old_binding(queued, *args, **kwargs):
+        options = launch_args(queued, *args, **kwargs)
+        options._factory_session_id = "0" * 32
+        return options
+
+    monkeypatch.setattr(module.QueueTask, "launch_args", args_with_old_binding)
+
+    def launch(args):
+        [started] = module.Ledger(factory.ledger.path).records
+        assert started["event"] == "started"
+        assert started["session_id"] == args._factory_session_id != "0" * 32
+        code = orchestration.command(args)
+        monkeypatch.setattr(module, "_sessions", lambda path: [
+            {"id": "0" * 32, "status": "HANDOFF REQUIRED"}, *get_sessions(path),
+        ])
+        return code
+
+    factory.launcher = launch
+    [result] = factory.run(no_progress=True)["results"]
+
+    assert result["session_id"] == factory.ledger.records[0]["session_id"]
+    assert load_session(result["session_id"])["goal"] == "Goal A"
+    assert result["status"] == "COMPLETE"
+
+
+@pytest.mark.parametrize("recorded", [True, False], ids=["reserved", "legacy"])
+def test_factory_interrupted_start_recovery(single_factory, monkeypatch, recorded):
+    factory = single_factory
+    queued = factory.tasks[0]
+    started = {"event": "started", "task_id": queued.id, "fingerprint": queued.fingerprint}
+    if recorded:
+        started["session_id"] = "1" * 32
+    factory.ledger.append(started)
+    monkeypatch.setattr(module, "_find_session", lambda *args, **kwargs: {
+        "id": "0" * 32, "status": "COMPLETE",
+    })
+
+    outcome = factory.ledger.outcome(queued)
+
+    assert outcome["status"] == (module.INTERRUPTED if recorded else "COMPLETE")
+    assert outcome["session_id"] == (None if recorded else "0" * 32)
+
+
+def test_factory_resume_selects_recorded_active_session(tmp_path, env, monkeypatch):
+    repo = repository(tmp_path)
+    queue, session_id = handed_off(tmp_path, monkeypatch, env, repo)
+    sessions = orchestration.active_sessions
+    worker_run = orchestration.run
+    selected = []
+
+    def resume(args):
+        def competing_first(root, path, **kwargs):
+            return [{"id": "0" * 32}, *sessions(root, path, **kwargs)]
+
+        def assert_selected(document, *args):
+            selected.append(document["id"])
+            return worker_run(document, *args)
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(orchestration, "active_sessions", competing_first)
+            scoped.setattr(orchestration, "run", assert_selected)
+            return orchestration.command(args)
+
+    monkeypatch.setattr(orchestration, "execute_assignment", worker(env))
+    factory = factory_for(queue, retry={"A"}, launcher=resume)
+    [result] = factory.run(no_progress=True)["results"]
+
+    assert result["session_id"] == session_id
+    assert selected == [session_id]
+    assert "error" not in result
+
+
+def test_factory_recovers_reserved_session_without_finish(single_factory, monkeypatch):
+    factory = single_factory
+
+    class CoordinatorStopped(BaseException):
+        pass
+
+    def launch(args):
+        orchestration.command(args)
+        raise CoordinatorStopped
+
+    factory.launcher = launch
+    with pytest.raises(CoordinatorStopped):
+        factory.run(no_progress=True)
+
+    recovered = module.Ledger(factory.ledger.path)
+    [started] = recovered.records
+    monkeypatch.setattr(module, "_find_session", lambda *args, **kwargs: pytest.fail("unexpected search"))
+    outcome = recovered.outcome(factory.tasks[0])
+    assert started["event"] == "started"
+    assert outcome["session_id"] == started["session_id"]
+    assert outcome["status"] == "COMPLETE"
+    assert outcome["live"] is True
+
+
+@pytest.mark.parametrize("operation", ["start", "symlink", "inspect", "discard", "resume", "tty"])
+def test_factory_rejects_invalid_reserved_session_operations(tmp_path, single_factory, monkeypatch, operation):
+    factory = single_factory
+    [result] = factory.run(no_progress=True)["results"]
+    existing_id = result["session_id"]
+    manifest = orchestration.path_for(orchestration.state_root(), existing_id)
+    original = manifest.read_bytes()
+    args = factory.tasks[0].launch_args(True, True, 30)
+    args._factory_session_id = existing_id
+    monkeypatch.setattr(orchestration, "setup", lambda *args: pytest.fail("unexpected setup"))
+    message = "already exists"
+    absent = tmp_path / "absent"
+    if operation == "symlink":
+        args._factory_session_id = "f" * 32
+        orchestration.path_for(orchestration.state_root(), args._factory_session_id).symlink_to(absent)
+    elif operation in {"inspect", "discard"}:
+        args._factory_session_id = "e" * 32
+        args.input = operation
+        message = "requires a start or resume"
+    elif operation == "resume":
+        args.input = operation
+        monkeypatch.setattr(orchestration, "active_sessions", lambda *args: [{"id": "0" * 32}])
+        message = "No unfinished session"
+    elif operation == "tty":
+        args._factory_session_id = "e" * 32
+        monkeypatch.setattr(orchestration, "active_sessions", lambda *args: [{"id": "0" * 32}])
+        monkeypatch.setattr(orchestration.sys.stdin, "isatty", lambda: True)
+        monkeypatch.setattr(orchestration, "question", lambda *args: pytest.fail("unexpected prompt"))
+        message = "Unfinished session exists"
+
+    with pytest.raises(orchestration.OrchestrateRequestError, match=message):
+        orchestration.command(args)
+
+    assert manifest.read_bytes() == original
+    assert not absent.exists()
+    if operation in {"inspect", "discard"}:
+        assert not orchestration.path_for(orchestration.state_root(), args._factory_session_id).exists()

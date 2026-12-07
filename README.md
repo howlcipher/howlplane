@@ -722,6 +722,9 @@ identify a published release by version.
 
 ### Bind a finite queue to an existing mission
 
+Factory reserves a session ID before dispatch and records it in the queue
+ledger. Recovery of these attempts reads that exact session.
+
 `howlplane factory queue QUEUE.json --mission-contract BINDING.json --dry-run --json`
 reads a pinned external mission and reports its accepted lineage, cumulative limits,
 canonical queue, existing attempts, cycles and pending owner decisions. It grants no

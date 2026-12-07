@@ -1180,8 +1180,9 @@ def setup(args: argparse.Namespace, repo: Path) -> dict[str, Any]:
         raise OrchestrateRequestError(f"Selected orchestrator {AGENT_NAMES.get(lead, lead)} does not trust {snapshot['root']} yet "
                          f"(workspace trust policy {resolved_policy['policy']}); prepare it with `howlplane factory prepare` "
                          "or choose `--workspace-trust bypass`")
+    session_id = getattr(args, "_factory_session_id", None) or uuid.uuid4().hex
     return {
-        "schema": SCHEMA, "schema_version": SCHEMA_VERSION, "id": uuid.uuid4().hex, "created_at": now(), "repository": snapshot["root"],
+        "schema": SCHEMA, "schema_version": SCHEMA_VERSION, "id": session_id, "created_at": now(), "repository": snapshot["root"],
         "goal": redact(goal), "constraints": [redact(item) for item in args.constraint],
         "requested_orchestrator": lead, "selected_orchestrator": None if lead == "AUTO" else lead,
         "orchestrator": lead, "agents": agents, "strategy": strategy,
@@ -2092,10 +2093,17 @@ def command(args: argparse.Namespace) -> int:
         raise OrchestrateRequestError("Verification-only mode only resumes an existing acceptance checkpoint")
     repo = Path(args.repo or os.getcwd()).resolve()
     root = state_root()
+    factory_session_id = getattr(args, "_factory_session_id", None)
     with locked(root):
-        active = active_sessions(root, repo)
         operation = args.input if args.input in {"resume", "inspect", "discard"} else None
-        if active and operation is None and not args.separate and sys.stdin.isatty():
+        if factory_session_id and operation in {"inspect", "discard"}:
+            raise OrchestrateRequestError("Factory session binding requires a start or resume")
+        if factory_session_id and operation is None:
+            reserved = path_for(root, factory_session_id)
+            if reserved.exists() or reserved.is_symlink():
+                raise OrchestrateRequestError("Orchestration session ID already exists")
+        active = active_sessions(root, repo)
+        if active and operation is None and not factory_session_id and not args.separate and sys.stdin.isatty():
             choice = question("Unfinished session: Resume, Inspect, Discard, or Start separate", "Resume").lower()
             if choice == "start separate":
                 args.separate = True
@@ -2132,6 +2140,8 @@ def command(args: argparse.Namespace) -> int:
             print(f"Discarded {len(active)} active session(s)")
             return 0
         if operation == "resume":
+            if factory_session_id:
+                active = [doc for doc in active if doc["id"] == factory_session_id]
             if not active:
                 raise OrchestrateRequestError("No unfinished session", "Start a session with a goal, or inspect earlier ones.", "howlplane orchestrate inspect")
             verify = verification_command(args.verify, repo, literal=getattr(args, "verify_is_argv", False))
