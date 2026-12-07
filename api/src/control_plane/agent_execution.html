@@ -5026,8 +5026,8 @@ mode.</p>
             <div class="docstring"><p>Real local inference backend for the canonical Tier-3 local model
 (qwen2.5-coder:7b-instruct) via Ollama's HTTP API (#58 Phase 4).</p>
 
-<p>Truthful attribution: this backend only reports <code>implementing_provider =
-local_ollama</code> when actual local inference executed. Unavailability,
+<p>Truthful attribution: this backend only reports `implementing_provider =
+local_ollama` when actual local inference executed. Unavailability,
 resource constraints, and concurrency contention are returned as
 distinct, non-exhaustion failure classifications (see provider_pool.py's
 <code>detect_exhaustion</code> special-casing of local providers).</p>

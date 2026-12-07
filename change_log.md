@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Factory records the exact orchestration session ID before launch and uses it for finish and interrupted-start recovery.
+
 - `howlplane factory snapshot` named a shallow clone's boundary commit as the snapshot's `tip_sha`, the value Board shows to prove it reads the Git tip (issues.md #43). In a shallow clone of `main` it reported `cafca95`, where the clone's history starts, instead of `6276da3`, the commit that published the snapshot. Where shallow history may hide the real commit, `tip_sha` is now null, and the plain output says the tip is unknown and how to fetch the history.
 - `howlplane resume --json` skipped an implementation attempt record it could not read (issues.md #42). It then named an earlier, failed attempt as the run's execution and reported a run duration that left the unreadable attempt out. Such a record now stays in place as unknown, so those values are null.
 - `howlplane reject` said the leftover changes "could not be listed" when the task's `baseline.json` was not UTF-8; a corrupt baseline now says they "could not be determined" (issues.md #42).

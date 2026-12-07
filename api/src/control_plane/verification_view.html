@@ -130,8 +130,8 @@ checkout, so anything sitting untracked beside the product -- provider
 scratch, task evidence, build caches -- was inside the blast radius of every
 gate that walks the filesystem. HOWLFRAM-SLOPFIX-07S demonstrated the
 consequence: a provider left an isolated source clone under
-<code>.task_runs/&lt;task&gt;/provider_scratch/</code>, and <code>slopslint check --classify
---enforce</code> went from 291 to 1421 <code>go_production</code> clones with the product code
+<code>.task_runs/&lt;task&gt;/provider_scratch/</code>, and `slopslint check --classify
+--enforce<code>went from 291 to 1421</code>go_production` clones with the product code
 untouched.</p>
 
 <p>Externalising new scratch (PR #57) stops the control plane from <em>adding</em> that

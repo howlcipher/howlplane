@@ -74,8 +74,8 @@ and the <code>git -C &lt;dir&gt;</code> argument. A process that inherits them t
 operates on the <em>exporting</em> repository no matter which directory it names.</p>
 
 <p>This was observed in production on 2026-08-26: a <code>pre-push</code> hook ran the test
-suite, whose helpers build throwaway repositories with <code>git init</code> / <code>git
-config</code> / <code>git commit</code>. Every one of those calls landed on the real
+suite, whose helpers build throwaway repositories with <code>git init</code> / ``git
+config<code>/</code>git commit``. Every one of those calls landed on the real
 repository instead, flipping <code>core.bare</code> to true, injecting a committer
 identity, and committing onto the live feature branch.</p>
 
