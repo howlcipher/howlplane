@@ -20,6 +20,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       
+      - name: Check canonical planning placement
+        run: test "$(cat .howlproject)" = howlplane
+
       - name: Set up Python
         uses: actions/setup-python@v7
         with:

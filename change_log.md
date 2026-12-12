@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [0.1.1]
 
+### Changed
+
+- Mark HowlProject canonical planning placement with `.howlproject` (`howlplane`) and check it in the lint workflow. `improvements.md` matches its pinned HowlProject archive and `issues.md` carries a named placement exception. Native readers (`BacklogSource`, Factory discovery, the Board Pending projection) are unchanged and still read both files.
+
 ### Fixed
 
 - Factory records the exact orchestration session ID before launch and uses it for finish and interrupted-start recovery.
