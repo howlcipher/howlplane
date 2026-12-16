@@ -619,7 +619,7 @@ The repository's shared context layer operates as an integrated subsystem within
 - **`AGENTS.md`**: Canonical global engineering context and grounding protocol loaded natively across agents.
 - **Rules (`.agents/rules/`)**: Anti-manipulation, prompt sanitization, and safety constraints.
 - **Skills (`.agents/skills/`)**: 40 domain skills covering software engineering, quality assurance, defensive security, database management, and systems logic.
-- **Prompts (`.agents/prompts/`)**: Canonical multi-agent prompt library (`work_next_item`, `route_task`, `review_change`, `reconcile_reviews`, `verify_change`, `ship_check`).
+- **Prompts (`.agents/prompts/`)**: Canonical multi-agent prompt library (`work_next_item`, `route_task`, `review_change`, `reconcile_reviews`, `verify_change`, `ship_check`). In a repository with a `.howlproject` marker, `work_next_item` starts from the HowlProject roadmap.
 - **Grounding Profile (`USER_PROFILE.md`)**: Local user profile grounding personal context and career materials.
 
 ---
