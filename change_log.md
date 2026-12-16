@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Changed
+
+- `work_next_item` starts from the HowlProject roadmap in repositories that carry a `.howlproject` marker. HowlPlane keeps selecting from its own ledgers until the recorded backlog cutover.
+
 ## [0.1.1]
 
 ### Changed
