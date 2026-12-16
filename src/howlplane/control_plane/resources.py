@@ -19,6 +19,8 @@ PACKAGED_ROOT = Path(__file__).resolve().parent / "data"
 PACKAGED_FILES = (
     ("schemas", "evidence-entry.schema.json"),
     ("contracts", "howlinstinct", "howlinstinct.decision_receipt.v1.schema.json"),
+    ("contracts", "howlproject", "howlproject.error.v1.schema.json"),
+    ("contracts", "howlproject", "howlproject.roadmap.v1.schema.json"),
     ("integrations", "howlframe", "candidate_evaluator.hfbc"),
     ("integrations", "howlframe", "project_context_audit.hfbc"),
     ("integrations", "howlframe", "tui", "tui_app.hfbc"),

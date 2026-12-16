@@ -36,6 +36,8 @@ ENV = [
     "HOWLCREATE_BIN",
     "HOWLWRITER_BIN",
     "HOWLINSTINCT_BIN",
+    "HOWLPROJECT_BIN",
+    "HOWLPROJECT_WORKSPACE",
     "HOWL_FORBID_LOCAL_INFERENCE",
 ]
 
@@ -71,11 +73,15 @@ CONSUMES: List[Dict[str, Any]] = [
      "schemas": ["howlwriter.request/v1"]},
     {"component": "howlwriter", "command": ["native", "write"],
      "flags": ["--request", "--command-config", "--out", "--failure-out"], "schemas": ["howlwriter.copy_package/v1"]},
+    {"component": "howlproject", "command": ["roadmap"],
+     "flags": ["--workspace", "--published", "--revision", "--allow-staged", "--project", "--task", "--for-assignee"],
+     "schemas": ["howlproject.roadmap/v1"], "min_version": "1.3.0"},
 ]
 
 EMITS = {
     ("factory", "improvement"): ["howlplane.improvement_intake/v1"],
     ("reconcile",): [],
+    ("roadmap",): ["howl.result/v1", "howlplane.roadmap_advice/v1"],
     ("interop",): [SCHEMA],
 }
 

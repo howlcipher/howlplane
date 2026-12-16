@@ -121,6 +121,7 @@ include = ["howlplane", "howlplane.*"]
 "howlplane.control_plane" = [
     "data/schemas/*.json",
     "data/contracts/howlinstinct/*.json",
+    "data/contracts/howlproject/*.json",
     "data/integrations/howlframe/*.hfbc",
     "data/integrations/howlframe/tui/*.hfbc",
 ]

@@ -8,6 +8,7 @@ Reference this area for overarching principles that apply across multiple projec
 - [Control Plane](CONTROL_PLANE.md)
 - [Data flows and network egress](data_flows.md)
 - [Factory task queue](FACTORY_QUEUE.md)
+- [Roadmap advice (HowlProject)](ROADMAP_ADVICE.md)
 - [2026-09-29 remote snapshot follow-ons](journals/2026-09-29_team_howlplane_backlog.md)
 - [Local model operation](LOCAL_MODEL.md)
 - [Testing strategy](TESTING.md)

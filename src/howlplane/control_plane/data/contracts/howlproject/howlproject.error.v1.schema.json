@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://howlcipher.github.io/howlproject/contracts/howlproject.error.v1.schema.json",
+  "title": "HowlProject CLI error v1",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "howlproject.error/v1"
+    },
+    "error": {
+      "type": "string",
+      "description": "Human-readable diagnostic. Consumers must use code for control flow."
+    },
+    "code": {
+      "enum": [
+        "invalid_arguments",
+        "invalid_snapshot",
+        "internal_error"
+      ]
+    }
+  },
+  "required": [
+    "schema",
+    "error",
+    "code"
+  ],
+  "additionalProperties": true
+}

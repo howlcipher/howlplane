@@ -1,0 +1,1 @@
+{"schema": "howlproject.error/v1", "error": "stale or unpublished revision; supply the current published commit", "code": "invalid_snapshot"}

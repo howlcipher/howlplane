@@ -1,0 +1,1 @@
+{"schema": "howlproject.error/v1", "error": "one of the arguments --revision --published is required", "code": "invalid_arguments"}

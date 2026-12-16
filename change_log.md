@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- `howlplane roadmap` reads what to work on next from HowlProject 1.3.0 or later, checks it against the published contract at one pinned revision, and reports whether the task may be proposed. It is read-only and grants no authority. See `documentation/ROADMAP_ADVICE.md`.
+
 ### Changed
 
 - `work_next_item` starts from the HowlProject roadmap in repositories that carry a `.howlproject` marker. HowlPlane keeps selecting from its own ledgers until the recorded backlog cutover.
