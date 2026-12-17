@@ -490,8 +490,8 @@ HowlPlane runs the other components as processes and reads their JSON, under the
 [Howl interop contract](https://github.com/howlcipher/howl/blob/main/docs/INTEROP.md).
 `howlplane interop --json` lists every command and flag, the exit codes, and every
 command HowlPlane runs elsewhere (HowlChangeOps `evaluate|approve|execute --json`,
-HowlFrame `run`/`build`, HowlInstinct `decide --json`, HowlDream, HowlCreate and
-HowlWriter); `howl doctor` checks those against the installed versions. Each
+HowlFrame `run`/`build`, HowlInstinct `decide --json`, HowlDream, HowlCreate,
+HowlWriter, and HowlProject `roadmap`); `howl doctor` checks those against the installed versions. Each
 component is found through `HOWL<NAME>_BIN`, then `PATH`, then the Howl-managed
 release, then `~/.local/bin`.
 
@@ -686,6 +686,7 @@ never clears an explicit parent value. Each option requires a path value.
 ## Documentation Index
 
 - [Control Plane Architecture](documentation/CONTROL_PLANE.md)
+- [Roadmap Advice (`howlplane roadmap`)](documentation/ROADMAP_ADVICE.md)
 - [ADR 0006 — Persistent Factory Supervisor](documentation/adr/0006_persistent_factory_supervisor.md)
 - [Configurable AI Resource Pool](documentation/AI_RESOURCE_POOL.md)
 - [Semantic Recommendation (HowlInstinct)](documentation/SEMANTIC_RECOMMENDATION.md)
