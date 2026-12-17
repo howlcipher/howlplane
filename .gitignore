@@ -14,6 +14,12 @@ client_secret.json
 !contracts/howl/*.schema.json
 # Vendored HowlInstinct receipt contract and routing evaluation cases are tracked
 !contracts/howlinstinct/*.schema.json
+# Vendored HowlProject roadmap schemas and synthetic CLI fixtures are tracked
+!contracts/howlproject/*.schema.json
+!contracts/howlproject/fixtures/*.json
+contracts/howlproject/**/credentials.json
+contracts/howlproject/**/token.json
+contracts/howlproject/**/client_secret.json
 !src/howlplane/control_plane/data/**/*.schema.json
 !evals/resource_routing/*.json
 

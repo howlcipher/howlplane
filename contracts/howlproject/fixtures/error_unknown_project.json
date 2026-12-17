@@ -1,0 +1,1 @@
+{"schema": "howlproject.error/v1", "error": "select a registered project with --project", "code": "invalid_snapshot"}
