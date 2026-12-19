@@ -31,6 +31,7 @@ from howlplane.control_plane.agent_execution import (
     WATCHDOG_TERMINATION_STALL,
     PROVIDER_RETRY_AFTER_SECONDS_KEY,
     PROVIDER_FAILURE_CLASS_KEY,
+    has_permitted_data_class,
 )
 from howlplane.control_plane.agent_registry import AgentProfile, AgentRegistry
 from howlplane.control_plane.provider_execution_profile import is_mutating_role
@@ -1687,9 +1688,9 @@ class ProviderPoolManager:
             if profile.requires_explicit_resource_selection and explicit_id != resource_id:
                 exclude(profile, "EXPLICIT_SELECTION_REQUIRED", "operator_permission")
                 continue
-            if profile.requires_explicit_data_policy and task.metadata.get("data_class") not in {
-                "public", "synthetic"
-            }:
+            if profile.requires_explicit_data_policy and not has_permitted_data_class(
+                getattr(task, "metadata", None)
+            ):
                 exclude(profile, "PRIVACY_UNVERIFIED", "egress_policy")
                 continue
             missing = [cap for cap in required if not self._has_capability(profile, cap)]

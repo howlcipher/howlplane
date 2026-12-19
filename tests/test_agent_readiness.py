@@ -266,21 +266,10 @@ def test_opencode_explicit_smoke_ignores_repo_and_uses_empty_scratch(tmp_path, m
 ])
 def test_opencode_live_smoke_requires_verified_billing_path(tmp_path, monkeypatch, overrides):
     log = install(tmp_path, monkeypatch, agents=["opencode"])
-    values = {
-        "enabled": True,
-        "model_id": "opencode-go/kimi-k3.1-pro#high",
-        "included_entitlement_confirmed": True,
-        "paid_overflow_disabled": True,
-        "entitlement_observed_at": datetime.now(timezone.utc),
-        "privacy_confirmed": True,
-        "data_region": "europe_us",
-        "privacy_observed_at": datetime.now(timezone.utc),
-    }
-    values.update(overrides)
     monkeypatch.setitem(
         AgentBackendRegistry._instances,
         "opencode",
-        OpenCodeBackend(operator_settings=operator_settings(**values)),
+        OpenCodeBackend(operator_settings=operator_settings(**overrides)),
     )
 
     summary = by_agent(readiness.evaluate(["opencode"], live=True, smoke_timeout=10))["opencode"]

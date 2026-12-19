@@ -470,6 +470,30 @@ def diagnose_ollama(
     return OllamaDiagnostics(reason=OllamaAvailabilityReason.AVAILABLE, available=True, available_ram_gib=ram_gib)
 
 
+PERMITTED_PLANNING_DATA_CLASSES = frozenset({"public", "synthetic"})
+
+
+def has_permitted_data_class(metadata: Any) -> bool:
+    """True only for an explicit string `public` or `synthetic` classification.
+
+    Any other shape (missing, list, dict, number) is unverified, never an error.
+    """
+    value = metadata.get("data_class") if isinstance(metadata, dict) else None
+    return isinstance(value, str) and value in PERMITTED_PLANNING_DATA_CLASSES
+
+
+def private_temp_root() -> Optional[str]:
+    """A user-owned directory for scratch work, or None for the system default."""
+    root = os.environ.get("XDG_RUNTIME_DIR")
+    try:
+        if root and os.path.isdir(root) and os.access(root, os.W_OK) \
+                and os.stat(root).st_uid == os.getuid():
+            return root
+    except OSError:
+        pass
+    return None
+
+
 class AgentExecutionError(RuntimeError):
     """Raised when an agent execution fails or encounters an unrecoverable error."""
     pass
@@ -781,6 +805,22 @@ class SubprocessAgentBackend(AgentBackend):
             "policy": invocation_policy, "mechanism": workspace_trust.mechanism(self.agent_id, invocation_policy)}
         return result
 
+    @staticmethod
+    def _pump_pipes(
+        selector: selectors.BaseSelector,
+        output: Dict[str, bytearray],
+        timeout: float,
+    ) -> bool:
+        """Read one chunk from each ready pipe; False when nothing was ready."""
+        ready = selector.select(timeout=timeout)
+        for key, _ in ready:
+            data = os.read(key.fileobj.fileno(), 65536)
+            if data:
+                output[key.data].extend(data)
+            else:
+                selector.unregister(key.fileobj)
+        return bool(ready)
+
     def _drain_pipes(
         self,
         selector: selectors.BaseSelector,
@@ -789,20 +829,13 @@ class SubprocessAgentBackend(AgentBackend):
         isolated: bool,
     ) -> None:
         """Collect pending output; isolated groups are read to EOF within a bound."""
-        deadline = time.monotonic() + (2.0 if isolated else 0.0)
+        if not isolated:
+            self._pump_pipes(selector, output, 0)
+            return
+        deadline = time.monotonic() + 2.0
         limit = self.max_output_bytes
         while selector.get_map():
-            remaining = max(0.0, deadline - time.monotonic())
-            ready = selector.select(timeout=remaining if isolated else 0)
-            if not ready:
-                return
-            for key, _ in ready:
-                data = os.read(key.fileobj.fileno(), 65536)
-                if data:
-                    output[key.data].extend(data)
-                else:
-                    selector.unregister(key.fileobj)
-            if not isolated:
+            if not self._pump_pipes(selector, output, max(0.0, deadline - time.monotonic())):
                 return
             if limit is not None and len(output["stdout"]) + len(output["stderr"]) > limit:
                 return
@@ -863,12 +896,7 @@ class SubprocessAgentBackend(AgentBackend):
             output = {"stdout": bytearray(), "stderr": bytearray()}
             watchdog_result: Optional[Dict[str, Any]] = None
             while process.poll() is None:
-                for key, _ in selector.select(timeout=watchdog_interval):
-                    data = os.read(key.fileobj.fileno(), 65536)
-                    if data:
-                        output[key.data].extend(data)
-                    else:
-                        selector.unregister(key.fileobj)
+                self._pump_pipes(selector, output, watchdog_interval)
                 if (
                     self.max_output_bytes is not None
                     and len(output["stdout"]) + len(output["stderr"]) > self.max_output_bytes
@@ -1518,9 +1546,7 @@ class OpenCodeBackend(SubprocessAgentBackend):
         if role != "planning":
             return self._policy_failure(self.agent_id, role, "ROLE_NOT_SUPPORTED")
         metadata = getattr(task, "metadata", None)
-        if not isinstance(metadata, dict) or metadata.get("data_class") not in {
-            "public", "synthetic"
-        }:
+        if not has_permitted_data_class(metadata):
             return self._policy_failure(self.agent_id, role, "PRIVACY_UNVERIFIED")
         model_id = self._model_id()
         configuration_error = self._configuration_error(model_id)
@@ -1552,8 +1578,9 @@ class OpenCodeBackend(SubprocessAgentBackend):
         # A text-only planner needs no repository. It always runs in a fresh
         # empty directory so repository-local OpenCode configuration, plugins
         # or policy files can never apply; the task directory is never its cwd.
-        with tempfile.TemporaryDirectory(prefix="howlplane-opencode-") as config_root, \
-                tempfile.TemporaryDirectory(prefix="howlplane-opencode-cwd-") as empty_cwd:
+        temp_root = private_temp_root()
+        with tempfile.TemporaryDirectory(prefix="howlplane-opencode-", dir=temp_root) as config_root, \
+                tempfile.TemporaryDirectory(prefix="howlplane-opencode-cwd-", dir=temp_root) as empty_cwd:
             config_dir = Path(config_root) / "opencode"
             config_dir.mkdir(mode=0o700)
             policy_path = config_dir / "opencode.json"
@@ -1686,7 +1713,8 @@ class OpenCodeBackend(SubprocessAgentBackend):
         terminal_completed = False
         incomplete_finish = False
         malformed = False
-        delta_seen = False
+        text_format: Optional[str] = None
+        delta_buffer: List[str] = []
         model_mismatch = False
         model_observed: Optional[str] = None
         session_id: Optional[str] = None
@@ -1701,7 +1729,8 @@ class OpenCodeBackend(SubprocessAgentBackend):
                 continue
             try:
                 event = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
+                # Includes nesting too deep for the parser: bounded, not fatal.
                 malformed = True
                 continue
             event_type = event.get("type") if isinstance(event, dict) else None
@@ -1743,22 +1772,33 @@ class OpenCodeBackend(SubprocessAgentBackend):
             if terminal_completed and event_type in self._CONTENT_EVENTS:
                 malformed = True
                 continue
-            if event_type == "text":
-                if isinstance(part.get("text"), str):
+            part_kind = str(part.get("type") or "").lower().replace("-", "_")
+            if event_type.startswith("tool") or part_kind.startswith("tool"):
+                # Any tool activity is a denied-tool attempt, whatever its finish.
+                denied_tools.add("tool")
+            elif event_type == "text":
+                if not isinstance(part.get("text"), str) or text_format == "v2" or delta_buffer:
+                    malformed = True
+                else:
+                    text_format = "v1"
                     text_parts.append(part["text"])
-                else:
-                    malformed = True
             elif event_type == "session.text.delta":
-                if isinstance(data.get("delta"), str):
-                    delta_seen = True
-                    text_parts.append(data["delta"])
+                if not isinstance(data.get("delta"), str) or text_format == "v1":
+                    malformed = True
                 else:
-                    malformed = True
+                    text_format = "v2"
+                    delta_buffer.append(data["delta"])
             elif event_type == "session.text.ended":
-                if not isinstance(data.get("text"), str):
+                completed = data.get("text")
+                if not isinstance(completed, str) or text_format == "v1":
                     malformed = True
-                elif not delta_seen:
-                    text_parts.append(data["text"])
+                else:
+                    text_format = "v2"
+                    # A completed text must equal the deltas streamed for it.
+                    if delta_buffer and "".join(delta_buffer) != completed:
+                        malformed = True
+                    text_parts.append(completed)
+                    delta_buffer = []
             elif event_type == "model":
                 observed = event.get("model")
                 if not isinstance(observed, str) or not self._SAFE_TOKEN.fullmatch(observed):
@@ -1830,6 +1870,8 @@ class OpenCodeBackend(SubprocessAgentBackend):
             if cost is not None:
                 result.metadata["cost"] = cost
 
+        if delta_buffer:
+            text_parts.append("".join(delta_buffer))
         if session_id and events_without_session:
             # Once any identity appears, every content event must carry it.
             malformed = True

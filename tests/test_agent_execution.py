@@ -33,6 +33,10 @@ from tests._opencode_fixtures import (
     completed_result as completed_opencode_result,
     configured_backend as opencode_backend,
     install_fake as install_fake_opencode,
+    install_fake_cli,
+    spawn_child_and_hang,
+    assert_child_reaped,
+    refused_backend,
     operator_settings as opencode_operator_settings,
     process_running,
     task as opencode_task,
@@ -449,8 +453,7 @@ def test_opencode_invocation_binds_model_cwd_policy_and_minimal_environment(tmp_
 
 
 def test_opencode_rejects_caller_model_or_variant_override(tmp_path, monkeypatch):
-    backend = opencode_backend(monkeypatch)
-    monkeypatch.setattr(backend, "_launch", lambda *args, **kwargs: pytest.fail("must not launch"))
+    backend = refused_backend(monkeypatch)
 
     for override in ("opencode-go/kimi-k3.1-pro#max", "opencode-go/deepseek-v4.1-flash#high"):
         result = backend.execute(opencode_task(), tmp_path, role="planning", model_id=override)
@@ -459,15 +462,10 @@ def test_opencode_rejects_caller_model_or_variant_override(tmp_path, monkeypatch
 
 
 def test_opencode_rejects_review_role_and_missing_configured_selector(tmp_path, monkeypatch):
-    review_backend = OpenCodeBackend(operator_settings=opencode_operator_settings())
-    monkeypatch.setattr(review_backend, "is_available", lambda: True)
-    monkeypatch.setattr(review_backend, "_launch", lambda *args, **kwargs: pytest.fail("must not launch"))
-    review = review_backend.execute(opencode_task(), tmp_path, role="review")
+    review = refused_backend(monkeypatch).execute(opencode_task(), tmp_path, role="review")
     assert review.error_message == "ROLE_NOT_SUPPORTED"
 
-    missing_backend = OpenCodeBackend(operator_settings=opencode_operator_settings(model_id=None))
-    monkeypatch.setattr(missing_backend, "is_available", lambda: True)
-    missing = missing_backend.execute(
+    missing = refused_backend(monkeypatch, model_id=None).execute(
         opencode_task(), tmp_path, role="planning", model_id="opencode-go/kimi-k3.1-pro#high"
     )
     assert missing.error_message == "MODEL_ID_REQUIRED"
@@ -494,9 +492,7 @@ def test_opencode_command_record_never_contains_the_prompt():
     "opencode-go/kimi#high#max",
 ])
 def test_opencode_refuses_missing_or_non_go_models_before_launch(tmp_path, monkeypatch, model_id):
-    backend = OpenCodeBackend(operator_settings=opencode_operator_settings(model_id=model_id))
-    monkeypatch.setattr(backend, "is_available", lambda: True)
-    monkeypatch.setattr(backend, "_launch", lambda *args, **kwargs: pytest.fail("must not launch"))
+    backend = refused_backend(monkeypatch, model_id=model_id)
 
     result = backend.execute(opencode_task(), tmp_path, role="planning")
 
@@ -516,9 +512,7 @@ def test_opencode_refuses_missing_or_non_go_models_before_launch(tmp_path, monke
     ({"privacy_observed_at": datetime(2020, 1, 1, tzinfo=timezone.utc)}, "PRIVACY_STALE"),
 ])
 def test_opencode_blocks_unverified_billing_paths_before_launch(tmp_path, monkeypatch, overrides, reason):
-    backend = OpenCodeBackend(operator_settings=opencode_operator_settings(**overrides))
-    monkeypatch.setattr(backend, "is_available", lambda: True)
-    monkeypatch.setattr(backend, "_launch", lambda *args, **kwargs: pytest.fail("must not launch"))
+    backend = refused_backend(monkeypatch, **overrides)
 
     result = backend.execute(opencode_task(), tmp_path, role="planning")
 
@@ -527,11 +521,13 @@ def test_opencode_blocks_unverified_billing_paths_before_launch(tmp_path, monkey
     assert result.metadata["provider_failure_class"] == "POLICY_FAILURE"
 
 
-def test_opencode_rejects_unclassified_task_content_before_launch(tmp_path, monkeypatch):
-    backend = opencode_backend(monkeypatch)
-    monkeypatch.setattr(backend, "_launch", lambda *args, **kwargs: pytest.fail("must not launch"))
+@pytest.mark.parametrize("data_class", [
+    "missing", "restricted", "", ["public"], {"public": True}, 7, None, ("synthetic",),
+])
+def test_opencode_rejects_unclassified_or_malformed_data_class_before_launch(tmp_path, monkeypatch, data_class):
+    backend = refused_backend(monkeypatch)
     task = opencode_task()
-    task.metadata = {}
+    task.metadata = {} if data_class == "missing" else {"data_class": data_class}
 
     result = backend.execute(task, tmp_path, role="planning")
 
@@ -696,29 +692,18 @@ def test_opencode_permission_request_is_not_a_success(tmp_path, monkeypatch):
 
 def test_opencode_timeout_kills_standalone_process_group(tmp_path, monkeypatch):
     child_pid_file = tmp_path / "child.pid"
-    install_fake_opencode(tmp_path, monkeypatch, textwrap.dedent(f'''\
-        #!{sys.executable}
-        import subprocess, sys, time
-        if "--version" in sys.argv:
-            print("opencode v2.6.4")
-            raise SystemExit(0)
+    install_fake_cli(tmp_path, monkeypatch, textwrap.dedent('''\
+        import sys
         print("synthetic-timeout-stdout-secret", flush=True)
         print("synthetic-timeout-stderr-secret", file=sys.stderr, flush=True)
-        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-        open({str(child_pid_file)!r}, "w").write(str(child.pid))
-        time.sleep(60)
-    '''))
+    ''') + spawn_child_and_hang(child_pid_file))
     backend = OpenCodeBackend(operator_settings=opencode_operator_settings())
 
     result = backend.execute(opencode_task(), tmp_path, role="planning", timeout_seconds=1)
 
     assert result.success is False and result.timed_out is True
     assert result.metadata["provider_failure_class"] == "EXECUTION_BUDGET_EXCEEDED"
-    child_pid = int(child_pid_file.read_text(encoding="utf-8"))
-    deadline = time.monotonic() + 2
-    while process_running(child_pid) and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert not process_running(child_pid)
+    assert_child_reaped(child_pid_file)
     assert ProviderPoolManager.classify_result("opencode", result).value == "EXECUTION_BUDGET_EXCEEDED"
     assert "synthetic-timeout-stdout-secret" not in result.to_json()
     assert "synthetic-timeout-stderr-secret" not in result.to_json()
@@ -727,16 +712,7 @@ def test_opencode_timeout_kills_standalone_process_group(tmp_path, monkeypatch):
 @pytest.mark.parametrize("exception_type", [RuntimeError, KeyboardInterrupt])
 def test_opencode_watchdog_exceptions_clean_process_group(tmp_path, monkeypatch, exception_type):
     child_pid_file = tmp_path / "child.pid"
-    install_fake_opencode(tmp_path, monkeypatch, textwrap.dedent(f'''\
-        #!{sys.executable}
-        import subprocess, sys, time
-        if "--version" in sys.argv:
-            print("opencode v2.6.4")
-            raise SystemExit(0)
-        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-        open({str(child_pid_file)!r}, "w").write(str(child.pid))
-        time.sleep(60)
-    '''))
+    install_fake_cli(tmp_path, monkeypatch, spawn_child_and_hang(child_pid_file))
     backend = OpenCodeBackend(operator_settings=opencode_operator_settings())
 
     def fail_watchdog(*args):
@@ -757,20 +733,12 @@ def test_opencode_watchdog_exceptions_clean_process_group(tmp_path, monkeypatch,
         )
         assert result.success is False
 
-    child_pid = int(child_pid_file.read_text(encoding="utf-8"))
-    deadline = time.monotonic() + 2
-    while process_running(child_pid) and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert not process_running(child_pid)
+    assert_child_reaped(child_pid_file)
 
 
 def test_opencode_output_limit_stops_the_process(tmp_path, monkeypatch):
-    install_fake_opencode(tmp_path, monkeypatch, textwrap.dedent(f'''\
-        #!{sys.executable}
+    install_fake_cli(tmp_path, monkeypatch, textwrap.dedent(f'''\
         import json, sys, time
-        if "--version" in sys.argv:
-            print("opencode v2.6.4")
-            raise SystemExit(0)
         print(json.dumps({{"type": "text", "part": {{"text": "x" * 20000}}}}), flush=True)
         time.sleep(60)
     '''))
@@ -1032,12 +1000,8 @@ def test_opencode_disabled_configuration_reports_operator_disabled(tmp_path, mon
 
 
 def test_opencode_output_limit_is_enforced_after_the_process_exits(tmp_path, monkeypatch):
-    install_fake_opencode(tmp_path, monkeypatch, textwrap.dedent(f'''\
-        #!{sys.executable}
+    install_fake_cli(tmp_path, monkeypatch, textwrap.dedent(f'''\
         import json, sys
-        if "--version" in sys.argv:
-            print("opencode v2.6.4")
-            raise SystemExit(0)
         sys.stdout.write(json.dumps({{"type": "text", "part": {{"text": "x" * 50000}}}}) + "\\n")
         sys.stdout.flush()
     '''))
@@ -1053,12 +1017,8 @@ def test_opencode_output_limit_is_enforced_after_the_process_exits(tmp_path, mon
 
 
 def test_opencode_trailing_failure_event_is_not_dropped_after_large_output(tmp_path, monkeypatch):
-    install_fake_opencode(tmp_path, monkeypatch, textwrap.dedent(f'''\
-        #!{sys.executable}
+    install_fake_cli(tmp_path, monkeypatch, textwrap.dedent(f'''\
         import json, sys
-        if "--version" in sys.argv:
-            print("opencode v2.6.4")
-            raise SystemExit(0)
         sys.stdout.write(json.dumps({{"type": "text", "part": {{"text": "y" * 50000}}}}) + "\\n")
         sys.stdout.write(json.dumps({{"type": "error", "error": {{"type": "resource_exhausted"}}}}) + "\\n")
         sys.stdout.flush()
@@ -1122,12 +1082,8 @@ def test_opencode_real_child_cwd_is_an_empty_directory_outside_the_task(tmp_path
     task_dir.mkdir()
     (task_dir / "opencode.json").write_text("{}")
     out = tmp_path / "cwd.txt"
-    install_fake_opencode(tmp_path, monkeypatch, textwrap.dedent(f'''\
-        #!{sys.executable}
+    install_fake_cli(tmp_path, monkeypatch, textwrap.dedent(f'''\
         import json, os, sys
-        if "--version" in sys.argv:
-            print("opencode v2.6.4")
-            raise SystemExit(0)
         open({str(out)!r}, "w").write(os.getcwd() + "|" + ",".join(os.listdir(".")))
         for e in (
             {{"type": "session.model.selected", "data": {{"model": {{"providerID": "opencode-go", "id": "kimi-k3.1-pro", "variant": "high"}}}}}},

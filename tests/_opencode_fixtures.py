@@ -1,7 +1,12 @@
 """Shared OpenCode adapter fixtures. No live provider is contacted."""
 
 import os
+import sys
+import textwrap
+import time
 from datetime import datetime, timezone
+
+import pytest
 
 from howlplane.control_plane.agent_execution import AgentExecutionResult, OpenCodeBackend
 from howlplane.control_plane.config_loader import ProviderResourceSettings
@@ -63,6 +68,44 @@ def install_fake(tmp_path, monkeypatch, source):
     executable.chmod(0o700)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     return executable
+
+
+def install_fake_cli(tmp_path, monkeypatch, body):
+    """Install a fake OpenCode that answers `--version` correctly, then runs `body`."""
+    preamble = textwrap.dedent(f'''\
+        #!{sys.executable}
+        import sys
+        if "--version" in sys.argv:
+            print("opencode v2.6.4")
+            raise SystemExit(0)
+    ''')
+    return install_fake(tmp_path, monkeypatch, preamble + body)
+
+
+def spawn_child_and_hang(pid_file):
+    """Fake-CLI body: start a descendant, record its pid, then hang."""
+    return textwrap.dedent(f'''\
+        import subprocess, time
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        open({str(pid_file)!r}, "w").write(str(child.pid))
+        time.sleep(60)
+    ''')
+
+
+def assert_child_reaped(pid_file, within=2.0):
+    pid = int(pid_file.read_text(encoding="utf-8"))
+    deadline = time.monotonic() + within
+    while process_running(pid) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not process_running(pid)
+
+
+def refused_backend(monkeypatch, **overrides):
+    """A backend that fails the test if it is ever launched."""
+    backend = OpenCodeBackend(operator_settings=operator_settings(**overrides))
+    monkeypatch.setattr(backend, "is_available", lambda: True)
+    monkeypatch.setattr(backend, "_launch", lambda *a, **k: pytest.fail("must not launch"))
+    return backend
 
 
 def process_running(pid):
