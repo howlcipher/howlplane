@@ -61,6 +61,19 @@ An expired Claude OAuth session is recorded as `AUTHENTICATION_REQUIRED` in
 durable provider capacity state. Routing can consider another eligible worker;
 authentication repair remains an operator action.
 
+OpenCode 2.6.4 is available as an opt-in, text-only planning resource. It requires
+explicit selection, an exact `opencode-go/...` model, and current operator
+confirmation of included Go entitlement, disabled paid overflow, and reviewed
+model privacy and region. Task content must be explicitly `public` or
+`synthetic`; unclassified content fails closed. It cannot
+read or edit repositories, run shell commands, participate in automatic routing
+or fallback, or use another OpenCode provider account. Standalone execution keeps
+its cwd and process group in the declared host or Distrobox environment. Live
+inference stays blocked when entitlement, overflow, model, version, or privacy
+requirements are unverified. See [OpenCode Go planning](documentation/OPENCODE.md)
+for the operator checks, exact source-checkout commands, synthetic smoke, and
+rollback.
+
 For an interrupted orchestration session, explicit resume provider choices apply
 before selecting a new orchestrator:
 

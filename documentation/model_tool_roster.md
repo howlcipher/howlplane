@@ -7,6 +7,7 @@
    - Invocation pattern: `agy -p "<brief>" --model "<model>" --mode accept-edits --print-timeout 30m`.
    - Antigravity's Claude Sonnet/Opus models bill the Google subscription, not Claude Code limits — a valid escalation path for hard items without spending Claude session budget.
 3. **Local Ollama.** Check live tags with `curl localhost:11434/api/tags` before assuming a model is pulled — do not hardcode tag names, they change. Good for small, well-bounded subtasks (drafting a function, reviewing a diff, writing a doc section) where a local model suffices.
+4. **OpenCode Go through the preserved OpenCode CLI.** Observed 2026-12-18 with OpenCode 2.6.4: `opencode models` listed `opencode-go/kimi-k3.1-pro`, `opencode-go/deepseek-v4.1-flash`, and `opencode-go/deepseek-v4.1-flash-fast`. The public Go model endpoint listed `low`, `high`, and `max` variants for each. These are dated observations, not permanent routing preferences. HowlPlane currently permits only explicitly selected text-only planning with a verified billing path. DeepSeek additionally needs the workspace Global region and repository privacy approval. Use `documentation/OPENCODE.md` and the live catalog rather than this snapshot for current access.
 
 ## Operating Modes & Network Egress Governance
 
