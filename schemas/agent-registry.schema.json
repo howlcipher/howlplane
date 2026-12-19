@@ -148,6 +148,34 @@
           "model_configurable": {
             "type": "boolean",
             "description": "Whether the operator may override model_id for this agent."
+          },
+          "requires_explicit_configuration": {
+            "type": "boolean",
+            "description": "Whether legacy connected migration must leave this resource unconfigured."
+          },
+          "requires_model_id": {
+            "type": "boolean",
+            "description": "Whether selection and dispatch require an exact configured model."
+          },
+          "requires_entitlement_confirmation": {
+            "type": "boolean",
+            "description": "Whether current operator entitlement and overflow confirmations are mandatory."
+          },
+          "requires_explicit_resource_selection": {
+            "type": "boolean",
+            "description": "Whether automatic routing and fallback must exclude this resource."
+          },
+          "requires_privacy_confirmation": {
+            "type": "boolean",
+            "description": "Whether current model privacy and region attestations are mandatory."
+          },
+          "requires_explicit_data_policy": {
+            "type": "boolean",
+            "description": "Whether task content must be explicitly classified as public or synthetic."
+          },
+          "model_id_pattern": {
+            "type": ["string", "null"],
+            "description": "Optional anchored validation pattern for a configured model selector and variant."
           }
         },
         "required": [

@@ -153,6 +153,20 @@ def parse_agy_models(output: str) -> list[str]:
     return _matching(output, r"^([\w][\w.:-]*)\t\S")
 
 
+def parse_opencode_models(output: str) -> list[str]:
+    """Only Go IDs are eligible; free and other account routes stay unlisted."""
+    return _matching(output, r"^(opencode-go/[\w][\w.:/@-]*)$")
+
+
+def parse_opencode_auth(exit_code: int, output: str) -> tuple[bool | None, str]:
+    """Stored account state is authentication, never Go entitlement evidence."""
+    if re.search(r"no OpenCode account stored|not (?:logged|signed) in", output, re.I):
+        return False, "CLI reports no stored OpenCode account"
+    if exit_code == 0 and re.search(r"^OpenCode\s+\S+\s+stored\s*$", output, re.M):
+        return True, "CLI reports a stored OpenCode account; Go entitlement is unverified"
+    return None, "CLI auth status was not conclusive"
+
+
 def parse_devin_models(output: str) -> list[str]:
     # `devin models list`: unindented family headers, "  aliases: x" lines, and
     # "  <id>   <display name> [...]" model rows.
@@ -185,6 +199,10 @@ class AgentProbeSpec:
     # A successful authenticated listing is the only auth signal the CLI offers.
     auth_from_models: bool = False
     default_model: Callable[[], tuple[str | None, str | None]] | None = None
+    review_capable: bool = True
+    # Opt-in providers are probed (and smoked) only after explicit, valid operator
+    # configuration, and only with the adapter's minimal environment.
+    explicit_opt_in: bool = False
 
 
 # Every argv below was observed on the installed CLIs; none sends a prompt.
@@ -200,16 +218,22 @@ SPECS: dict[str, AgentProbeSpec] = {
                              _auth_from_text, ("agent", "--list-models"), parse_cursor_models),
     "agy": AgentProbeSpec("agy", "AGY", "agy", ("agy", "--version"), None, None, ("agy", "models"), parse_agy_models,
                           route_listed_models=True, auth_from_models=True),
+    "opencode": AgentProbeSpec("opencode", "OpenCode", "opencode", ("opencode", "--version"),
+                               ("opencode", "auth", "list"), parse_opencode_auth,
+                               ("opencode", "--standalone", "models"), parse_opencode_models,
+                               route_listed_models=False, review_capable=False, explicit_opt_in=True),
     "devin_cli": AgentProbeSpec("devin_cli", "Devin", "devin", ("devin", "version"), ("devin", "auth", "status"),
                                 _auth_from_text, ("devin", "models", "list"), parse_devin_models, route_listed_models=True),
 }
-AGENT_ORDER = ("codex", "claude_code", "cursor", "agy", "devin_cli")
+AGENT_ORDER = ("codex", "claude_code", "cursor", "agy", "opencode", "devin_cli")
 
 
-def run_probe(argv: Iterable[str], timeout: float = PROBE_TIMEOUT_SECONDS) -> tuple[int, str]:
+def run_probe(argv: Iterable[str], timeout: float = PROBE_TIMEOUT_SECONDS,
+              env: dict[str, str] | None = None) -> tuple[int, str]:
+    kwargs = {"env": env} if env is not None else {}
     try:
         completed = subprocess.run(list(argv), capture_output=True, text=True, timeout=timeout,
-                                   stdin=subprocess.DEVNULL)
+                                   stdin=subprocess.DEVNULL, **kwargs)
     except subprocess.TimeoutExpired:
         return -1, "probe timed out"
     except OSError as error:
@@ -229,9 +253,31 @@ def hosted_probes_allowed() -> bool:
 LOCAL_ONLY_DETAIL = "not probed: local_only operating mode forbids hosted requests"
 
 
+OPT_IN_DETAIL = "not probed: the provider is disabled or not configured by the operator"
+
+
+def opt_in_probe_env(spec: AgentProbeSpec) -> tuple[bool, dict[str, str] | None]:
+    """(may probe, environment) for a provider: opt-in providers need valid configuration.
+
+    The environment is the adapter's own minimal one, never the parent's.
+    """
+    if not spec.explicit_opt_in:
+        return True, None
+    try:
+        from howlplane.control_plane.agent_execution import AgentBackendRegistry
+        backend = AgentBackendRegistry.get_backend(spec.agent)
+        if backend._configuration_error(backend._model_id()) is not None:
+            return False, None
+        return True, backend.build_environment(None)
+    except Exception:
+        return False, None
+
+
 def local_fresh(spec: AgentProbeSpec, local: dict[str, Any] | None, at: datetime, hosted: bool = True) -> bool:
     """Cached local facts hold only while the same executable is still what PATH resolves."""
     local = local or {}
+    if spec.explicit_opt_in and local.get("opt_in_blocked", False) == opt_in_probe_env(spec)[0]:
+        return False  # configuration changed since the cached probe
     return (fresh(local, "local", at) and local.get("executable") == shutil.which(spec.binary)
             and local.get("hosted", True) == hosted)
 
@@ -244,13 +290,19 @@ def probe_local(spec: AgentProbeSpec, at: datetime, hosted: bool = True) -> dict
                                "hosted": hosted}
     if not path:
         return section
-    code, output = run_probe(spec.version_argv)
+    allowed, probe_env = opt_in_probe_env(spec)
+    if not allowed:
+        section["models"].update({"status": "NOT_PROBED", "detail": OPT_IN_DETAIL})
+        section["mutation_capable"] = _mutation_capable(spec.agent)
+        section["opt_in_blocked"] = True
+        return section
+    code, output = run_probe(spec.version_argv, env=probe_env)
     section["version"] = parse_version(output) if code == 0 else None
     models = section["models"]
     if not hosted:
         models.update({"status": "NOT_PROBED", "detail": LOCAL_ONLY_DETAIL})
     elif spec.models_argv and spec.parse_models:
-        code, output = run_probe(spec.models_argv)
+        code, output = run_probe(spec.models_argv, env=probe_env)
         items = spec.parse_models(output) if code == 0 else []
         models.update({"status": "LISTED" if items else "FAILED", "items": items})
         section["models_exit_code"] = code
@@ -281,8 +333,17 @@ def probe_auth(spec: AgentProbeSpec, local: dict[str, Any], at: datetime, hosted
     if not hosted:
         section["detail"] = LOCAL_ONLY_DETAIL
         return section
+    if local.get("opt_in_blocked"):
+        section["detail"] = OPT_IN_DETAIL
+        return section
+    allowed, probe_env = opt_in_probe_env(spec)
+    if not allowed:
+        # Configuration became invalid after the local probe: never fall back
+        # to the parent environment for an opt-in provider.
+        section["detail"] = OPT_IN_DETAIL
+        return section
     if spec.auth_argv and spec.parse_auth:
-        code, output = run_probe(spec.auth_argv)
+        code, output = run_probe(spec.auth_argv, env=probe_env)
         section["authenticated"], section["detail"] = spec.parse_auth(code, output)
         section["source"] = " ".join(spec.auth_argv)
     elif spec.auth_from_models:
@@ -363,14 +424,21 @@ def run_smoke(agent: str, timeout: int, at: datetime, workspace: str | None = No
     backend = AgentBackendRegistry.get_backend(agent)
 
     def invoke(directory: str) -> tuple[Any, float]:
-        task = TaskSpec(task_id="agent-doctor-smoke", repository=directory, objective="Readiness smoke test")
+        task = TaskSpec(
+            task_id="agent-doctor-smoke",
+            repository=directory,
+            objective="Readiness smoke test",
+            metadata={"data_class": "synthetic"},
+        )
         started = time.monotonic()
-        outcome = backend.execute(task, directory, role="review", prompt_override=SMOKE_PROMPT, timeout_seconds=timeout)
+        role = "planning" if agent == "opencode" else "review"
+        outcome = backend.execute(task, directory, role=role, prompt_override=SMOKE_PROMPT, timeout_seconds=timeout)
         return outcome, round(time.monotonic() - started, 2)
 
-    if workspace:
+    if workspace and agent != "opencode":
         result, latency = invoke(workspace)
     else:
+        # OpenCode's P0 smoke is always synthetic and isolated, even with --repo.
         with tempfile.TemporaryDirectory(prefix="howl-smoke-") as scratch:
             result, latency = invoke(scratch)
     text = f"{result.stdout}\n{result.stderr}"
@@ -394,9 +462,14 @@ def run_smoke(agent: str, timeout: int, at: datetime, workspace: str | None = No
         status = "TIMED_OUT"
     else:
         status = "FAIL"
+    observed_model = (result.metadata or {}).get("model_observed")
+    # Structured identity outranks anything parsed from generated text, and an
+    # opt-in provider's text is never a source of quota windows.
+    opt_in = SPECS[agent].explicit_opt_in
     return {"observed_at": iso(at), "status": status, "exit_code": result.exit_code, "latency_seconds": latency,
-            "failure_class": failure, "model_reported": parse_reported_model(text),
-            "capacity_windows": parse_capacity_windows(text),
+            "failure_class": failure,
+            "model_reported": observed_model or (None if opt_in else parse_reported_model(text)),
+            "capacity_windows": None if opt_in else parse_capacity_windows(text),
             "error": scrub(result.stderr.strip() or result.error_message or "") if status != "PASS" else None}
 
 
@@ -613,6 +686,7 @@ def summarize(agent: str, record: dict[str, Any], at: datetime | None = None) ->
         "authenticated": authenticated, "auth_detail": auth.get("detail"), "auth_source": auth.get("source"),
         "unattended_execution": unattended_value, "unattended_source": unattended_source,
         "mutation_capable": local.get("mutation_capable"),
+        "review_capable": spec.review_capable,
         "live_smoke": {"status": "STALE" if smoke_stale and smoke_status != "NOT_RUN" else smoke_status,
                        "last_status": smoke_status, "verified_at": smoke.get("observed_at"),
                        "age_seconds": None if smoke_age is None else round(smoke_age),
@@ -653,9 +727,26 @@ def evaluate(agents: Iterable[str] | None = None, live: bool = False, refresh: b
         due = []
         for agent in selected:
             record = cache[agent]
+            if agent == "opencode" and agents is None:
+                # OpenCode smoke requires an explicit operator selection even
+                # when every other dispatch gate is satisfied.
+                continue
             if not record["local"].get("installed") or record["auth"].get("authenticated") is False:
                 continue
-            smoke = (record.get("workspace_smokes") or {}).get(workspace) if workspace else record.get("live_smoke")
+            try:
+                from howlplane.control_plane.agent_execution import AgentBackendRegistry
+                from howlplane.control_plane.resource_models import ReadinessStatus
+                dispatch_ready = (
+                    AgentBackendRegistry.get_backend(agent).probe_readiness().status
+                    == ReadinessStatus.READY
+                )
+            except Exception:
+                dispatch_ready = False
+            if not dispatch_ready:
+                continue
+            smoke = (record.get("workspace_smokes") or {}).get(workspace) if (
+                workspace and not SPECS[agent].explicit_opt_in
+            ) else record.get("live_smoke")
             smoke = smoke or {}
             if refresh or smoke.get("status") != "PASS" or not fresh(smoke, "live_smoke", moment):
                 due.append(agent)
@@ -669,7 +760,9 @@ def evaluate(agents: Iterable[str] | None = None, live: bool = False, refresh: b
             outcomes = dict(zip(due, pool.map(smoke_for, due)))
         for agent, smoke in outcomes.items():
             record = cache[agent]
-            if workspace:
+            # An opt-in provider always smokes in an empty scratch directory,
+            # so its result is never evidence about the requested workspace.
+            if workspace and not SPECS[agent].explicit_opt_in:
                 record.setdefault("workspace_smokes", {})[workspace] = smoke
                 if smoke["status"] == "WORKSPACE_TRUST_REQUIRED":
                     record.setdefault("workspaces", {})[workspace] = refusal_entry(agent, "review", "live smoke",
@@ -824,7 +917,7 @@ def render(summaries: list[dict[str, Any]], workspace: dict[str, Any] | None = N
             model_text = {"LISTED": f"{len(models['items'])} listed ({', '.join(models['items'][:4])}"
                                     f"{', …' if len(models['items']) > 4 else ''})",
                           "UNSUPPORTED": "not listed by this CLI", "FAILED": "listing failed",
-                          "NOT_PROBED": LOCAL_ONLY_DETAIL}.get(models["status"], models["status"])
+                          "NOT_PROBED": models.get("detail") or LOCAL_ONLY_DETAIL}.get(models["status"], models["status"])
             if models.get("default"):
                 model_text += f"; default {models['default']} ({models['default_source']})"
             rows += [("Version", summary["version"] or "unknown"),
@@ -881,7 +974,7 @@ def factory_readiness(summaries: list[dict[str, Any]], workspace: dict[str, Any]
                 and summary["unattended_execution"] is not False and workspace_ok(summary)
                 and summary["capacity"]["state"] not in ("QUOTA_EXHAUSTED", "SESSION_EXHAUSTED", "RATE_LIMITED"))
     implementers = [s["name"] for s in summaries if autonomous(s) and s["mutation_capable"] is not False]
-    reviewers = [s["name"] for s in summaries if autonomous(s)]
+    reviewers = [s["name"] for s in summaries if autonomous(s) and s.get("review_capable", True)]
     independent_audit = any(auditor != implementer for implementer in implementers for auditor in reviewers)
     verified = [s["name"] for s in summaries if autonomous(s) and s["unattended_execution"] is True]
     gated = [s["name"] for s in summaries if s["installed"] and not workspace_ok(s)]

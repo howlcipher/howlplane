@@ -314,7 +314,7 @@ def test_fresh_factory_worktree_is_ready_for_every_agent_under_bypass(stores, tm
     assert report["workspace_trust_policy"] == {"policy": trust.BYPASS, "source": "cli"}
     assert report["authorized"] is False  # no authorization record is needed to invoke a CLI
     assert {agent: status["effective_state"] for agent, status in report["agents"].items()} == \
-        {agent: trust.READY for agent in AGENTS}
+        {**{agent: trust.READY for agent in AGENTS}, "opencode": trust.READY}
     assert report["agents"]["devin_cli"]["vendor_state"] == trust.TRUST_REQUIRED
     assert report["agents"]["cursor"]["vendor_state"] == trust.TRUST_REQUIRED
     strict = agent_readiness.workspace_report(target, policy=trust.STRICT)

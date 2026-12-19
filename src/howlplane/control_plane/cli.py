@@ -785,6 +785,9 @@ def cmd_route(args: argparse.Namespace) -> int:
     spec, _decision = create_task_plan(
         ctx, target_repo, None, args, resource_pool=pool
     )
+    data_class = getattr(args, "data_class", None)
+    if data_class:
+        spec.metadata["data_class"] = data_class
     selection = pool.select_resource(
         spec,
         role=getattr(args, "role", "implementation"),
@@ -1452,6 +1455,12 @@ def build_parser(program_name: str = "howlplane") -> argparse.ArgumentParser:
         default="implementation",
     )
     p_route.add_argument("--json", action="store_true", help="Output JSON decision")
+    p_route.add_argument(
+        "--data-class",
+        choices=["unclassified", "public", "synthetic", "restricted", "company", "credentials"],
+        default=None,
+        help="Explicit content classification for providers with privacy hard filters",
+    )
     p_route.add_argument(
         "--probe", action="store_true",
         help="Check each resource's readiness first (read only; never launches an agent), "

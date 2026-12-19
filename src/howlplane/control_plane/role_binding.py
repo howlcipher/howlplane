@@ -371,7 +371,8 @@ class RoleDispatcher:
             (
                 a.agent_id
                 for a in available_agents
-                if AgentBackendRegistry.normalize_agent_id(a.agent_id)
+                if a.automatically_selectable()
+                and AgentBackendRegistry.normalize_agent_id(a.agent_id)
                 != norm_avoid
                 and AgentBackendRegistry.get_backend(a.agent_id).is_available()
             ),

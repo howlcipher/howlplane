@@ -1096,3 +1096,28 @@ def test_slop_metrics_calculation():
     assert "Debt acceptance requests:** 1 (0 approved, 1 rejected)" in md
 
 
+
+
+def test_poolless_router_never_selects_explicit_selection_only_resources():
+    from howlplane.control_plane.agent_registry import AgentRegistry
+
+    builtin = AgentRegistry()
+    registry = AgentRegistry(agents=[builtin.get_agent("opencode"), builtin.get_agent("cursor")])
+    router = TaskRouter(registry=registry)
+    override = TaskSpec(
+        task_id="OPENCODE-OVERRIDE", repository="repo", objective="Plan",
+        preferred_agent="opencode", metadata={"data_class": "synthetic"},
+    )
+    standard = TaskSpec(task_id="OPENCODE-AUTO", repository="repo", objective="Implement a change")
+
+    overridden = router.route(override)
+    automatic = router.route(standard)
+
+    assert overridden.selected_agent_id == "cursor" and overridden.is_override is False
+    assert automatic.selected_agent_id == "cursor"
+    assert "opencode" not in automatic.alternatives
+    assert "opencode" not in overridden.alternatives
+    assert TaskRouter(registry=AgentRegistry(agents=[builtin.get_agent("opencode")]))
+    only = AgentRegistry(agents=[builtin.get_agent("opencode")])
+    with pytest.raises(RuntimeError):
+        TaskRouter(registry=only).route(standard)

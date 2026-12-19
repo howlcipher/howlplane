@@ -99,7 +99,12 @@ def _worker_counts(checks: list) -> Tuple[Optional[int], int]:
         pool = ProviderPoolManager.from_config(read_only=True, probe_on_start=False)
     except Exception:
         return None, len(ready)  # the configuration check already reports why
-    return sum(1 for agent in ready if pool.is_routable(agent)), len(ready)
+    def counts_as_worker(agent: str) -> bool:
+        profile = pool.registry.get_resource(agent)
+        # Explicit-selection planning providers are never chosen for ordinary work.
+        return not (profile is not None and profile.requires_explicit_resource_selection)
+
+    return sum(1 for agent in ready if counts_as_worker(agent) and pool.is_routable(agent)), len(ready)
 
 
 def _not_started(args: argparse.Namespace) -> Tuple[Any, Dict[str, Any], Optional[Tuple[Optional[int], int]]]:

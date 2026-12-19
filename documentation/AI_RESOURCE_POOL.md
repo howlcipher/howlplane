@@ -14,6 +14,12 @@ compatibility API, not a second production pool.
 - `resource_id`: operator-configurable unit, such as `codex` or `local_ollama`.
 - `model_id`: exact observed/configured model, or JSON `null` when unobserved.
 
+For OpenCode, `provider_id = opencode_go` identifies the billing pool,
+`interface_id = opencode_go_subscription_cli` identifies the native CLI access
+contract, `resource_id = opencode` identifies the HowlPlane adapter, and
+`model_id` carries the exact model and optional variant. The model developer is
+not inferred from the billing pool or used as a second quota identity.
+
 Registration means an adapter/profile is known. Configuration means the
 operator named the resource. `enabled = true` grants permission to consider it,
 not authority to use it for every task. Readiness, capability, current capacity,
@@ -60,8 +66,10 @@ deleting historical trajectories, experiments, or evidence.
 
 Legacy configuration without `providers` migrates deterministically. Existing
 `local_only` configuration permits only registered local Ollama; existing
-connected configuration retains the formerly registered provider set. No
-migration enables metered APIs, and `allow_paid_api` defaults to false.
+connected configuration retains the formerly registered provider set, excluding
+profiles such as OpenCode that require explicit configuration. No migration
+enables metered APIs, opt-in providers, or paid overflow, and `allow_paid_api`
+defaults to false.
 
 Validation rejects unknown or duplicate resource IDs, duplicate YAML keys,
 unknown preferences, unsupported strategies, invalid interface/model
@@ -85,7 +93,15 @@ The exact order is:
 
 An explicit `--agent` overrides automatic preference only within the eligible
 set. It cannot bypass local-only, no-egress, capability, paid API, authority, or
-review. An empty set returns a versioned `BLOCKED` outcome with reason
+review. A profile may additionally require explicit selection. OpenCode supports
+only `planning`, is excluded from automatic routing and fallback, and requires
+an exact Go model plus operator-recorded included entitlement, disabled
+overflow, model privacy, and region confirmations. Task content must be
+explicitly classified as `public` or `synthetic`; unclassified and restricted
+content fails closed. `route --data-class` records that classification for a
+read-only preview. These attestations are provenance, not fabricated provider
+telemetry. See [OpenCode Go planning](OPENCODE.md).
+An empty set returns a versioned `BLOCKED` outcome with reason
 `NO_ELIGIBLE_AI_RESOURCE` and explainable exclusions.
 
 `CognitiveRecommendation` is the optimization seam. It receives only already
@@ -107,6 +123,11 @@ every invocation is counted even when its engineering result fails, and the
 resource is excluded after the configured limit. Configuration rejects a
 positive metered budget while paid API use is forbidden.
 HowlPlane records no price, quota percentage, or reset time unless observed.
+OpenCode's inventory separately reports `entitlement_observed_at`,
+`entitlement_evidence`, `paid_overflow`, `privacy_observed_at`,
+`privacy_evidence`, and `data_region`. Their default values are unknown, not
+included or unlimited. Attestations older than 24 hours are stale and must be
+reviewed before re-enable.
 
 Current states include `AVAILABLE`, `DEGRADED`, `RATE_LIMITED`,
 `SESSION_EXHAUSTED`, `QUOTA_EXHAUSTED`, `AUTH_REQUIRED`,
@@ -263,6 +284,8 @@ excluded resources, economics, recommendation, and likely selected identity.
 `howlplane agents doctor` verifies each agent CLI independently: auth,
 advertised models, unattended execution through HowlPlane's own invocation
 (`--live`, one tiny prompt each), and capacity only where the CLI reports it.
+OpenCode's stored account is reported separately from unverified Go entitlement,
+and its live smoke is skipped unless all billing and model gates pass.
 Orchestration routing and `factory doctor` consume its cache. See
 [AGENT_DOCTOR.md](AGENT_DOCTOR.md).
 
@@ -283,7 +306,8 @@ mode it does not touch hosted adapters.
 
 Adding a provider normally requires only an `AgentProfile` registration, an
 `AgentBackend` adapter with non-generative readiness and normalized execution,
-and operator configuration. The CI-only `fake_future_provider` proves inventory,
+and operator configuration. Profiles may also require an exact model, explicit
+selection, and current billing confirmations. The CI-only `fake_future_provider` proves inventory,
 configuration, capability filtering, selection, durable capacity, and trajectory
 recording without edits to the orchestrator, generic selection algorithm,
 review selector, CLI inventory, or trajectory schema. Disabling/removing a

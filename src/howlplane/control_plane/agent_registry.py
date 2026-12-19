@@ -18,6 +18,10 @@ from howlplane.control_plane.resource_models import (
 from howlplane.control_plane.task_spec import DataClassSerializationMixin
 
 AGENT_REGISTRY_SCHEMA_VERSION = "ai.agent_registry/v1"
+OPENCODE_MODEL_ID_PATTERN = (
+    r"^opencode-go/[A-Za-z0-9][A-Za-z0-9._/@:-]{0,255}"
+    r"(?:#[A-Za-z0-9][A-Za-z0-9._-]{0,63})?$"
+)
 
 
 @dataclass
@@ -56,6 +60,20 @@ class AgentProfile(DataClassSerializationMixin):
     supports_structured_output: bool = False
     supports_tool_calling: bool = False
     model_configurable: bool = False
+    requires_explicit_configuration: bool = False
+    requires_model_id: bool = False
+    requires_entitlement_confirmation: bool = False
+    requires_explicit_resource_selection: bool = False
+    requires_privacy_confirmation: bool = False
+    requires_explicit_data_policy: bool = False
+    model_id_pattern: Optional[str] = None
+
+    def automatically_selectable(self) -> bool:
+        """False for resources that only an explicit, validated selection may use."""
+        return not (
+            self.requires_explicit_resource_selection
+            or self.requires_explicit_configuration
+        )
 
     def __post_init__(self) -> None:
         """Fills resource identity from legacy profile fields deterministically."""
@@ -218,6 +236,35 @@ BUILTIN_AGENTS: List[AgentProfile] = [
         operator_preference="Headless code implementation delegate.",
         notes="Headless delegate; requires explicit absolute paths and diff inspection.",
         interface_id="agy_subscription_cli",
+    ),
+    AgentProfile(
+        agent_id="opencode",
+        name="OpenCode Go Planning",
+        provider="opencode_go",
+        interface="headless_cli",
+        capabilities=["code_generation", "architectural_reasoning"],
+        available_tools=[],
+        reasoning_tier="tier_2",
+        supports_repository_access=False,
+        supports_command_execution=False,
+        supports_long_running_tasks=False,
+        supports_independent_sessions=True,
+        cost_class="subscription_included",
+        availability="available",
+        operator_preference=None,
+        notes="Explicitly selected text-only planning. No repository tools or automatic fallback.",
+        interface_id="opencode_go_subscription_cli",
+        roles=["planning"],
+        supports_structured_output=True,
+        supports_tool_calling=False,
+        model_configurable=True,
+        requires_explicit_configuration=True,
+        requires_model_id=True,
+        requires_entitlement_confirmation=True,
+        requires_explicit_resource_selection=True,
+        requires_privacy_confirmation=True,
+        requires_explicit_data_policy=True,
+        model_id_pattern=OPENCODE_MODEL_ID_PATTERN,
     ),
     AgentProfile(
         # Canonical identity is `cursor`; `agent` is only the executable name.

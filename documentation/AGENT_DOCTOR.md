@@ -35,9 +35,10 @@ Level 1 commands, as observed on the installed CLIs:
 | Claude Code | `claude` | `claude auth status` (JSON) | Not exposed | No: CLI default |
 | Cursor | `agent` (the Cursor Agent CLI; `cursor` is only an IDE shim and is never probed) | `agent status` | `agent --list-models` | No: `auto` |
 | AGY | `agy` | No status command. A fetched `agy models` list is taken as an active login. | `agy models` | Yes |
+| OpenCode | `opencode` | `opencode auth list`; a stored account is not Go entitlement | `opencode --standalone models`, filtered to `opencode-go/...` | No: exact configured model required |
 | Devin | `devin` | `devin auth status` | `devin models list` | Yes |
 
-A smoke that goes through HowlPlane's real invocation shows more than "the CLI works in a terminal". It shows the CLI completes a non-interactive request with HowlPlane's own permission profile. `Edits allowed` is reported separately, from the backend's local profile, because a text-only smoke does not exercise file edits.
+A smoke that goes through HowlPlane's real invocation shows more than "the CLI works in a terminal". It shows the CLI completes a non-interactive request with HowlPlane's own permission profile. `Edits allowed` is reported separately, from the backend's local profile, because a text-only smoke does not exercise file edits. OpenCode smoke additionally requires the reviewed CLI version, exact Go model, included entitlement confirmation, disabled overflow confirmation, model privacy and region confirmation, and observation timestamps. Otherwise it is `NOT_RUN` and no OpenCode process is launched. The smoke task is classified as synthetic.
 
 In `local_only` operating mode the doctor makes no hosted request. Only executable lookup and `--version` run. Auth and models are reported as not probed, and `--live` is refused with a notice.
 
@@ -54,7 +55,7 @@ Each dimension is reported independently. Nothing is collapsed into one AVAILABL
 * **Workspace** (with `--repo`): `READY`, `TRUST REQUIRED`, `UNKNOWN`, `UNSUPPORTED`, or `ERROR`, read from each vendor's own trust store without any prompt. With `--repo`, each agent also shows **Vendor trust** (the vendor's own verdict, or `NOT ENFORCED`), **Trust policy**, **Workspace** (effective readiness under that policy), and **Mechanism** (the audited flag a `bypass` invocation passes). `--workspace-trust {strict,prepare,bypass}` overrides the configured policy for this report. See [WORKSPACE_TRUST.md](WORKSPACE_TRUST.md#workspace-trust-policy).
 * **Capacity:** provider-pool states (`AVAILABLE`, `RATE_LIMITED`, `SESSION_EXHAUSTED`, `QUOTA_EXHAUSTED`, `UNKNOWN`), with a `scope` of `model` or `agent`, a `source`, and an expiry.
 
-`UNKNOWN` is a real answer, not a failure. If a CLI does not expose remaining allowance, the doctor prints `Capacity: UNKNOWN — CLI does not expose remaining allowance`. Percentages such as `five_hour_remaining_percent` and `weekly_remaining_percent` are filled in only from structured CLI output, never estimated from elapsed time or inferred from a failure. None of the currently installed CLIs exposes its allowance through a free command.
+`UNKNOWN` is a real answer, not a failure. If a CLI does not expose remaining allowance, the doctor prints `Capacity: UNKNOWN — CLI does not expose remaining allowance`. Percentages such as `five_hour_remaining_percent` and `weekly_remaining_percent` are filled in only from structured CLI output, never estimated from elapsed time or inferred from a failure. HowlPlane currently parses no free allowance command for these agents. AGY exposes `agy usage`, but that output is not yet reconciled into this cache. OpenCode Go documents a usage endpoint, but HowlPlane does not read native tokens or call it in this slice.
 
 A smoke that exceeds its own limit is `TIMED_OUT` and changes no capacity. For the same reason, an orchestration `EXECUTION_BUDGET_EXCEEDED` is never recorded here (see [ORCHESTRATE.md](ORCHESTRATE.md#execution-budget-is-not-provider-capacity)).
 
@@ -94,7 +95,7 @@ A fresh `PASS` satisfies `--live` without another call. Use `--refresh` to probe
 * the default execution budgets
 * the Factory worktree, whether it is authorized, and which agents are workspace trust gated there
 
-The overall result is `READY` when every usable agent is verified and an independent auditor exists. It is `DEGRADED` when work can run but some evidence is unverified or no independent audit is possible. It is `BLOCKED`, with exit code 1, when no autonomous implementation worker is usable. UNKNOWN capacity is listed but never counted as unavailable.
+The overall result is `READY` when every usable agent is verified and an independent auditor exists. It is `DEGRADED` when work can run but some evidence is unverified or no independent audit is possible. It is `BLOCKED`, with exit code 1, when no autonomous implementation worker is usable. UNKNOWN capacity is listed but never counted as unavailable. OpenCode is text-only planning and is excluded from both implementation and independent auditor eligibility.
 
 Trust gating is effective readiness under the workspace trust policy: under `bypass`, an agent with an audited bypass flag is not gated, and the report lists it under "Trust check bypassed". Trust-gated agents are not workers in the Factory worktree. If some are gated and others can still implement and review, the campaign is `DEGRADED`. If every implementation-capable agent is gated, it is `BLOCKED`.
 

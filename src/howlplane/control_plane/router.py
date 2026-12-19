@@ -137,7 +137,10 @@ class TaskRouter:
         # 1. Check for human / policy override
         if task.preferred_agent:
             target = self.registry.get_agent(task.preferred_agent)
-            if target:
+            # Resources that need configuration, attestations, or an explicit
+            # data policy can only be selected through the resource pool, which
+            # validates them. This pool-less path never honors them.
+            if target and target.automatically_selectable():
                 if target.availability == "available":
                     return RoutingDecision(
                         selected_agent_id=target.agent_id,
@@ -153,11 +156,15 @@ class TaskRouter:
                             a.agent_id
                             for a in self.registry.list_agents(only_available=True)
                             if a.agent_id != target.agent_id
+                            and a.automatically_selectable()
                         ],
                     )
 
         # 2. Evaluate task risk, skills, and reasoning requirements
-        available_agents = self.registry.list_agents(only_available=True)
+        available_agents = [
+            a for a in self.registry.list_agents(only_available=True)
+            if a.automatically_selectable()
+        ]
         if not available_agents:
             raise RuntimeError("No available agents found in the registry.")
 

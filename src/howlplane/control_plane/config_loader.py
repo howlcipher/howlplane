@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 import os
+import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import tomllib
 from typing import Dict, List, Literal, Optional
 
 import yaml
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from howlplane.control_plane.secret_manager import SecretManager
@@ -143,8 +145,23 @@ class ProviderResourceSettings(BaseModel):
     interface_id: Optional[str] = None
     model_id: Optional[str] = None
     execution_profile: Optional[ProviderExecutionProfileSettings] = None
+    included_entitlement_confirmed: bool = False
+    paid_overflow_disabled: bool = False
+    entitlement_observed_at: Optional[datetime] = None
+    privacy_confirmed: bool = False
+    data_region: Literal["unknown", "europe_us", "global"] = "unknown"
+    privacy_observed_at: Optional[datetime] = None
 
     model_config = {"extra": "forbid"}
+
+    @field_validator("entitlement_observed_at", "privacy_observed_at")
+    @classmethod
+    def entitlement_timestamp_has_timezone(
+        cls, value: Optional[datetime], info: ValidationInfo
+    ) -> Optional[datetime]:
+        if value is not None and value.tzinfo is None:
+            raise ValueError(f"{info.field_name} must include a timezone")
+        return value
 
     @field_validator("interface_id", "model_id")
     @classmethod
@@ -152,6 +169,74 @@ class ProviderResourceSettings(BaseModel):
         if value is not None and not value.strip():
             raise ValueError("resource identity overrides cannot be blank")
         return value
+
+
+def confirmation_freshness_error(
+    confirmed: bool,
+    observed_at: Optional[datetime],
+    unverified_reason: str,
+    stale_reason: str,
+    at: Optional[datetime] = None,
+) -> Optional[str]:
+    """Require current operator evidence without presenting it as provider telemetry."""
+    if not confirmed or observed_at is None:
+        return unverified_reason
+    current = at or datetime.now(timezone.utc)
+    if observed_at > current + timedelta(minutes=5) or current - observed_at > timedelta(hours=24):
+        return stale_reason
+    return None
+
+
+# Reviewed regions per model family. A family that is not listed has no reviewed
+# region and fails closed. Kimi needs a Europe or United States region; DeepSeek
+# routes globally and must be attested as such.
+_MODEL_DATA_REGIONS = {
+    "opencode_go": (
+        ("opencode-go/kimi-", frozenset({"europe_us"})),
+        ("opencode-go/deepseek-", frozenset({"global"})),
+    ),
+}
+
+
+def provider_configuration_error(profile, resource_config) -> Optional[str]:
+    """Apply profile gates consistently to dry-run selection and direct dispatch."""
+    if profile.requires_model_id and not resource_config.model_id:
+        return "MODEL_ID_REQUIRED"
+    if (
+        profile.model_id_pattern
+        and resource_config.model_id
+        and not re.fullmatch(profile.model_id_pattern, resource_config.model_id)
+    ):
+        return "INVALID_MODEL_ID"
+    if profile.requires_entitlement_confirmation:
+        entitlement_error = confirmation_freshness_error(
+            resource_config.included_entitlement_confirmed,
+            resource_config.entitlement_observed_at,
+            "ENTITLEMENT_UNVERIFIED",
+            "ENTITLEMENT_STALE",
+        )
+        if entitlement_error:
+            return entitlement_error
+        if not resource_config.paid_overflow_disabled:
+            return "PAID_OVERFLOW_UNVERIFIED"
+    if profile.requires_privacy_confirmation:
+        privacy_error = confirmation_freshness_error(
+            resource_config.privacy_confirmed,
+            resource_config.privacy_observed_at,
+            "PRIVACY_UNVERIFIED",
+            "PRIVACY_STALE",
+        )
+        if privacy_error or resource_config.data_region == "unknown":
+            return privacy_error or "PRIVACY_UNVERIFIED"
+        permitted = _MODEL_DATA_REGIONS.get(profile.provider)
+        if permitted is not None and resource_config.model_id:
+            base = resource_config.model_id.split("#", 1)[0]
+            regions = next(
+                (allowed for prefix, allowed in permitted if base.startswith(prefix)), frozenset()
+            )
+            if resource_config.data_region not in regions:
+                return "DATA_REGION_NOT_PERMITTED"
+    return None
 
 
 class ProviderPolicySettings(BaseModel):

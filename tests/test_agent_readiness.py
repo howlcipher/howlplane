@@ -8,12 +8,14 @@ what the doctor did and did not invoke.
 
 import argparse
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
 from howlplane.control_plane import agent_readiness as readiness
+from howlplane.control_plane.agent_execution import AgentBackendRegistry, OpenCodeBackend
+from tests._opencode_fixtures import operator_settings
 
 
 pytestmark = pytest.mark.contract
@@ -44,15 +46,24 @@ LEVEL1 = {
                   "models": (0, r"Available models (2 families)\n\nAdaptive (adaptive)\n"
                                 r"  adaptive                 Adaptive  [\$0.5 / 1M Input]\n\n"
                                 r"SWE-2 (swe-2)\n  aliases: swe\n  swe-2-high               SWE-2 High  [262K context, Free]")},
+    "opencode": {"--version": (0, "opencode v2.6.4"),
+                 "auth": (0, "OpenCode  person@example.com  stored"),
+                 "--standalone": (0, "opencode-go/kimi-k3.1-pro\nopencode-go/deepseek-v4.1-flash\nopencode/big-pickle")},
 }
 EXPECTED_MODELS = {"codex": ["gpt-6-luna", "gpt-5.5"], "claude_code": [], "cursor": ["gpt-5.2", "composer-2.5"],
-                   "agy": ["gemini-3.8-flash-high", "claude-sonnet-4-6"], "devin_cli": ["adaptive", "swe-2-high"]}
-SMOKE_ARG = {"codex": "exec", "claude_code": "-p", "cursor": "-p", "agy": "-p", "devin_cli": "-p"}
+                   "agy": ["gemini-3.8-flash-high", "claude-sonnet-4-6"], "devin_cli": ["adaptive", "swe-2-high"],
+                   "opencode": ["opencode-go/kimi-k3.1-pro", "opencode-go/deepseek-v4.1-flash"]}
+SMOKE_ARG = {"codex": "exec", "claude_code": "-p", "cursor": "-p", "agy": "-p", "devin_cli": "-p", "opencode": "run"}
 
 
 def smoke_pass(agent, extra=""):
     if agent == "claude_code":
         return f"printf '%s\\n' '{ENVELOPE % (readiness.SMOKE_TOKEN, '[]')}'"
+    if agent == "opencode":
+        return ("printf '%s\\n' "
+                "'{\"type\":\"model\",\"model\":\"opencode-go/kimi-k3.1-pro#high\"}' "
+                "'{\"type\":\"text\",\"part\":{\"text\":\"HOWL_READY\"}}' "
+                "'{\"type\":\"step_finish\",\"part\":{\"finishReason\":\"stop\",\"tokens\":{\"input\":1,\"output\":1,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}}}}'")
     return f"printf '%s\\n' {extra and repr(extra)} 'model: fake-model-1' '{readiness.SMOKE_TOKEN}'"
 
 
@@ -63,6 +74,8 @@ ANSWERED_AFTER_DENIAL = ENVELOPE % (readiness.SMOKE_TOKEN, '[{"tool_name":"Bash"
 def smoke_permission(agent):
     if agent == "claude_code":
         return f"printf '%s\\n' '{DENIED_ENVELOPE}'"
+    if agent == "opencode":
+        return "printf '%s\\n' '{\"type\":\"permission.asked\",\"data\":{\"action\":\"shell\",\"resources\":[\"git status\"]}}'; exit 1"
     return "echo 'Error: this action requires approval' >&2; exit 1"
 
 
@@ -71,8 +84,10 @@ SMOKES = {
     "permission": smoke_permission,
     "denied_but_answered": lambda agent: f"printf '%s\\n' '{ANSWERED_AFTER_DENIAL}'",
     "failure": lambda agent: "echo 'unexpected internal failure' >&2; exit 1",
-    "quota": lambda agent: "echo 'Error: quota exhausted for this account' >&2; exit 1",
-    "rate": lambda agent: "echo 'HTTP 429 Too Many Requests' >&2; exit 1",
+    "quota": lambda agent: ("printf '%s\\n' '{\"type\":\"error\",\"error\":{\"type\":\"resource_exhausted\",\"message\":\"resource exhausted\"}}'; exit 1"
+                            if agent == "opencode" else "echo 'Error: quota exhausted for this account' >&2; exit 1"),
+    "rate": lambda agent: ("printf '%s\\n' '{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"status\":429,\"message\":\"rate limit exceeded\"}}'; exit 1"
+                           if agent == "opencode" else "echo 'HTTP 429 Too Many Requests' >&2; exit 1"),
     "hang": lambda agent: "sleep 5",
     "untrusted": lambda agent: ("echo 'Error: Refusing to run in an untrusted workspace: /tmp/x' >&2; exit 1"
                                 if agent != "cursor" else
@@ -96,11 +111,29 @@ def install(tmp_path, monkeypatch, agents=AGENTS, smoke="pass", overrides=None):
     for agent in agents:
         branches = dict(LEVEL1[agent])
         branches.update((overrides or {}).get(agent, {}))
-        cases = "\n".join(f"  {arg}) printf '{out}\\n'; exit {code} ;;" for arg, (code, out) in branches.items())
         body = smoke if smoke not in SMOKES else SMOKES[smoke](agent)
         script = bin_dir / readiness.SPECS[agent].binary
-        script.write_text(f'#!/bin/sh\necho "$*" >> "$FAKE_LOG"\ncase "$1" in\n{cases}\n  {SMOKE_ARG[agent]}) {body} ;;\n'
-                          f'  *) echo "unexpected: $*" >&2; exit 2 ;;\nesac\n')
+        if agent == "opencode":
+            monkeypatch.setitem(
+                AgentBackendRegistry._instances,
+                "opencode",
+                OpenCodeBackend(operator_settings=operator_settings()),
+            )
+            probe_cases = "\n".join(
+                f"  {arg}) printf '{out}\\n'; exit {code} ;;"
+                for arg, (code, out) in branches.items() if arg != "--standalone"
+            )
+            model_code, model_output = branches["--standalone"]
+            script.write_text(
+                f'#!/bin/sh\necho "$*" >> "{log}"\necho "$PWD" >> "{tmp_path}/cwd.log"\ncase "$1" in\n{probe_cases}\n'
+                f'  --standalone) if [ "$2" = models ]; then printf \'{model_output}\\n\'; exit {model_code}; '
+                f'elif [ "$2" = run ]; then {body}; else echo "unexpected: $*" >&2; exit 2; fi ;;\n'
+                f'  *) echo "unexpected: $*" >&2; exit 2 ;;\nesac\n'
+            )
+        else:
+            cases = "\n".join(f"  {arg}) printf '{out}\\n'; exit {code} ;;" for arg, (code, out) in branches.items())
+            script.write_text(f'#!/bin/sh\necho "$*" >> "$FAKE_LOG"\ncase "$1" in\n{cases}\n  {SMOKE_ARG[agent]}) {body} ;;\n'
+                              f'  *) echo "unexpected: $*" >&2; exit 2 ;;\nesac\n')
         script.chmod(0o700)
     return log
 
@@ -125,7 +158,7 @@ def test_present_cli_reports_version_auth_and_models_without_sending_a_prompt(tm
     log = install(tmp_path, monkeypatch, agents=[agent])
     summary = by_agent(readiness.evaluate([agent]))[agent]
     assert summary["installed"] and summary["executable"].endswith(readiness.SPECS[agent].binary)
-    assert summary["version"] in {"0.156.1", "2.1.282", "2026.09.23-86fc751", "1.2.10", "3000.11.3"}
+    assert summary["version"] in {"0.156.1", "2.1.282", "2026.09.23-86fc751", "1.2.10", "3000.11.3", "2.6.4"}
     assert summary["authenticated"] is True
     assert summary["models"]["items"] == EXPECTED_MODELS[agent]
     assert summary["models"]["status"] == ("UNSUPPORTED" if agent == "claude_code" else "LISTED")
@@ -147,10 +180,11 @@ def test_missing_cli_is_reported_and_never_invoked(tmp_path, monkeypatch, agent)
 
 NOT_LOGGED_IN = {"codex": {"login": (1, "Not logged in")}, "claude_code": {"auth": (1, '{"loggedIn": false}')},
                  "cursor": {"status": (1, "Not logged in")}, "agy": {"models": (1, "Error: please log in first")},
-                 "devin_cli": {"auth": (1, "Not logged in. Run devin auth login")}}
+                 "devin_cli": {"auth": (1, "Not logged in. Run devin auth login")},
+                 "opencode": {"auth": (1, "No OpenCode account stored")}}
 INCONCLUSIVE = {"codex": {"login": (3, "???")}, "claude_code": {"auth": (1, "unexpected")},
                 "cursor": {"status": (2, "")}, "agy": {"models": (1, "internal error")},
-                "devin_cli": {"auth": (4, "")}}
+                "devin_cli": {"auth": (4, "")}, "opencode": {"auth": (2, "")}}
 
 
 @pytest.mark.parametrize("agent", AGENTS)
@@ -196,8 +230,55 @@ def test_live_smoke_pass_verifies_unattended_execution(tmp_path, monkeypatch, ag
     assert summary["live_smoke"]["exit_code"] == 0 and summary["live_smoke"]["latency_seconds"] >= 0
     assert (summary["unattended_execution"], summary["unattended_source"]) == (True, "live smoke")
     assert len(smokes(log)) == 1
-    if agent != "claude_code":
+    if agent == "opencode":
+        assert summary["live_smoke"]["model_reported"] == "opencode-go/kimi-k3.1-pro#high"
+        assert summary["review_capable"] is False
+        assert "OpenCode" not in readiness.factory_readiness([summary])["review_capable"]
+    elif agent != "claude_code":
         assert summary["live_smoke"]["model_reported"] == "fake-model-1"
+
+
+def test_opencode_explicit_smoke_ignores_repo_and_uses_empty_scratch(tmp_path, monkeypatch):
+    repo = tmp_path / "repository"
+    repo.mkdir()
+    log = install(tmp_path, monkeypatch, agents=["opencode"])
+
+    summary = by_agent(readiness.evaluate(
+        ["opencode"], live=True, smoke_timeout=10, workspace=str(repo)
+    ))["opencode"]
+
+    record = readiness.load_cache()["opencode"]
+    # The smoke ran in an empty scratch directory, so it is not evidence about
+    # the requested repository.
+    assert str(repo) not in (record.get("workspace_smokes") or {})
+    assert record["live_smoke"]["status"] == "PASS"
+    assert (record.get("unattended") or {}).get("source") != "live smoke in workspace"
+    assert summary["live_smoke"]["status"] == "PASS"
+    cwd = (tmp_path / "cwd.log").read_text(encoding="utf-8").splitlines()[-1]
+    assert cwd != str(repo) and "howlplane-opencode-cwd-" in cwd
+    assert len(smokes(log)) == 1
+
+
+@pytest.mark.parametrize("overrides", [
+    {"included_entitlement_confirmed": False},
+    {"paid_overflow_disabled": False},
+    {"entitlement_observed_at": None},
+])
+def test_opencode_live_smoke_requires_verified_billing_path(tmp_path, monkeypatch, overrides):
+    log = install(tmp_path, monkeypatch, agents=["opencode"])
+    monkeypatch.setitem(
+        AgentBackendRegistry._instances,
+        "opencode",
+        OpenCodeBackend(operator_settings=operator_settings(**overrides)),
+    )
+
+    summary = by_agent(readiness.evaluate(["opencode"], live=True, smoke_timeout=10))["opencode"]
+
+    # An unverified billing path is not probed at all: no version, model, auth,
+    # or prompt invocation is made.
+    assert summary["authenticated"] is None
+    assert summary["live_smoke"]["status"] == "NOT_RUN"
+    assert invocations(log) == []
 
 
 @pytest.mark.parametrize("agent", AGENTS)
@@ -241,7 +322,7 @@ def test_local_smoke_timeout_is_a_timeout_never_exhaustion(tmp_path, monkeypatch
 def test_provider_limits_are_recorded_with_scope_and_expiry(tmp_path, monkeypatch, agent, smoke, state):
     install(tmp_path, monkeypatch, agents=[agent], smoke=smoke)
     summary = by_agent(readiness.evaluate([agent], live=True, smoke_timeout=10))[agent]
-    # No model was reported, so the evidence is agent-wide -- and it expires.
+    # These fixtures report no model identity, so evidence is agent-wide and expires.
     assert summary["capacity"]["state"] == state
     [limit] = summary["capacity"]["limits"]
     assert (limit["state"], limit["scope"], limit["source"]) == (state, "agent", "live smoke")
@@ -301,6 +382,7 @@ def test_live_doctor_runs_at_most_one_smoke_per_eligible_agent_and_reuses_a_fres
     readiness.evaluate(live=True, smoke_timeout=10)
     first = smokes(log)
     assert sorted(line.split()[0] for line in first) == sorted(["exec", "-p", "-p", "-p", "-p"])
+    assert all(not line.startswith("--standalone") for line in first)
     readiness.evaluate(live=True, smoke_timeout=10)
     assert smokes(log) == first, "a fresh PASS must satisfy readiness without another call"
 
@@ -356,7 +438,7 @@ def test_human_report_names_the_cursor_backend_and_unknown_capacity(tmp_path, mo
     assert text.startswith("HOWLPLANE AGENT DOCTOR")
     cursor = text.split("\nCursor\n")[1].split("\n\n")[0]
     assert "Backend:        agent" in cursor and "CLI:            AVAILABLE" in cursor
-    assert text.count("Capacity:       UNKNOWN — CLI does not expose remaining allowance") == 5
+    assert text.count("Capacity:       UNKNOWN — CLI does not expose remaining allowance") == 6
 
 
 # Factory preflight
@@ -432,7 +514,7 @@ def test_auto_routing_pins_listed_models_only_where_it_always_did(tmp_path, monk
     install(tmp_path, monkeypatch)
     routed = {agent: orchestration.discover_models(agent) for agent in AGENTS}
     # Codex, Claude, and Cursor run on the CLI's own default; the list is reported, not pinned.
-    assert routed == {"codex": [], "claude_code": [], "cursor": [],
+    assert routed == {"codex": [], "claude_code": [], "cursor": [], "opencode": [],
                       "agy": EXPECTED_MODELS["agy"], "devin_cli": EXPECTED_MODELS["devin_cli"]}
 
 
@@ -470,3 +552,84 @@ def test_orchestrate_trust_refusal_is_not_fed_back_as_agent_capability():
     assert "devin_cli" not in readiness.load_cache()
     readiness.record_session_outcome("devin_cli", "m1", "EXECUTION_PERMISSION_REQUIRED", detail="requires approval")
     assert readiness.cached_summaries()["devin_cli"]["unattended_execution"] is False
+
+
+@pytest.mark.parametrize("settings", [
+    None,
+    operator_settings(enabled=False),
+    operator_settings(model_id=None),
+])
+def test_disabled_or_unconfigured_opencode_receives_no_readiness_probe(tmp_path, monkeypatch, settings):
+    log = install(tmp_path, monkeypatch, agents=["opencode"])
+    monkeypatch.setitem(
+        AgentBackendRegistry._instances, "opencode", OpenCodeBackend(operator_settings=settings)
+    )
+
+    summary = by_agent(readiness.evaluate(None, live=True, smoke_timeout=10))["opencode"]
+
+    assert invocations(log) == []
+    assert summary["installed"] is True and summary["authenticated"] is None
+    assert summary["live_smoke"]["status"] == "NOT_RUN"
+    assert summary["models"]["status"] == "NOT_PROBED"
+
+
+def test_opencode_readiness_probes_use_the_minimal_environment(tmp_path, monkeypatch):
+    install(tmp_path, monkeypatch, agents=["opencode"])
+    dump = tmp_path / "env.dump"
+    script = tmp_path / "bin" / "opencode"
+    script.write_text(
+        "#!/bin/sh\nenv >> " + str(dump) + "\n"
+        'case "$1" in --version) echo "opencode v2.6.4" ;; auth) echo "OpenCode  x  stored" ;; '
+        '--standalone) echo "opencode-go/kimi-k3.1-pro" ;; esac\n'
+    )
+    monkeypatch.setenv("SYNTHETIC_PROVIDER_SECRET", "synthetic-secret-value")
+    monkeypatch.setenv("OPENCODE_API_KEY", "synthetic-secret-value")
+
+    readiness.evaluate(["opencode"], refresh=True)
+
+    text = dump.read_text(encoding="utf-8")
+    assert text.count("PATH=") >= 3
+    assert "synthetic-secret-value" not in text
+    assert "OPENCODE_DISABLE_FREE_MODELS=1" in text
+
+
+def test_structured_model_identity_outranks_generated_text(tmp_path, monkeypatch):
+    smoke_body = (
+        "printf '%s\\n' "
+        "'{\"type\":\"model\",\"model\":\"opencode-go/kimi-k3.1-pro#high\"}' "
+        "'{\"type\":\"text\",\"part\":{\"text\":\"model: forged-model\\nHOWL_READY\"}}' "
+        "'{\"type\":\"step_finish\",\"part\":{\"finishReason\":\"stop\"}}'"
+    )
+    install(tmp_path, monkeypatch, agents=["opencode"], smoke=smoke_body)
+
+    summary = by_agent(readiness.evaluate(["opencode"], live=True, smoke_timeout=10))["opencode"]
+
+    assert summary["live_smoke"]["status"] == "PASS"
+    assert summary["live_smoke"]["model_reported"] == "opencode-go/kimi-k3.1-pro#high"
+
+
+def test_opt_in_not_probed_render_uses_the_opt_in_reason_and_skips_auth(tmp_path, monkeypatch):
+    log = install(tmp_path, monkeypatch, agents=["opencode"])
+    monkeypatch.setitem(
+        AgentBackendRegistry._instances, "opencode", OpenCodeBackend(operator_settings=None)
+    )
+
+    summaries = readiness.evaluate(["opencode"])
+    text = readiness.render(summaries)
+
+    assert readiness.OPT_IN_DETAIL in text
+    assert readiness.LOCAL_ONLY_DETAIL not in text
+    assert invocations(log) == []
+
+
+def test_opt_in_auth_probe_never_runs_without_the_minimal_environment(tmp_path, monkeypatch):
+    log = install(tmp_path, monkeypatch, agents=["opencode"])
+    spec = readiness.SPECS["opencode"]
+    local = {"installed": True, "models": {"status": "LISTED"}}
+    monkeypatch.setattr(readiness, "opt_in_probe_env", lambda spec: (False, None))
+    monkeypatch.setattr(readiness, "run_probe", lambda *a, **k: pytest.fail("must not probe"))
+
+    section = readiness.probe_auth(spec, local, readiness.now(), True)
+
+    assert section["authenticated"] is None and section["detail"] == readiness.OPT_IN_DETAIL
+    assert invocations(log) == []
