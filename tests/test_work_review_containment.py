@@ -91,6 +91,12 @@ def test_a_cli_trusted_with_read_only_roles_launches_them_in_another_mode(agent_
     if not backend.enforces_read_only:
         return
     editing = launch_flags(backend, "implementation")
+    if agent_id == "opencode":
+        for role in READ_ONLY:
+            flags = launch_flags(backend, role)
+            assert flags == editing
+            assert flags[flags.index("--agent") + 1] == "plan"
+        return
     for role in READ_ONLY:
         assert launch_flags(backend, role) != editing, (agent_id, role)
 

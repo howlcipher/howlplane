@@ -3,6 +3,14 @@ test_agent_execution.py
 
 Unit and integration tests for normalized agent execution abstraction.
 """
+import json
+import os
+import sys
+import textwrap
+from types import SimpleNamespace
+import time
+from datetime import datetime, timezone
+
 import pytest
 
 from howlplane.control_plane.agent_execution import (
@@ -12,6 +20,7 @@ from howlplane.control_plane.agent_execution import (
     ClaudeCodeBackend,
     CodexBackend,
     FakeAgentBackend,
+    OpenCodeBackend,
     SubprocessAgentBackend,
 )
 from howlplane.control_plane.resource_models import ProviderFailureClass
@@ -20,6 +29,14 @@ from howlplane.control_plane.synthesis.provider_pool import (
     ProviderPoolManager,
 )
 from howlplane.control_plane.task_spec import TaskSpec
+from tests._opencode_fixtures import (
+    completed_result as completed_opencode_result,
+    configured_backend as opencode_backend,
+    install_fake as install_fake_opencode,
+    operator_settings as opencode_operator_settings,
+    process_running,
+    task as opencode_task,
+)
 
 
 def test_agent_execution_result_serialization():
@@ -372,3 +389,673 @@ def test_agy_genuine_transport_timeout_benches_provider(tmp_path, monkeypatch):
     mgr.record_result("agy", transport_res)
     assert mgr.get_status("agy") == ProviderAvailabilityStatus.UNREACHABLE
     assert mgr.get_resource_status("agy").retry_after is not None
+
+
+def test_opencode_invocation_binds_model_cwd_policy_and_minimal_environment(tmp_path, monkeypatch):
+    secret = "synthetic-secret-that-must-not-escape"
+    monkeypatch.setenv("SYNTHETIC_PROVIDER_SECRET", secret)
+    monkeypatch.setenv("OPENCODE_API_KEY", secret)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "native-data"))
+    backend = opencode_backend(monkeypatch)
+    captured = {}
+    prompt = "--leading-dash synthetic prompt with ; $(not-a-command)"
+
+    def launch(argv, cwd, role, timeout_seconds, env_vars, **kwargs):
+        environment = backend.build_environment(env_vars)
+        config_root = environment["XDG_CONFIG_HOME"]
+        policy_path = tmp_path / "policy.json"
+        source = os.path.join(config_root, "opencode", "opencode.json")
+        assert oct(os.stat(config_root).st_mode & 0o777) == "0o700"
+        assert oct(os.stat(source).st_mode & 0o777) == "0o600"
+        policy_path.write_text(open(source, encoding="utf-8").read(), encoding="utf-8")
+        captured.update({
+            "argv": argv,
+            "cwd": cwd,
+            "environment": environment,
+            "config_root": config_root,
+            "policy": json.loads(policy_path.read_text(encoding="utf-8")),
+        })
+        return completed_opencode_result(
+            '{"type":"model","model":"opencode-go/kimi-k3.1-pro#high"}\n'
+            '{"type":"text","part":{"text":"HOWL_READY"}}\n'
+            '{"type":"step_finish","part":{"finishReason":"stop","tokens":{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}}}\n'
+        )
+
+    monkeypatch.setattr(backend, "_launch", launch)
+    result = backend.execute(opencode_task(), tmp_path, role="planning", prompt_override=prompt)
+
+    argv = captured["argv"]
+    assert result.success is True
+    assert result.stdout == "HOWL_READY"
+    assert captured["cwd"] == tmp_path.resolve()
+    assert argv[:3] == ["opencode", "--standalone", "run"]
+    assert argv[3:5] == ["--model", "opencode-go/kimi-k3.1-pro#high"]
+    assert argv[-2:] == ["--", prompt]
+    assert "--auto" not in argv and "--worktree" not in argv
+    assert result.metadata["model"] == "opencode-go/kimi-k3.1-pro#high"
+    assert result.metadata["tokens"]["input"] == 1
+    assert secret not in result.command and prompt not in result.command
+    assert captured["environment"]["XDG_DATA_HOME"] == str(tmp_path / "native-data")
+    assert captured["environment"]["OPENCODE_DISABLE_FREE_MODELS"] == "1"
+    assert "SYNTHETIC_PROVIDER_SECRET" not in captured["environment"]
+    assert "OPENCODE_API_KEY" not in captured["environment"]
+    assert "OPENCODE_CONFIG_CONTENT" not in captured["environment"]
+    policies = captured["policy"]["policies"]
+    assert {"action": "provider.use", "resource": "opencode-go", "effect": "allow"} in policies
+    for resource in ("read:*", "edit:*", "shell:*", "external_directory:*", "subagent:*"):
+        assert {"action": "tool.use", "resource": resource, "effect": "deny"} in policies
+    assert captured["policy"]["providers"]["opencode-go"]["settings"]["baseURL"] == "https://opencode.ai/inference/go"
+    assert not os.path.exists(captured["config_root"])
+
+
+def test_opencode_rejects_caller_model_or_variant_override(tmp_path, monkeypatch):
+    backend = opencode_backend(monkeypatch)
+    monkeypatch.setattr(backend, "_launch", lambda *args, **kwargs: pytest.fail("must not launch"))
+
+    for override in ("opencode-go/kimi-k3.1-pro#max", "opencode-go/deepseek-v4.1-flash#high"):
+        result = backend.execute(opencode_task(), tmp_path, role="planning", model_id=override)
+        assert result.success is False and result.exit_code == 2
+        assert result.error_message == "MODEL_ID_MISMATCH"
+
+
+def test_opencode_rejects_review_role_and_missing_configured_selector(tmp_path, monkeypatch):
+    review_backend = OpenCodeBackend(operator_settings=opencode_operator_settings())
+    monkeypatch.setattr(review_backend, "is_available", lambda: True)
+    monkeypatch.setattr(review_backend, "_launch", lambda *args, **kwargs: pytest.fail("must not launch"))
+    review = review_backend.execute(opencode_task(), tmp_path, role="review")
+    assert review.error_message == "ROLE_NOT_SUPPORTED"
+
+    missing_backend = OpenCodeBackend(operator_settings=opencode_operator_settings(model_id=None))
+    monkeypatch.setattr(missing_backend, "is_available", lambda: True)
+    missing = missing_backend.execute(
+        opencode_task(), tmp_path, role="planning", model_id="opencode-go/kimi-k3.1-pro#high"
+    )
+    assert missing.error_message == "MODEL_ID_REQUIRED"
+
+
+def test_opencode_command_record_never_contains_the_prompt():
+    backend = OpenCodeBackend(operator_settings=opencode_operator_settings())
+    secret_prompt = "synthetic prompt secret"
+
+    recorded = backend._command_for_record([
+        "opencode", "--standalone", "run", "--", secret_prompt,
+    ])
+
+    assert secret_prompt not in recorded
+    assert "<redacted>" in recorded
+
+
+@pytest.mark.parametrize("model_id", [
+    None,
+    "opencode/kimi-k3.1-pro",
+    "openai/gpt-6.2-sol",
+    "opencode-go/",
+    "opencode-go/kimi k3",
+    "opencode-go/kimi#high#max",
+])
+def test_opencode_refuses_missing_or_non_go_models_before_launch(tmp_path, monkeypatch, model_id):
+    backend = OpenCodeBackend(operator_settings=opencode_operator_settings(model_id=model_id))
+    monkeypatch.setattr(backend, "is_available", lambda: True)
+    monkeypatch.setattr(backend, "_launch", lambda *args, **kwargs: pytest.fail("must not launch"))
+
+    result = backend.execute(opencode_task(), tmp_path, role="planning")
+
+    assert result.success is False and result.exit_code == 2
+    assert result.metadata["provider_failure_class"] == "POLICY_FAILURE"
+
+
+@pytest.mark.parametrize("overrides,reason", [
+    ({"included_entitlement_confirmed": False}, "ENTITLEMENT_UNVERIFIED"),
+    ({"paid_overflow_disabled": False}, "PAID_OVERFLOW_UNVERIFIED"),
+    ({"entitlement_observed_at": None}, "ENTITLEMENT_UNVERIFIED"),
+    ({"privacy_confirmed": False}, "PRIVACY_UNVERIFIED"),
+    ({"data_region": "unknown"}, "PRIVACY_UNVERIFIED"),
+    ({"privacy_observed_at": None}, "PRIVACY_UNVERIFIED"),
+    ({"entitlement_observed_at": datetime(2020, 1, 1, tzinfo=timezone.utc)}, "ENTITLEMENT_STALE"),
+    ({"entitlement_observed_at": datetime(2099, 1, 1, tzinfo=timezone.utc)}, "ENTITLEMENT_STALE"),
+    ({"privacy_observed_at": datetime(2020, 1, 1, tzinfo=timezone.utc)}, "PRIVACY_STALE"),
+])
+def test_opencode_blocks_unverified_billing_paths_before_launch(tmp_path, monkeypatch, overrides, reason):
+    backend = OpenCodeBackend(operator_settings=opencode_operator_settings(**overrides))
+    monkeypatch.setattr(backend, "is_available", lambda: True)
+    monkeypatch.setattr(backend, "_launch", lambda *args, **kwargs: pytest.fail("must not launch"))
+
+    result = backend.execute(opencode_task(), tmp_path, role="planning")
+
+    assert result.success is False and result.exit_code == 2
+    assert result.error_message == reason
+    assert result.metadata["provider_failure_class"] == "POLICY_FAILURE"
+
+
+def test_opencode_rejects_unclassified_task_content_before_launch(tmp_path, monkeypatch):
+    backend = opencode_backend(monkeypatch)
+    monkeypatch.setattr(backend, "_launch", lambda *args, **kwargs: pytest.fail("must not launch"))
+    task = opencode_task()
+    task.metadata = {}
+
+    result = backend.execute(task, tmp_path, role="planning")
+
+    assert result.success is False and result.exit_code == 2
+    assert result.error_message == "PRIVACY_UNVERIFIED"
+
+
+def test_opencode_rejects_an_unverified_cli_version_before_launch(tmp_path, monkeypatch):
+    backend = opencode_backend(monkeypatch)
+    monkeypatch.setattr(backend, "_version_supported", lambda: False)
+    monkeypatch.setattr(backend, "_launch", lambda *args, **kwargs: pytest.fail("must not launch"))
+
+    result = backend.execute(opencode_task(), tmp_path, role="planning")
+
+    assert result.success is False and result.exit_code == 2
+    assert result.error_message == "UNSUPPORTED_CLI_VERSION"
+
+
+def test_opencode_decodes_v2_text_usage_and_completion(tmp_path, monkeypatch):
+    backend = opencode_backend(monkeypatch)
+    monkeypatch.setattr(backend, "_launch", lambda *args, **kwargs: completed_opencode_result(
+        '{"type":"session.model.selected","data":{"model":{"providerID":"opencode-go","id":"kimi-k3.1-pro","variant":"high"}}}\n'
+        '{"type":"session.text.delta","data":{"delta":"HOWL_"}}\n'
+        '{"type":"session.text.delta","data":{"delta":"READY"}}\n'
+        '{"type":"session.usage.updated","data":{"tokens":{"input":2,"output":1,"reasoning":0,"cache":{"read":0,"write":0}},"cost":0}}\n'
+        '{"type":"session.execution.succeeded","data":{}}\n'
+    ))
+
+    result = backend.execute(opencode_task(), tmp_path, role="planning")
+
+    assert result.success is True and result.stdout == "HOWL_READY"
+    assert result.metadata["tokens"]["input"] == 2
+    assert result.metadata["cost"] == 0
+
+
+def test_opencode_rejects_textless_completion_and_unobserved_identity(tmp_path, monkeypatch):
+    backend = opencode_backend(monkeypatch)
+    monkeypatch.setattr(backend, "_launch", lambda *args, **kwargs: completed_opencode_result(
+        '{"type":"session.model.selected","data":{"model":{"providerID":"opencode-go","id":"kimi-k3.1-pro","variant":"high"}}}\n'
+        '{"type":"step_finish","part":{"finishReason":"tool-calls"}}\n'
+    ))
+    textless = backend.execute(opencode_task(), tmp_path, role="planning")
+    assert textless.success is False
+    assert textless.metadata["provider_failure_class"] == "MALFORMED_OUTPUT"
+
+    monkeypatch.setattr(backend, "_launch", lambda *args, **kwargs: completed_opencode_result(
+        '{"type":"session.text.delta","data":{"delta":"HOWL_READY"}}\n'
+        '{"type":"session.execution.succeeded","data":{}}\n'
+    ))
+    unobserved = backend.execute(opencode_task(), tmp_path, role="planning")
+    assert unobserved.success is False
+    assert unobserved.metadata["provider_failure_class"] == "CAPABILITY_FAILURE"
+    assert "model_observed" not in unobserved.metadata
+
+
+def test_opencode_rejects_observed_model_mismatch(tmp_path, monkeypatch):
+    backend = opencode_backend(monkeypatch)
+    monkeypatch.setattr(backend, "_launch", lambda *args, **kwargs: completed_opencode_result(
+        '{"type":"session.model.selected","data":{"model":{"providerID":"opencode-go","id":"deepseek-v4.1-flash","variant":"high"}}}\n'
+        '{"type":"session.text.delta","data":{"delta":"untrusted answer"}}\n'
+        '{"type":"session.execution.succeeded","data":{}}\n'
+    ))
+
+    result = backend.execute(opencode_task(), tmp_path, role="planning")
+
+    assert result.success is False
+    assert result.metadata["provider_failure_class"] == "CAPABILITY_FAILURE"
+
+
+@pytest.mark.parametrize("stdout", [
+    "",
+    "not json",
+    '{"type":"text","part":{"text":"incomplete"}}\n',
+    '{"type":"text","part":{"text":"truncated"}}\nnot json\n',
+])
+def test_opencode_success_requires_valid_complete_json_events(tmp_path, monkeypatch, stdout):
+    backend = opencode_backend(monkeypatch)
+    monkeypatch.setattr(backend, "_launch", lambda *args, **kwargs: completed_opencode_result(stdout))
+
+    result = backend.execute(opencode_task(), tmp_path, role="planning")
+
+    assert result.success is False
+    assert result.metadata["provider_failure_class"] == "MALFORMED_OUTPUT"
+
+
+@pytest.mark.parametrize("error,expected", [
+    ({"type": "unauthenticated", "status": 401, "message": "login required"}, "AUTHENTICATION_REQUIRED"),
+    ({"type": "EntitlementError", "status": 403, "message": "OpenCode Go subscription required"}, "AUTHENTICATION_REQUIRED"),
+    ({"type": "resource_exhausted", "status": 429, "message": "resource exhausted", "retryAfterMs": 3000}, "QUOTA_EXHAUSTED"),
+    ({"type": "rate_limit_error", "status": 429, "message": "rate limit exceeded"}, "RATE_LIMITED"),
+    ({"type": "provider.no-route", "message": "Model unavailable"}, "CAPABILITY_FAILURE"),
+])
+def test_opencode_structured_errors_control_classification(tmp_path, monkeypatch, error, expected):
+    backend = opencode_backend(monkeypatch)
+    envelope = json.dumps({"type": "error", "sessionID": "ses_fixture", "error": error})
+    monkeypatch.setattr(backend, "_launch", lambda *args, **kwargs: completed_opencode_result(
+        '{"type":"text","part":{"text":"quota exhausted in generated prose"}}\n' + envelope,
+        exit_code=1,
+        success=False,
+    ))
+
+    result = backend.execute(opencode_task(), tmp_path, role="planning")
+
+    assert result.success is False
+    assert result.metadata["provider_failure_class"] == expected
+    assert ProviderPoolManager.classify_result("opencode", result).value == expected
+    assert result.metadata["opencode_session_id"] == "ses_fixture"
+    if "retryAfterMs" in error:
+        assert result.metadata["provider_retry_after_seconds"] == 3
+
+
+def test_opencode_discards_raw_provider_diagnostics(tmp_path, monkeypatch):
+    body_marker = "synthetic-response-body-secret"
+    stderr_marker = "synthetic-stderr-secret"
+    backend = opencode_backend(monkeypatch)
+    envelope = json.dumps({
+        "type": "error",
+        "error": {
+            "type": "resource_exhausted",
+            "message": "resource exhausted",
+            "responseBody": body_marker,
+        },
+    })
+    monkeypatch.setattr(backend, "_launch", lambda *args, **kwargs: completed_opencode_result(
+        envelope,
+        exit_code=1,
+        success=False,
+        stderr=stderr_marker,
+    ))
+
+    result = backend.execute(opencode_task(), tmp_path, role="planning")
+    pool = ProviderPoolManager(probe_on_start=False)
+    pool.record_result("opencode", result)
+    serialized = result.to_json() + json.dumps(pool.get_resource_status("opencode").to_dict())
+
+    assert result.stdout == "" and result.stderr == ""
+    assert body_marker not in serialized and stderr_marker not in serialized
+
+    monkeypatch.setattr(backend, "_launch", lambda *args, **kwargs: completed_opencode_result(
+        "",
+        exit_code=1,
+        success=False,
+        stderr=stderr_marker,
+    ))
+    nonzero = backend.execute(opencode_task(), tmp_path, role="planning")
+    assert nonzero.error_message == "Process exited with code 1"
+    assert stderr_marker not in nonzero.to_json()
+
+
+def test_opencode_permission_request_is_not_a_success(tmp_path, monkeypatch):
+    backend = opencode_backend(monkeypatch)
+    monkeypatch.setattr(backend, "_launch", lambda *args, **kwargs: completed_opencode_result(
+        '{"type":"permission.asked","data":{"action":"shell","resources":["git status"]}}\n'
+    ))
+
+    result = backend.execute(opencode_task(), tmp_path, role="planning")
+
+    assert result.success is False
+    assert result.metadata["provider_failure_class"] == "EXECUTION_PERMISSION_REQUIRED"
+    assert result.metadata["denied_tools"] == ["shell"]
+
+
+def test_opencode_timeout_kills_standalone_process_group(tmp_path, monkeypatch):
+    child_pid_file = tmp_path / "child.pid"
+    install_fake_opencode(tmp_path, monkeypatch, textwrap.dedent(f'''\
+        #!{sys.executable}
+        import subprocess, sys, time
+        if "--version" in sys.argv:
+            print("opencode v2.6.4")
+            raise SystemExit(0)
+        print("synthetic-timeout-stdout-secret", flush=True)
+        print("synthetic-timeout-stderr-secret", file=sys.stderr, flush=True)
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        open({str(child_pid_file)!r}, "w").write(str(child.pid))
+        time.sleep(60)
+    '''))
+    backend = OpenCodeBackend(operator_settings=opencode_operator_settings())
+
+    result = backend.execute(opencode_task(), tmp_path, role="planning", timeout_seconds=1)
+
+    assert result.success is False and result.timed_out is True
+    assert result.metadata["provider_failure_class"] == "EXECUTION_BUDGET_EXCEEDED"
+    child_pid = int(child_pid_file.read_text(encoding="utf-8"))
+    deadline = time.monotonic() + 2
+    while process_running(child_pid) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not process_running(child_pid)
+    assert ProviderPoolManager.classify_result("opencode", result).value == "EXECUTION_BUDGET_EXCEEDED"
+    assert "synthetic-timeout-stdout-secret" not in result.to_json()
+    assert "synthetic-timeout-stderr-secret" not in result.to_json()
+
+
+@pytest.mark.parametrize("exception_type", [RuntimeError, KeyboardInterrupt])
+def test_opencode_watchdog_exceptions_clean_process_group(tmp_path, monkeypatch, exception_type):
+    child_pid_file = tmp_path / "child.pid"
+    install_fake_opencode(tmp_path, monkeypatch, textwrap.dedent(f'''\
+        #!{sys.executable}
+        import subprocess, sys, time
+        if "--version" in sys.argv:
+            print("opencode v2.6.4")
+            raise SystemExit(0)
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        open({str(child_pid_file)!r}, "w").write(str(child.pid))
+        time.sleep(60)
+    '''))
+    backend = OpenCodeBackend(operator_settings=opencode_operator_settings())
+
+    def fail_watchdog(*args):
+        if not child_pid_file.exists():
+            return None
+        raise exception_type("synthetic watchdog failure")
+
+    if exception_type is KeyboardInterrupt:
+        with pytest.raises(KeyboardInterrupt):
+            backend.execute(
+                opencode_task(), tmp_path, role="planning",
+                watchdog_callback=fail_watchdog, watchdog_interval_seconds=0.05,
+            )
+    else:
+        result = backend.execute(
+            opencode_task(), tmp_path, role="planning",
+            watchdog_callback=fail_watchdog, watchdog_interval_seconds=0.05,
+        )
+        assert result.success is False
+
+    child_pid = int(child_pid_file.read_text(encoding="utf-8"))
+    deadline = time.monotonic() + 2
+    while process_running(child_pid) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not process_running(child_pid)
+
+
+def test_opencode_output_limit_stops_the_process(tmp_path, monkeypatch):
+    install_fake_opencode(tmp_path, monkeypatch, textwrap.dedent(f'''\
+        #!{sys.executable}
+        import json, sys, time
+        if "--version" in sys.argv:
+            print("opencode v2.6.4")
+            raise SystemExit(0)
+        print(json.dumps({{"type": "text", "part": {{"text": "x" * 20000}}}}), flush=True)
+        time.sleep(60)
+    '''))
+    backend = OpenCodeBackend(operator_settings=opencode_operator_settings())
+    backend.max_output_bytes = 1024
+
+    result = backend.execute(opencode_task(), tmp_path, role="planning", timeout_seconds=10)
+
+    assert result.success is False
+    assert "output_limit_exceeded" in result.error_message
+    assert result.metadata["provider_failure_class"] == "MALFORMED_OUTPUT"
+
+
+MODEL_EVENT = (
+    '{"type":"session.model.selected","data":{"model":'
+    '{"providerID":"opencode-go","id":"kimi-k3.1-pro","variant":"high"}}}\n'
+)
+
+
+def _decode(monkeypatch, tmp_path, stdout, **kwargs):
+    backend = opencode_backend(monkeypatch)
+    monkeypatch.setattr(
+        backend, "_launch", lambda *a, **k: completed_opencode_result(stdout, **kwargs)
+    )
+    return backend.execute(opencode_task(), tmp_path, role="planning")
+
+
+@pytest.mark.parametrize("reported,accepted", [
+    ("opencode v2.6.4\n", True),
+    ("opencode v2.6.4-beta\n", False),
+    ("opencode v2.6.40\n", False),
+    ("opencode v2.6.4.1\n", False),
+    ("prefix opencode v2.6.4\n", False),
+    ("opencode v2.6.3\n", False),
+])
+def test_opencode_version_parser_is_exact(tmp_path, monkeypatch, reported, accepted):
+    install_fake_opencode(tmp_path, monkeypatch, textwrap.dedent(f'''\
+        #!{sys.executable}
+        import sys
+        sys.stdout.write({reported!r})
+    '''))
+
+    assert OpenCodeBackend(operator_settings=opencode_operator_settings())._version_supported() is accepted
+
+
+def test_opencode_unsupported_version_blocks_launch_through_the_real_parser(tmp_path, monkeypatch):
+    install_fake_opencode(tmp_path, monkeypatch, textwrap.dedent(f'''\
+        #!{sys.executable}
+        import sys
+        if "--version" in sys.argv:
+            print("opencode v2.6.4-beta")
+            raise SystemExit(0)
+        open({str(tmp_path / "launched")!r}, "w").write("x")
+    '''))
+    backend = OpenCodeBackend(operator_settings=opencode_operator_settings())
+
+    result = backend.execute(opencode_task(), tmp_path, role="planning")
+
+    assert result.error_message == "UNSUPPORTED_CLI_VERSION"
+    assert not (tmp_path / "launched").exists()
+
+
+@pytest.mark.parametrize("finish", ["tool-calls", "length", "content-filter", "error", "unknown", None])
+def test_opencode_rejects_non_stop_step_finish_even_after_text(tmp_path, monkeypatch, finish):
+    part = '{"finishReason":"%s"}' % finish if finish else "{}"
+    result = _decode(
+        monkeypatch, tmp_path,
+        MODEL_EVENT
+        + '{"type":"text","part":{"text":"partial answer"}}\n'
+        + '{"type":"step_finish","part":%s}\n' % part,
+    )
+
+    assert result.success is False
+    assert result.metadata["provider_failure_class"] == "MALFORMED_OUTPUT"
+
+
+def test_opencode_accepts_a_stop_step_finish(tmp_path, monkeypatch):
+    result = _decode(
+        monkeypatch, tmp_path,
+        MODEL_EVENT
+        + '{"type":"text","part":{"text":"HOWL_READY"}}\n'
+        + '{"type":"step_finish","part":{"finishReason":"stop"}}\n',
+    )
+
+    assert result.success is True and result.stdout == "HOWL_READY"
+
+
+def test_opencode_rejects_mixed_session_identities(tmp_path, monkeypatch):
+    result = _decode(
+        monkeypatch, tmp_path,
+        '{"type":"session.model.selected","sessionID":"ses_a","data":{"model":'
+        '{"providerID":"opencode-go","id":"kimi-k3.1-pro","variant":"high"}}}\n'
+        '{"type":"text","sessionID":"ses_b","part":{"text":"other session"}}\n'
+        '{"type":"step_finish","sessionID":"ses_a","part":{"finishReason":"stop"}}\n',
+    )
+
+    assert result.success is False
+    assert result.metadata["provider_failure_class"] == "MALFORMED_OUTPUT"
+    assert "other session" not in result.to_json()
+
+
+@pytest.mark.parametrize("event", [
+    '{"type":"permission.asked","data":{}}',
+    '{"type":"permission.asked"}',
+    '{"type":"permission.asked","data":{"action":["shell"]}}',
+    '{"type":"permission.asked","data":{"action":""}}',
+])
+def test_opencode_fails_closed_on_any_permission_request(tmp_path, monkeypatch, event):
+    result = _decode(
+        monkeypatch, tmp_path,
+        MODEL_EVENT + '{"type":"text","part":{"text":"answer"}}\n' + event + "\n"
+        '{"type":"step_finish","part":{"finishReason":"stop"}}\n',
+    )
+
+    assert result.success is False
+    assert result.metadata["provider_failure_class"] == "EXECUTION_PERMISSION_REQUIRED"
+
+
+@pytest.mark.parametrize("bad", [
+    '{"type":[]}', '{"type":{"a":1}}', '{"type":7}', '{"type":null}', "{}",
+    '{"type":"text","part":[]}', '{"type":"text","data":"x"}',
+    '{"type":"text","sessionID":["ses"],"part":{"text":"x"}}',
+    '{"type":"error","error":"boom"}',
+])
+def test_opencode_malformed_event_shapes_are_normalized_failures(tmp_path, monkeypatch, bad):
+    result = _decode(
+        monkeypatch, tmp_path,
+        MODEL_EVENT + '{"type":"text","part":{"text":"answer"}}\n' + bad + "\n"
+        '{"type":"step_finish","part":{"finishReason":"stop"}}\n',
+    )
+
+    assert result.success is False
+    assert result.metadata["provider_failure_class"] in {"MALFORMED_OUTPUT", "ENGINEERING_FAILURE"}
+
+
+@pytest.mark.parametrize("specific,expected", [
+    ({"type": "resource_exhausted", "status": 429}, "QUOTA_EXHAUSTED"),
+    ({"type": "unauthenticated", "status": 401}, "AUTHENTICATION_REQUIRED"),
+    ({"type": "rate_limit_error", "status": 429}, "RATE_LIMITED"),
+])
+def test_opencode_later_generic_failure_does_not_downgrade_a_specific_error(
+    tmp_path, monkeypatch, specific, expected
+):
+    result = _decode(
+        monkeypatch, tmp_path,
+        json.dumps({"type": "error", "error": specific}) + "\n"
+        '{"type":"session.execution.failed","data":{"reason":"failed"}}\n'
+        '{"type":"error","error":{"type":"unknown_thing"}}\n',
+        exit_code=1, success=False,
+    )
+
+    assert result.metadata["provider_failure_class"] == expected
+
+
+def test_opencode_provider_text_never_enters_evidence(tmp_path, monkeypatch):
+    marker = "SYNTHETIC-PROMPT-ECHO-MARKER"
+    result = _decode(
+        monkeypatch, tmp_path,
+        json.dumps({
+            "type": "error",
+            "sessionID": "ses_" + marker,
+            "error": {
+                "type": "resource_exhausted:" + marker,
+                "message": "you asked " + marker,
+                "status": 429,
+                "responseBody": marker,
+            },
+            "data": {"tokens": {"input": 1, "note": marker, "cache": {"read": marker}}},
+        }) + "\n"
+        + json.dumps({
+            "type": "session.usage.updated",
+            "data": {"tokens": {"input": 1, "output": 2, "note": marker, "cache": {"read": marker, "write": 3}},
+                     "cost": 0},
+        }) + "\n",
+        exit_code=1, success=False,
+    )
+    pool = ProviderPoolManager(probe_on_start=False)
+    pool.record_result("opencode", result)
+    serialized = result.to_json() + json.dumps(pool.get_resource_status("opencode").to_dict())
+
+    assert result.success is False
+    assert marker not in serialized
+    assert result.metadata["tokens"] == {"input": 1, "output": 2, "cache": {"write": 3}}
+    assert result.metadata["provider_failure_class"] == "ENGINEERING_FAILURE"
+
+
+def test_opencode_prompt_echo_in_error_message_is_discarded(tmp_path, monkeypatch):
+    marker = "SYNTHETIC-PROMPT-ECHO-MARKER"
+    result = _decode(
+        monkeypatch, tmp_path,
+        json.dumps({"type": "error", "error": {"type": "resource_exhausted", "message": marker}}),
+        exit_code=1, success=False,
+    )
+
+    assert result.metadata["provider_failure_class"] == "QUOTA_EXHAUSTED"
+    assert marker not in result.to_json()
+    assert ProviderPoolManager.classify_result("opencode", result).value == "QUOTA_EXHAUSTED"
+
+
+def test_opencode_missing_task_or_metadata_is_a_privacy_policy_failure(tmp_path, monkeypatch):
+    backend = opencode_backend(monkeypatch)
+    monkeypatch.setattr(backend, "_launch", lambda *a, **k: pytest.fail("must not launch"))
+    for bad in (None, SimpleNamespace(metadata=None), SimpleNamespace()):
+        result = backend.execute(bad, tmp_path, role="planning")
+        assert result.error_message == "PRIVACY_UNVERIFIED" and result.exit_code == 2
+
+
+def test_opencode_missing_binary_is_missing_executable_not_version_failure(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    result = OpenCodeBackend(operator_settings=opencode_operator_settings()).execute(
+        opencode_task(), tmp_path, role="planning"
+    )
+
+    assert result.exit_code == 127
+    assert result.metadata["launch_outcome"] == "not_installed"
+
+
+def test_opencode_disabled_configuration_reports_operator_disabled(tmp_path, monkeypatch):
+    monkeypatch.setattr(OpenCodeBackend, "is_available", lambda self: True)
+    result = OpenCodeBackend(operator_settings=opencode_operator_settings(enabled=False)).execute(
+        opencode_task(), tmp_path, role="planning"
+    )
+    unconfigured = OpenCodeBackend(operator_settings=None).execute(
+        opencode_task(), tmp_path, role="planning"
+    )
+
+    assert result.error_message == "OPERATOR_DISABLED"
+    assert unconfigured.error_message == "NOT_CONFIGURED"
+
+
+def test_opencode_output_limit_is_enforced_after_the_process_exits(tmp_path, monkeypatch):
+    install_fake_opencode(tmp_path, monkeypatch, textwrap.dedent(f'''\
+        #!{sys.executable}
+        import json, sys
+        if "--version" in sys.argv:
+            print("opencode v2.6.4")
+            raise SystemExit(0)
+        sys.stdout.write(json.dumps({{"type": "text", "part": {{"text": "x" * 50000}}}}) + "\\n")
+        sys.stdout.flush()
+    '''))
+    backend = OpenCodeBackend(operator_settings=opencode_operator_settings())
+    backend.max_output_bytes = 4096
+
+    result = backend.execute(opencode_task(), tmp_path, role="planning", timeout_seconds=10)
+
+    assert result.success is False
+    assert "output_limit_exceeded" in result.error_message
+    assert result.metadata["provider_failure_class"] == "MALFORMED_OUTPUT"
+    assert "xxxx" not in result.to_json()
+
+
+def test_opencode_trailing_failure_event_is_not_dropped_after_large_output(tmp_path, monkeypatch):
+    install_fake_opencode(tmp_path, monkeypatch, textwrap.dedent(f'''\
+        #!{sys.executable}
+        import json, sys
+        if "--version" in sys.argv:
+            print("opencode v2.6.4")
+            raise SystemExit(0)
+        sys.stdout.write(json.dumps({{"type": "text", "part": {{"text": "y" * 50000}}}}) + "\\n")
+        sys.stdout.write(json.dumps({{"type": "error", "error": {{"type": "resource_exhausted"}}}}) + "\\n")
+        sys.stdout.flush()
+        raise SystemExit(1)
+    '''))
+    backend = OpenCodeBackend(operator_settings=opencode_operator_settings())
+
+    result = backend.execute(opencode_task(), tmp_path, role="planning", timeout_seconds=10)
+
+    assert result.success is False
+    assert result.metadata["provider_failure_class"] == "QUOTA_EXHAUSTED"
+
+
+def test_opencode_policy_denies_all_tools_by_default_and_by_name():
+    policies = OpenCodeBackend._policy_document()["policies"]
+    tool_rules = [p for p in policies if p["action"] == "tool.use"]
+
+    # OpenCode resolves the last matching statement, so the wildcard comes
+    # first and every named tool is also denied explicitly (belt and braces).
+    assert tool_rules[0] == {"action": "tool.use", "resource": "*", "effect": "deny"}
+    assert all(rule["effect"] == "deny" for rule in tool_rules)
+    named = {rule["resource"] for rule in tool_rules}
+    assert {
+        "read:*", "edit:*", "glob:*", "grep:*", "shell:*", "external_directory:*",
+        "subagent:*", "execute:*", "question:*", "webfetch:*",
+        "generate_image:*", "generate_video:*",
+    } <= named
+    for action in ("mcp.use", "skill.use", "plugin.use", "websearch.use"):
+        assert {"action": action, "resource": "*", "effect": "deny"} in policies
+    assert not [p for p in policies if p["effect"] == "allow" and p["action"] != "provider.use"]

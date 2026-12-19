@@ -118,6 +118,9 @@ ADAPTERS: dict[str, TrustAdapter] = {
     "agy": TrustAdapter("agy", "not_enforced", "none",
                         "`agy -p` runs in an untrusted directory without prompting (observed agy 1.2.10)",
                         bypass="not_enforced"),
+    "opencode": TrustAdapter("opencode", "not_enforced", "none",
+                             "standalone `opencode run` rejected an invalid model without a trust prompt (observed 2.6.4)",
+                             bypass="not_enforced"),
     # `agent --help` (2026.09.23): "--trust  Trust the current workspace without
     # prompting". Separate from --force/--yolo, which approve commands.
     "cursor": TrustAdapter("cursor", "ancestor", "cli_flag",

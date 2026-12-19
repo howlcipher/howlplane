@@ -11,13 +11,15 @@ from abc import ABC, abstractmethod
 from collections import deque
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
-import hashlib, inspect, json, os, re, selectors, shlex, shutil, subprocess, time
+import hashlib, inspect, json, os, re, selectors, shlex, shutil, signal, subprocess, tempfile, time
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Union
 
 from howlplane.control_plane import workspace_trust
+from howlplane.control_plane.config_loader import provider_configuration_error
+from howlplane.control_plane.agent_registry import AgentRegistry
 from howlplane.control_plane.locking import LocalInferenceLock, LockError
 from howlplane.control_plane.provider_execution_profile import (
     MUTATION_TOOLS,
@@ -80,6 +82,9 @@ REFUSED_COMMANDS_KEY = "refused_commands"
 # Keeping this separate from the transcript lets classification distinguish a
 # current provider stop from similar words quoted during ordinary reasoning.
 TERMINAL_PROVIDER_ERROR_KEY = "terminal_provider_error"
+# A backend that decoded a provider's structured result can pin the normalized
+# failure without allowing generated prose to change capacity or failover.
+PROVIDER_FAILURE_CLASS_KEY = "provider_failure_class"
 WATCHDOG_TERMINATION_KEY = "watchdog_termination"
 WATCHDOG_TERMINATION_EXHAUSTION = "terminal_exhaustion"
 WATCHDOG_TERMINATION_STALL = "stall"
@@ -554,6 +559,10 @@ class AgentBackend(ABC):
 class SubprocessAgentBackend(AgentBackend):
     """Base backend for executing CLI agents via deterministic subprocess execution."""
 
+    process_group_isolation = False
+    streaming_launch_required = False
+    max_output_bytes: Optional[int] = None
+
     def __init__(
         self,
         agent_id: str,
@@ -564,6 +573,54 @@ class SubprocessAgentBackend(AgentBackend):
         self.binary_name = binary_name
         self._builder = cmd_builder
 
+    def _operator_settings(self) -> Optional[Any]:
+        """Resolve local provider settings without granting authority on failure."""
+        if getattr(self, "operator_settings", None) is not FROM_OPERATOR_CONFIG:
+            return getattr(self, "operator_settings", None)
+        try:
+            from howlplane.control_plane import config_loader
+            return config_loader.get_default_loader().settings.providers.get(self.agent_id)
+        except Exception:
+            return None
+
+    def build_environment(self, env_vars: Optional[Dict[str, str]]) -> Dict[str, str]:
+        """Build the child environment without changing the parent process."""
+        env = os.environ.copy()
+        if env_vars:
+            env.update(env_vars)
+        return env
+
+    def _command_for_record(self, cmd_args: List[str]) -> str:
+        return _redact_command(" ".join(shlex.quote(c) for c in cmd_args))
+
+    def _terminate_and_wait(self, process: subprocess.Popen) -> None:
+        """Stop a direct child or its isolated group and reap the direct child."""
+        try:
+            if self.process_group_isolation:
+                os.killpg(process.pid, signal.SIGTERM)
+            else:
+                process.terminate()
+        except ProcessLookupError:
+            return
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self._kill_and_wait(process)
+        if self.process_group_isolation:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    def _kill_and_wait(self, process: subprocess.Popen) -> None:
+        try:
+            if self.process_group_isolation:
+                os.killpg(process.pid, signal.SIGKILL)
+            else:
+                process.kill()
+        except ProcessLookupError:
+            pass
+        process.wait()
 
     def _build_result(
         self,
@@ -675,6 +732,9 @@ class SubprocessAgentBackend(AgentBackend):
             return self._builder(task, cwd, role, prompt)
         return [self.binary_name, prompt]
 
+    def _add_model_arguments(self, cmd_args: List[str], model_id: str) -> List[str]:
+        return [cmd_args[0], "--model", model_id, *cmd_args[1:]]
+
     def execute(
         self,
         task: TaskSpec,
@@ -706,9 +766,9 @@ class SubprocessAgentBackend(AgentBackend):
         )
         model_id = kwargs.get("model_id")
         if model_id and model_id != "UNKNOWN" and self.agent_id in {
-            "claude_code", "codex", "cursor", "agy", "devin_cli"
+            "claude_code", "codex", "cursor", "agy", "devin_cli", "opencode"
         }:
-            cmd_args[1:1] = ["--model", model_id]
+            cmd_args = self._add_model_arguments(cmd_args, model_id)
         # Workspace trust policy is resolved in one place and applied here, for
         # every caller. Only an audited vendor flag is ever added (see
         # workspace_trust.ADAPTERS); nothing answers a prompt, and stdin stays closed.
@@ -721,6 +781,32 @@ class SubprocessAgentBackend(AgentBackend):
             "policy": invocation_policy, "mechanism": workspace_trust.mechanism(self.agent_id, invocation_policy)}
         return result
 
+    def _drain_pipes(
+        self,
+        selector: selectors.BaseSelector,
+        output: Dict[str, bytearray],
+        *,
+        isolated: bool,
+    ) -> None:
+        """Collect pending output; isolated groups are read to EOF within a bound."""
+        deadline = time.monotonic() + (2.0 if isolated else 0.0)
+        limit = self.max_output_bytes
+        while selector.get_map():
+            remaining = max(0.0, deadline - time.monotonic())
+            ready = selector.select(timeout=remaining if isolated else 0)
+            if not ready:
+                return
+            for key, _ in ready:
+                data = os.read(key.fileobj.fileno(), 65536)
+                if data:
+                    output[key.data].extend(data)
+                else:
+                    selector.unregister(key.fileobj)
+            if not isolated:
+                return
+            if limit is not None and len(output["stdout"]) + len(output["stderr"]) > limit:
+                return
+
     def _launch(
         self,
         cmd_args: List[str],
@@ -730,11 +816,8 @@ class SubprocessAgentBackend(AgentBackend):
         env_vars: Optional[Dict[str, str]],
         **kwargs,
     ) -> AgentExecutionResult:
-        cmd_str = _redact_command(" ".join(shlex.quote(c) for c in cmd_args))
-
-        env = os.environ.copy()
-        if env_vars:
-            env.update(env_vars)
+        cmd_str = self._command_for_record(cmd_args)
+        env = self.build_environment(env_vars)
 
         start_t = time.time()
         watchdog_callback = kwargs.get("watchdog_callback")
@@ -742,7 +825,7 @@ class SubprocessAgentBackend(AgentBackend):
         # Preserve the established blocking path for callers that do not opt
         # into observation (including adapter-level structured-envelope tests).
         # Factory implementation attempts pass a watchdog callback below.
-        if watchdog_callback is None:
+        if watchdog_callback is None and not self.streaming_launch_required:
             try:
                 # stdin is closed: an unattended CLI must never wait on a prompt
                 # (workspace trust, permissions) typed at the operator's terminal.
@@ -761,6 +844,8 @@ class SubprocessAgentBackend(AgentBackend):
                     cmd_str, role, timeout_seconds, start_t,
                     exc.stdout, exc.stderr,
                 )
+        process: Optional[subprocess.Popen] = None
+        selector: Optional[selectors.BaseSelector] = None
         try:
             # `communicate(timeout=...)` cannot expose a terminal quota screen
             # until the process exits.  Polling pipes lets a trusted watchdog
@@ -769,6 +854,7 @@ class SubprocessAgentBackend(AgentBackend):
             process = subprocess.Popen(
                 args=cmd_args, cwd=str(target_cwd), stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, env=env, stdin=subprocess.DEVNULL,
+                start_new_session=self.process_group_isolation,
             )
             selector = selectors.DefaultSelector()
             assert process.stdout is not None and process.stderr is not None
@@ -783,6 +869,13 @@ class SubprocessAgentBackend(AgentBackend):
                         output[key.data].extend(data)
                     else:
                         selector.unregister(key.fileobj)
+                if (
+                    self.max_output_bytes is not None
+                    and len(output["stdout"]) + len(output["stderr"]) > self.max_output_bytes
+                ):
+                    watchdog_result = {"reason": "output_limit_exceeded"}
+                    self._terminate_and_wait(process)
+                    break
                 if watchdog_callback is not None:
                     observed = watchdog_callback(
                         output["stdout"].decode("utf-8", errors="replace"),
@@ -791,24 +884,31 @@ class SubprocessAgentBackend(AgentBackend):
                     )
                     if observed:
                         watchdog_result = dict(observed)
-                        process.terminate()
-                        try:
-                            process.wait(timeout=2)
-                        except subprocess.TimeoutExpired:
-                            process.kill()
-                            process.wait()
+                        self._terminate_and_wait(process)
                         break
                 if time.time() - start_t >= timeout_seconds:
-                    process.kill()
+                    self._kill_and_wait(process)
                     raise subprocess.TimeoutExpired(cmd_args, timeout_seconds,
                                                     output=bytes(output["stdout"]),
                                                     stderr=bytes(output["stderr"]))
-            # Drain residual bytes after normal or watchdog termination.
-            for key, _ in selector.select(timeout=0):
-                data = os.read(key.fileobj.fileno(), 65536)
-                if data:
-                    output[key.data].extend(data)
-            selector.close()
+            # A standalone CLI must not leave descendants holding pipes or
+            # running after its parent has exited. Its session group is unique.
+            if self.process_group_isolation and watchdog_result is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            # Drain residual bytes after normal or watchdog termination. An
+            # isolated group has been killed, so its pipes reach EOF; read
+            # to EOF under the same output bound so a trailing event is never
+            # dropped and the limit also holds after the process has exited.
+            self._drain_pipes(selector, output, isolated=self.process_group_isolation)
+            if (
+                watchdog_result is None
+                and self.max_output_bytes is not None
+                and len(output["stdout"]) + len(output["stderr"]) > self.max_output_bytes
+            ):
+                watchdog_result = {"reason": "output_limit_exceeded"}
             completed_stdout = output["stdout"].decode("utf-8", errors="replace")
             completed_stderr = output["stderr"].decode("utf-8", errors="replace")
             elapsed = round(time.time() - start_t, 3)
@@ -865,6 +965,24 @@ class SubprocessAgentBackend(AgentBackend):
                 success=False,
                 error_message=str(exc),
             )
+        finally:
+            if selector is not None:
+                selector.close()
+            if process is not None:
+                if self.process_group_isolation:
+                    if process.poll() is None:
+                        self._kill_and_wait(process)
+                    else:
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                for stream in (process.stdout, process.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
 
 
 # Built-in specialized CLI agent backend instances
@@ -888,22 +1006,6 @@ class ClaudeCodeBackend(SubprocessAgentBackend):
     def __init__(self, operator_settings: Optional[Any] = None):
         super().__init__("claude_code", "claude")
         self.operator_settings = operator_settings
-
-    def _operator_settings(self) -> Optional[Any]:
-        """Returns the settings to apply, reading the operator config for the shared instance.
-
-        The registry builds this backend once, at import, so it passes
-        FROM_OPERATOR_CONFIG and the config is read when a profile is built. An
-        unreadable config grants nothing extra rather than failing the run.
-        """
-        if self.operator_settings is not FROM_OPERATOR_CONFIG:
-            return self.operator_settings
-        try:
-            from howlplane.control_plane import config_loader
-
-            return config_loader.get_default_loader().settings.providers.get(self.agent_id)
-        except Exception:
-            return None
 
     def build_execution_profile(
         self,
@@ -1217,6 +1319,515 @@ class CursorBackend(SubprocessAgentBackend):
         super().__init__("cursor", "agent", _cursor_cmd)
 
 
+class OpenCodeBackend(SubprocessAgentBackend):
+    """OpenCode 2.6 standalone, text-only planning with no repository tools."""
+
+    process_group_isolation = True
+    streaming_launch_required = True
+    max_output_bytes = 4 * 1024 * 1024
+    enforces_read_only = True
+    supported_cli_version = "2.6.4"
+
+    _ENVIRONMENT_KEYS = (
+        "HOME", "PATH", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL",
+        "TERM", "TMPDIR", "XDG_DATA_HOME", "XDG_STATE_HOME",
+        "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "SSL_CERT_FILE",
+        "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "HTTP_PROXY",
+        "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy",
+        "https_proxy", "all_proxy", "no_proxy",
+    )
+    _ERROR_CLASSES = {
+        "unauthenticated": "AUTHENTICATION_REQUIRED",
+        "authentication_required": "AUTHENTICATION_REQUIRED",
+        "permission_denied": "AUTHENTICATION_REQUIRED",
+        "entitlementerror": "AUTHENTICATION_REQUIRED",
+        "forbidden": "AUTHENTICATION_REQUIRED",
+        "resource_exhausted": "QUOTA_EXHAUSTED",
+        "quota_exhausted": "QUOTA_EXHAUSTED",
+        "insufficient_quota": "QUOTA_EXHAUSTED",
+        "usage_limit_reached": "SESSION_LIMIT",
+        "session_limit": "SESSION_LIMIT",
+        "rate_limit_error": "RATE_LIMITED",
+        "rate_limit_exceeded": "RATE_LIMITED",
+        "too_many_requests": "RATE_LIMITED",
+        "provider_no_route": "CAPABILITY_FAILURE",
+        "model_unavailable": "CAPABILITY_FAILURE",
+    }
+
+    def __init__(self, operator_settings: Optional[Any] = None):
+        super().__init__("opencode", "opencode")
+        self.operator_settings = operator_settings
+
+    def _model_id(self) -> Optional[str]:
+        """The configured selector is the only selector attestations may cover."""
+        settings = self._operator_settings()
+        return getattr(settings, "model_id", None) if settings else None
+
+    def _version_supported(self) -> bool:
+        """Only the reviewed standalone policy and event contract is eligible."""
+        try:
+            completed = subprocess.run(
+                [self.binary_name, "--version"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                stdin=subprocess.DEVNULL,
+                env=self.build_environment(None),
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        match = re.fullmatch(r"opencode v(\d+\.\d+\.\d+)", completed.stdout.strip())
+        return completed.returncode == 0 and bool(
+            match and match.group(1) == self.supported_cli_version
+        )
+
+    def _configuration_error(self, model_id: Optional[str]) -> Optional[str]:
+        settings = self._operator_settings()
+        if settings is None:
+            return "NOT_CONFIGURED"
+        if not getattr(settings, "enabled", False):
+            return "OPERATOR_DISABLED"
+        return provider_configuration_error(
+            AgentRegistry().get_resource(self.agent_id),
+            settings,
+        )
+
+    def probe_readiness(self) -> BackendReadiness:
+        installed = self.is_available()
+        if not installed:
+            return BackendReadiness(
+                status=ReadinessStatus.MISSING_EXECUTABLE,
+                installed=False,
+                reachable=None,
+                authentication=AuthenticationStatus.UNKNOWN,
+                reason="MISSING_EXECUTABLE",
+                evidence="executable:opencode",
+                unattended_mutation_capable=False,
+                capability_reason="MISSING_EXECUTABLE",
+            )
+        error = self._configuration_error(self._model_id())
+        if error is None and not self._version_supported():
+            error = "UNSUPPORTED_CLI_VERSION"
+        return BackendReadiness(
+            status=ReadinessStatus.UNAVAILABLE if error else ReadinessStatus.READY,
+            installed=True,
+            reachable=None,
+            authentication=AuthenticationStatus.UNKNOWN,
+            reason=error,
+            evidence="executable:opencode;text-only-planning",
+            unattended_mutation_capable=False,
+            capability_reason=error or "text_only_planning",
+        )
+
+    def build_command(
+        self,
+        task: TaskSpec,
+        cwd: Path,
+        role: str,
+        prompt: str,
+        timeout_seconds: int = 300,
+        **kwargs,
+    ) -> List[str]:
+        return [
+            "opencode", "--standalone", "run", "--format", "json",
+            "--archived", "--agent", "plan", "--", prompt,
+        ]
+
+    def _add_model_arguments(self, cmd_args: List[str], model_id: str) -> List[str]:
+        return [*cmd_args[:3], "--model", model_id, *cmd_args[3:]]
+
+    def _command_for_record(self, cmd_args: List[str]) -> str:
+        sanitized = [*cmd_args[:-1], "<redacted>"] if cmd_args else cmd_args
+        return _redact_command(" ".join(shlex.quote(c) for c in sanitized))
+
+    def build_environment(self, env_vars: Optional[Dict[str, str]]) -> Dict[str, str]:
+        env = {
+            key: os.environ[key]
+            for key in self._ENVIRONMENT_KEYS
+            if key in os.environ
+        }
+        env.setdefault("PATH", os.defpath)
+        env.setdefault("HOME", str(Path.home()))
+        # Only the temporary config root is accepted from the launcher. Native
+        # auth stays in XDG_DATA_HOME; no provider API key is propagated.
+        if env_vars and env_vars.get("XDG_CONFIG_HOME"):
+            env["XDG_CONFIG_HOME"] = env_vars["XDG_CONFIG_HOME"]
+        env["OPENCODE_DISABLE_FREE_MODELS"] = "1"
+        return env
+
+    @staticmethod
+    def _policy_document() -> Dict[str, Any]:
+        statements = [
+            {"action": "provider.use", "resource": "*", "effect": "deny"},
+            {"action": "provider.use", "resource": "opencode-go", "effect": "allow"},
+        ]
+        denied_resources = [
+            "read:*", "edit:*", "glob:*", "grep:*", "shell:*",
+            "external_directory:*", "subagent:*", "execute:*", "question:*",
+            "webfetch:*", "generate_image:*", "generate_video:*",
+        ]
+        # OpenCode resolves the last matching statement. Deny every tool first,
+        # then name the known tools so a catalog change cannot silently widen
+        # access if wildcard matching ever differs from the reviewed build.
+        statements.append({"action": "tool.use", "resource": "*", "effect": "deny"})
+        statements.extend(
+            {"action": "tool.use", "resource": resource, "effect": "deny"}
+            for resource in denied_resources
+        )
+        statements.extend(
+            {"action": action, "resource": "*", "effect": "deny"}
+            for action in ("mcp.use", "skill.use", "plugin.use", "websearch.use")
+        )
+        return {
+            "$schema": "https://opencode.ai/config.json",
+            "providers": {
+                "opencode-go": {
+                    "settings": {"baseURL": "https://opencode.ai/inference/go"}
+                }
+            },
+            "plugins": [],
+            "mcp": {"servers": {}},
+            "policies": statements,
+        }
+
+    @staticmethod
+    def _policy_failure(agent_id: str, role: str, reason: str) -> AgentExecutionResult:
+        return AgentExecutionResult(
+            agent_id=agent_id,
+            role=role,
+            command="opencode <not launched>",
+            exit_code=2,
+            stdout="",
+            stderr="",
+            duration_seconds=0.0,
+            success=False,
+            error_message=reason,
+            metadata={PROVIDER_FAILURE_CLASS_KEY: "POLICY_FAILURE"},
+        )
+
+    def execute(
+        self,
+        task: TaskSpec,
+        cwd: Union[str, Path],
+        role: str = "planning",
+        prompt_override: Optional[str] = None,
+        timeout_seconds: int = 300,
+        env_vars: Optional[Dict[str, str]] = None,
+        **kwargs,
+    ) -> AgentExecutionResult:
+        if role != "planning":
+            return self._policy_failure(self.agent_id, role, "ROLE_NOT_SUPPORTED")
+        metadata = getattr(task, "metadata", None)
+        if not isinstance(metadata, dict) or metadata.get("data_class") not in {
+            "public", "synthetic"
+        }:
+            return self._policy_failure(self.agent_id, role, "PRIVACY_UNVERIFIED")
+        model_id = self._model_id()
+        configuration_error = self._configuration_error(model_id)
+        if configuration_error:
+            return self._policy_failure(self.agent_id, role, configuration_error)
+        requested_model = kwargs.get("model_id")
+        if requested_model and requested_model != "UNKNOWN" and requested_model != model_id:
+            return self._policy_failure(self.agent_id, role, "MODEL_ID_MISMATCH")
+        if not self.is_available():
+            return super().execute(task=task, cwd=cwd, role=role, **{
+                key: value for key, value in kwargs.items() if key != "model_id"
+            })
+        if not self._version_supported():
+            return self._policy_failure(self.agent_id, role, "UNSUPPORTED_CLI_VERSION")
+        kwargs["model_id"] = model_id
+        with tempfile.TemporaryDirectory(prefix="howlplane-opencode-") as config_root:
+            config_dir = Path(config_root) / "opencode"
+            config_dir.mkdir(mode=0o700)
+            policy_path = config_dir / "opencode.json"
+            policy_path.write_text(
+                json.dumps(self._policy_document(), sort_keys=True),
+                encoding="utf-8",
+            )
+            policy_path.chmod(0o600)
+            launch_env = dict(env_vars or {})
+            launch_env["XDG_CONFIG_HOME"] = config_root
+            result = super().execute(
+                task=task,
+                cwd=cwd,
+                role=role,
+                prompt_override=prompt_override,
+                timeout_seconds=timeout_seconds,
+                env_vars=launch_env,
+                **kwargs,
+            )
+        if result.metadata is None:
+            result.metadata = {}
+        result.metadata["model"] = model_id
+        result.metadata["requested_model"] = model_id
+        raw_stdout = result.stdout
+        result.stderr = ""
+        result.metadata.pop("watchdog_diagnostics", None)
+        if result.metadata.get(TIMEOUT_SOURCE_KEY) in (
+            TIMEOUT_SOURCE_HARNESS, TIMEOUT_SOURCE_BUDGET
+        ):
+            result.stdout = ""
+            result.metadata[PROVIDER_FAILURE_CLASS_KEY] = "EXECUTION_BUDGET_EXCEEDED"
+            return result
+        if result.metadata.get(WATCHDOG_TERMINATION_KEY) == "output_limit_exceeded":
+            result.stdout = ""
+            result.metadata[PROVIDER_FAILURE_CLASS_KEY] = "MALFORMED_OUTPUT"
+            return result
+        if result.metadata.get(WATCHDOG_TERMINATION_KEY):
+            result.stdout = ""
+            result.metadata[PROVIDER_FAILURE_CLASS_KEY] = "ENGINEERING_FAILURE"
+            return result
+        return self._normalize_json_events(result, model_id, raw_stdout)
+
+    _SAFE_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@#-]{0,255}")
+    _SAFE_SESSION = re.compile(r"ses_[A-Za-z0-9]{1,64}")
+    _SAFE_ACTION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:*-]{0,63}")
+    _TOKEN_FIELDS = ("input", "output", "reasoning", "total")
+    _MAX_COUNTER = 10 ** 12
+
+    @classmethod
+    def _bounded_number(cls, value: Any) -> Optional[Union[int, float]]:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        if value != value or value in (float("inf"), float("-inf")):
+            return None
+        if value < 0 or value > cls._MAX_COUNTER:
+            return None
+        return value
+
+    @classmethod
+    def _allowlisted_tokens(cls, usage: Any) -> Optional[Dict[str, Any]]:
+        """Keep only bounded numeric counters; provider keys and strings are dropped."""
+        if not isinstance(usage, dict):
+            return None
+        clean: Dict[str, Any] = {}
+        for key in cls._TOKEN_FIELDS:
+            number = cls._bounded_number(usage.get(key))
+            if number is not None:
+                clean[key] = number
+        cache = usage.get("cache")
+        if isinstance(cache, dict):
+            kept = {
+                key: number
+                for key in ("read", "write")
+                if (number := cls._bounded_number(cache.get(key))) is not None
+            }
+            if kept:
+                clean["cache"] = kept
+        return clean or None
+
+    @classmethod
+    def _error_kind(cls, error: Dict[str, Any]) -> str:
+        kind = error.get("type")
+        if not isinstance(kind, str):
+            return ""
+        return kind.strip().lower().replace("-", "_").replace(".", "_")
+
+    @classmethod
+    def _classify_provider_error(cls, error: Dict[str, Any]) -> str:
+        status = error.get("status")
+        if status in (401, 403):
+            return "AUTHENTICATION_REQUIRED"
+        kind = cls._error_kind(error)
+        if kind in cls._ERROR_CLASSES:
+            return cls._ERROR_CLASSES[kind]
+        if status == 429:
+            return "RATE_LIMITED"
+        return "ENGINEERING_FAILURE"
+
+    def _normalize_json_events(
+        self,
+        result: AgentExecutionResult,
+        model_id: str,
+        raw_stdout: str,
+    ) -> AgentExecutionResult:
+        text_parts: List[str] = []
+        terminal_completed = False
+        incomplete_finish = False
+        malformed = False
+        delta_seen = False
+        model_mismatch = False
+        model_observed: Optional[str] = None
+        session_id: Optional[str] = None
+        structured_error: Optional[Dict[str, Any]] = None
+        structured_class: Optional[str] = None
+        denied_tools = set()
+        result.stdout = ""
+
+        for line in raw_stdout.splitlines():
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                malformed = True
+                continue
+            event_type = event.get("type") if isinstance(event, dict) else None
+            if not isinstance(event_type, str):
+                malformed = True
+                continue
+            if any(
+                event.get(key) is not None and not isinstance(event.get(key), dict)
+                for key in ("part", "data")
+            ):
+                malformed = True
+                continue
+            part = event.get("part") or {}
+            data = event.get("data") or {}
+            seen_ids = [
+                value for value in (event.get("sessionID"), data.get("sessionID"))
+                if value is not None
+            ]
+            if any(
+                not isinstance(value, str) or not self._SAFE_SESSION.fullmatch(value)
+                for value in seen_ids
+            ):
+                malformed = True
+                continue
+            for value in seen_ids:
+                if session_id is None:
+                    session_id = value
+                elif value != session_id:
+                    malformed = True
+            if seen_ids and session_id is not None and any(v != session_id for v in seen_ids):
+                continue
+            if event_type == "text" and isinstance(part.get("text"), str):
+                text_parts.append(part["text"])
+            elif event_type == "session.text.delta" and isinstance(data.get("delta"), str):
+                delta_seen = True
+                text_parts.append(data["delta"])
+            elif event_type == "session.text.ended" and not delta_seen:
+                if isinstance(data.get("text"), str):
+                    text_parts.append(data["text"])
+            elif event_type == "model" and isinstance(event.get("model"), str):
+                observed = event["model"]
+                if not self._SAFE_TOKEN.fullmatch(observed):
+                    model_mismatch = True
+                else:
+                    model_observed = observed
+                    if observed != model_id:
+                        model_mismatch = True
+            elif event_type == "session.model.selected":
+                model = data.get("model") if isinstance(data.get("model"), dict) else {}
+                provider, name, variant = (
+                    model.get("providerID"), model.get("id"), model.get("variant")
+                )
+                observed = f"{provider}/{name}"
+                if isinstance(variant, str) and variant:
+                    observed += f"#{variant}"
+                configured_base = model_id.split("#", 1)[0]
+                if (
+                    not isinstance(provider, str) or not isinstance(name, str)
+                    or not self._SAFE_TOKEN.fullmatch(observed)
+                ):
+                    model_mismatch = True
+                else:
+                    model_observed = observed
+                    if observed.split("#", 1)[0] != configured_base or (
+                        "#" in model_id and observed != model_id
+                    ):
+                        model_mismatch = True
+            elif event_type == "step_finish":
+                reason = part.get("finishReason", part.get("reason"))
+                if reason == "stop":
+                    terminal_completed = True
+                else:
+                    incomplete_finish = True
+            elif event_type == "session.execution.succeeded":
+                terminal_completed = True
+            elif event_type == "permission.asked":
+                action = data.get("action")
+                denied_tools.add(
+                    action if isinstance(action, str) and self._SAFE_ACTION.fullmatch(action)
+                    else "unknown"
+                )
+            elif event_type in {"error", "session.execution.failed", "session.step.failed",
+                                "session.execution.interrupted"}:
+                if event_type == "error":
+                    error = event.get("error")
+                elif isinstance(data.get("error"), dict):
+                    error = data["error"]
+                else:
+                    error = {"type": event_type}
+                if not isinstance(error, dict):
+                    error = {}
+                failure = self._classify_provider_error(error)
+                # A specific class is never replaced by a later generic one.
+                if structured_error is None or (
+                    structured_class == "ENGINEERING_FAILURE" and failure != structured_class
+                ):
+                    structured_error, structured_class = error, failure
+
+            tokens = self._allowlisted_tokens(
+                part.get("tokens") if event_type == "step_finish" else data.get("tokens")
+            )
+            if tokens:
+                result.metadata["tokens"] = tokens
+            cost = self._bounded_number(
+                part.get("cost") if event_type == "step_finish" else data.get("cost")
+            )
+            if cost is not None:
+                result.metadata["cost"] = cost
+
+        if session_id:
+            result.metadata["opencode_session_id"] = session_id
+        if text_parts:
+            result.stdout = "".join(text_parts)
+        if model_observed:
+            result.metadata["model_observed"] = model_observed
+        if structured_error is not None:
+            # Provider prose is never retained: the class and bounded numbers
+            # are the evidence, not the provider's message.
+            result.success = False
+            result.error_message = f"OpenCode provider error: {structured_class}"
+            result.metadata[TERMINAL_PROVIDER_ERROR_KEY] = result.error_message
+            kind = self._error_kind(structured_error)
+            if kind in self._ERROR_CLASSES:
+                result.metadata["provider_error_type"] = kind
+            result.metadata["provider_failure_class"] = structured_class
+            status = structured_error.get("status")
+            if isinstance(status, int) and not isinstance(status, bool) and 100 <= status <= 599:
+                result.metadata["provider_error_status"] = status
+            retry_ms = self._bounded_number(structured_error.get("retryAfterMs"))
+            if retry_ms is not None and retry_ms <= 86_400_000:
+                result.metadata[PROVIDER_RETRY_AFTER_SECONDS_KEY] = retry_ms / 1000
+            return result
+        if denied_tools:
+            result.success = False
+            result.error_message = "OpenCode requested a denied tool"
+            result.metadata[TOOL_PERMISSION_KEY] = TOOL_PERMISSION_DENIED
+            result.metadata["denied_tools"] = sorted(denied_tools)
+            result.metadata[PROVIDER_FAILURE_CLASS_KEY] = "EXECUTION_PERMISSION_REQUIRED"
+            return result
+        if model_mismatch:
+            result.success = False
+            result.error_message = "OpenCode selected a different model than configured"
+            result.metadata[PROVIDER_FAILURE_CLASS_KEY] = "CAPABILITY_FAILURE"
+            return result
+        if result.exit_code != 0:
+            result.success = False
+            result.error_message = f"Process exited with code {result.exit_code}"
+            result.metadata[PROVIDER_FAILURE_CLASS_KEY] = "ENGINEERING_FAILURE"
+            return result
+        if (
+            malformed or incomplete_finish or not terminal_completed
+            or not result.stdout.strip()
+        ):
+            result.success = False
+            result.stdout = ""
+            result.error_message = "OpenCode returned incomplete or malformed JSON events"
+            result.metadata[PROVIDER_FAILURE_CLASS_KEY] = "MALFORMED_OUTPUT"
+            return result
+        if not model_observed:
+            result.success = False
+            result.error_message = "OpenCode did not report its model identity"
+            result.metadata[PROVIDER_FAILURE_CLASS_KEY] = "CAPABILITY_FAILURE"
+            return result
+        result.success = True
+        result.error_message = None
+        return result
+
+
 class OllamaLocalBackend(AgentBackend):
     """
     Real local inference backend for the canonical Tier-3 local model
@@ -1525,6 +2136,7 @@ class AgentBackendRegistry:
         "codex": CodexBackend(),
         "gemini_cli": GeminiCLIBackend(),
         "agy": AgyBackend(),
+        "opencode": OpenCodeBackend(operator_settings=FROM_OPERATOR_CONFIG),
         "cursor": CursorBackend(),
         "devin_cli": DevinCLIBackend(),
         "local_ollama": OllamaLocalBackend(),

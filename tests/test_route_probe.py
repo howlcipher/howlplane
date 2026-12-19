@@ -5,6 +5,7 @@ import json
 import pytest
 
 from howlplane.control_plane import cli, config_loader
+from howlplane.control_plane.synthesis.provider_pool import ProviderPoolManager
 from tests._tui_support import fake_agent_sandbox
 
 pytestmark = pytest.mark.contract
@@ -37,3 +38,18 @@ def test_probe_excludes_a_missing_executable_without_writing_state(capsys, box):
     assert code == 3 and decision["status"] == "BLOCKED"
     assert ("codex", "MISSING_EXECUTABLE") in [(x["resource_id"], x["reason"]) for x in decision["exclusions"]]
     assert not box["marker"].exists() and not (box["tmp"] / "capacity.json").exists()
+
+
+def test_data_class_is_forwarded_to_the_selection_task(capsys, box, monkeypatch):
+    observed = {}
+    original = ProviderPoolManager.select_resource
+
+    def select(pool, spec, **kwargs):
+        observed["data_class"] = spec.metadata.get("data_class")
+        return original(pool, spec, **kwargs)
+
+    monkeypatch.setattr(ProviderPoolManager, "select_resource", select)
+    code, _decision = route(capsys, box, "--data-class", "synthetic")
+
+    assert code == 0
+    assert observed["data_class"] == "synthetic"

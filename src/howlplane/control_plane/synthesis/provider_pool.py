@@ -30,6 +30,7 @@ from howlplane.control_plane.agent_execution import (
     WATCHDOG_TERMINATION_KEY,
     WATCHDOG_TERMINATION_STALL,
     PROVIDER_RETRY_AFTER_SECONDS_KEY,
+    PROVIDER_FAILURE_CLASS_KEY,
 )
 from howlplane.control_plane.agent_registry import AgentProfile, AgentRegistry
 from howlplane.control_plane.provider_execution_profile import is_mutating_role
@@ -67,6 +68,7 @@ from howlplane.control_plane.config_loader import (
     ProviderPolicySettings,
     ProviderResourceSettings,
     SemanticRecommendationSettings,
+    provider_configuration_error,
 )
 
 PROVIDER_POOL_SCHEMA_VERSION = "howlplane.provider_pool/v2"
@@ -502,6 +504,7 @@ class ProviderPoolManager:
         configured = resources if resources is not None else {
             profile.resource_id: ProviderResourceSettings(enabled=True)
             for profile in self.registry.list_resources()
+            if not profile.requires_explicit_configuration
         }
         self.resources = self._normalize_resources(configured)
         self.read_only = read_only
@@ -531,14 +534,28 @@ class ProviderPoolManager:
         """Builds the production pool with deterministic legacy migration."""
         actual_registry = registry or AgentRegistry()
         configured = dict(settings.providers)
-        if not configured:
+        # Explicit-configuration resources (planning-only providers) do not
+        # replace the legacy defaults: migrate unless a legacy-eligible
+        # provider has been configured by the operator.
+        explicit_only = {
+            profile.resource_id
+            for profile in actual_registry.list_resources()
+            if profile.requires_explicit_configuration
+        }
+        legacy_configured = {
+            AgentBackendRegistry.normalize_agent_id(key)
+            for key in configured
+        } - explicit_only
+        if not legacy_configured:
             if settings.operating_mode == "local_only":
-                configured = {"local_ollama": ProviderResourceSettings(enabled=True)}
+                defaults = {"local_ollama": ProviderResourceSettings(enabled=True)}
             else:
-                configured = {
+                defaults = {
                     profile.resource_id: ProviderResourceSettings(enabled=True)
                     for profile in actual_registry.list_resources()
+                    if not profile.requires_explicit_configuration
                 }
+            configured = {**defaults, **configured}
         return cls(
             registry=actual_registry,
             resources=configured,
@@ -655,6 +672,14 @@ class ProviderPoolManager:
             model_id=state.model_id if state is not None else base.model_id,
         )
 
+    @staticmethod
+    def _configuration_exclusion(
+        profile: AgentProfile,
+        resource_config: ProviderResourceSettings,
+    ) -> Optional[str]:
+        """Return a launch block that applies even when readiness is not probed."""
+        return provider_configuration_error(profile, resource_config)
+
     def _initialize_states(self, *, probe_on_start: bool) -> None:
         known_ids: Set[str] = set()
         for profile in self.registry.list_resources():
@@ -668,6 +693,10 @@ class ProviderPoolManager:
                 continue
             if not resource_config.enabled:
                 self._disable_without_probe(state, "OPERATOR_DISABLED")
+                continue
+            configuration_exclusion = self._configuration_exclusion(profile, resource_config)
+            if configuration_exclusion:
+                self._disable_without_probe(state, configuration_exclusion)
                 continue
             if self._egress_forbidden(profile):
                 self._disable_without_probe(state, "EGRESS_FORBIDDEN")
@@ -852,8 +881,50 @@ class ProviderPoolManager:
                 "metered_invocation_count": state.metered_invocation_count,
                 "retry_after": state.retry_after,
                 "reset_at": state.reset_at,
+                "entitlement_observed_at": (
+                    resource_config.entitlement_observed_at.isoformat()
+                    if resource_config and resource_config.entitlement_observed_at
+                    else None
+                ),
+                "entitlement_evidence": (
+                    "operator_attested"
+                    if resource_config and resource_config.included_entitlement_confirmed
+                    else "unknown"
+                ),
+                "paid_overflow": (
+                    "disabled"
+                    if resource_config and resource_config.paid_overflow_disabled
+                    else "unknown"
+                ),
+                "privacy_evidence": (
+                    "operator_attested"
+                    if resource_config and resource_config.privacy_confirmed
+                    else "unknown"
+                ),
+                "privacy_observed_at": (
+                    resource_config.privacy_observed_at.isoformat()
+                    if resource_config and resource_config.privacy_observed_at
+                    else None
+                ),
+                "data_region": resource_config.data_region if resource_config else "unknown",
             })
         return rows
+
+    def _implementation_states(self) -> List[ProviderStatus]:
+        """States of resources that can carry general work.
+
+        Explicit-selection-only (planning) providers are never fallback or
+        implementation capacity, so they cannot mask exhaustion.
+        """
+        planning_only = {
+            profile.resource_id or profile.agent_id
+            for profile in self.registry.list_resources()
+            if profile.requires_explicit_resource_selection
+        }
+        return [
+            state for resource_id, state in self._provider_states.items()
+            if resource_id not in planning_only
+        ]
 
     def has_available_providers(self) -> bool:
         usable = {
@@ -861,12 +932,14 @@ class ProviderPoolManager:
             ProviderAvailabilityStatus.DEGRADED,
             ProviderAvailabilityStatus.UNKNOWN,
         }
-        return any(state.status in usable for state in self._provider_states.values())
+        return any(state.status in usable for state in self._implementation_states())
 
     def is_all_cloud_exhausted(self) -> bool:
         cloud = []
         for profile in self.registry.list_resources():
             if profile.locality == ResourceLocality.LOCAL.value:
+                continue
+            if profile.requires_explicit_resource_selection:
                 continue
             state = self._provider_states.get(profile.resource_id or profile.agent_id)
             if state and state.status != ProviderAvailabilityStatus.DISABLED:
@@ -885,7 +958,7 @@ class ProviderPoolManager:
     def is_all_exhausted(self) -> bool:
         active = [
             state.status
-            for state in self._provider_states.values()
+            for state in self._implementation_states()
             if state.status != ProviderAvailabilityStatus.DISABLED
         ]
         exhausted = {
@@ -946,6 +1019,12 @@ class ProviderPoolManager:
             return ProviderFailureClass.EXECUTION_BUDGET_EXCEEDED
         if launch_outcome != LAUNCH_OUTCOME_LAUNCHED and result.exit_code == 127:
             return ProviderFailureClass.MISSING_EXECUTABLE
+        normalized_failure = metadata.get(PROVIDER_FAILURE_CLASS_KEY)
+        if normalized_failure:
+            try:
+                return ProviderFailureClass(normalized_failure)
+            except ValueError:
+                return ProviderFailureClass.UNKNOWN
 
         # A provider's exact terminal error is stronger than evidence collected
         # earlier in its session. In particular, a hard capacity stop must not
@@ -1553,6 +1632,8 @@ class ProviderPoolManager:
         exclusions: List[ResourceExclusion] = []
         candidates: List[AgentProfile] = []
         task_forbids_egress = self._task_forbids_egress(task)
+        supplied_explicit = explicit_resource_id or task.preferred_agent
+        explicit_id = self._normalize(supplied_explicit) if supplied_explicit else None
 
         def exclude(profile: AgentProfile, reason: str, stage: str, detail=None):
             exclusions.append(ResourceExclusion(
@@ -1571,6 +1652,10 @@ class ProviderPoolManager:
                 continue
             if not resource_config.enabled:
                 exclude(profile, "OPERATOR_DISABLED", "operator_permission")
+                continue
+            configuration_exclusion = self._configuration_exclusion(profile, resource_config)
+            if configuration_exclusion:
+                exclude(profile, configuration_exclusion, "operator_permission")
                 continue
             if self._egress_forbidden(profile):
                 exclude(profile, "EGRESS_FORBIDDEN", "egress_policy")
@@ -1592,6 +1677,14 @@ class ProviderPoolManager:
                 self._is_review_role(role) and "review" in profile.roles
             ):
                 exclude(profile, "ROLE_NOT_SUPPORTED", "capability")
+                continue
+            if profile.requires_explicit_resource_selection and explicit_id != resource_id:
+                exclude(profile, "EXPLICIT_SELECTION_REQUIRED", "operator_permission")
+                continue
+            if profile.requires_explicit_data_policy and task.metadata.get("data_class") not in {
+                "public", "synthetic"
+            }:
+                exclude(profile, "PRIVACY_UNVERIFIED", "egress_policy")
                 continue
             missing = [cap for cap in required if not self._has_capability(profile, cap)]
             if missing:
@@ -1637,8 +1730,6 @@ class ProviderPoolManager:
             candidates.append(profile)
 
         recommendation = self._recommend(task, role, candidates)
-        supplied_explicit = explicit_resource_id or task.preferred_agent
-        explicit_id = self._normalize(supplied_explicit) if supplied_explicit else None
         semantic = self._semantic_assess(
             task,
             role,

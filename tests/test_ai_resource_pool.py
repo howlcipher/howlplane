@@ -55,6 +55,7 @@ from howlplane.control_plane.config_loader import (
     ProviderResourceSettings,
 )
 from tests._git_test_helpers import init_git_repo
+from tests._opencode_fixtures import operator_settings
 
 
 class CountingBackend(FakeAgentBackend):
@@ -114,6 +115,7 @@ def make_task(
     risk: str = "medium",
     preferred: str | None = None,
     no_egress: bool = False,
+    data_class: str | None = None,
 ) -> TaskSpec:
     return TaskSpec(
         task_id=task_id,
@@ -122,7 +124,10 @@ def make_task(
         task_class="feature",
         risk_level=risk,
         preferred_agent=preferred,
-        metadata={"allow_egress": False} if no_egress else {},
+        metadata={
+            **({"allow_egress": False} if no_egress else {}),
+            **({"data_class": data_class} if data_class else {}),
+        },
     )
 
 
@@ -630,6 +635,95 @@ def test_configured_model_override_is_used_in_selected_identity():
 
     assert decision.selected.model_id == "configured-model"
     assert pool.inventory()[0]["identity"]["model_id"] == "configured-model"
+
+
+def test_opencode_is_opt_in_for_both_legacy_pool_constructors():
+    settings = AppSettings(operating_mode="connected", providers={})
+
+    from_settings = ProviderPoolManager.from_settings(settings, probe_on_start=False)
+    direct_legacy = ProviderPoolManager(probe_on_start=False)
+
+    for pool in (from_settings, direct_legacy):
+        state = pool.get_resource_status("opencode")
+        assert state.status == ProviderAvailabilityStatus.DISABLED
+        assert state.unavailable_reason == "NOT_CONFIGURED"
+        decision = pool.select_resource(make_task(), role="planning", explicit_resource_id="opencode")
+        assert decision.status == ResourceSelectionStatus.BLOCKED
+        assert decision.exclusion_for("opencode").reason == "NOT_CONFIGURED"
+
+
+def test_opencode_requires_billing_confirmations_before_any_probe_or_route():
+    profile = AgentRegistry().get_resource("opencode")
+    backend = CountingBackend("opencode")
+    resources = {
+        "opencode": ProviderResourceSettings(
+            enabled=True,
+            model_id="opencode-go/kimi-k3.1-pro#high",
+        )
+    }
+    pool = ProviderPoolManager(
+        registry=AgentRegistry(agents=[profile]),
+        resources=resources,
+        backend_resolver=lambda resource_id: backend,
+    )
+
+    state = pool.get_resource_status("opencode")
+    assert state.status == ProviderAvailabilityStatus.DISABLED
+    assert state.unavailable_reason == "ENTITLEMENT_UNVERIFIED"
+    assert backend.probe_calls == 0
+    decision = pool.select_resource(make_task(), role="planning", explicit_resource_id="opencode")
+    assert decision.status == ResourceSelectionStatus.BLOCKED
+    assert decision.exclusion_for("opencode").reason == "ENTITLEMENT_UNVERIFIED"
+
+
+def test_opencode_rejects_malformed_model_without_probe():
+    profile = AgentRegistry().get_resource("opencode")
+    resources = {
+        "opencode": operator_settings(model_id="opencode-go/not a model")
+    }
+    pool = ProviderPoolManager(
+        registry=AgentRegistry(agents=[profile]),
+        resources=resources,
+        backend_resolver=lambda resource_id: CountingBackend(resource_id),
+        probe_on_start=False,
+    )
+
+    decision = pool.select_resource(
+        make_task(data_class="synthetic"), role="planning", explicit_resource_id="opencode"
+    )
+
+    assert decision.status == ResourceSelectionStatus.BLOCKED
+    assert decision.exclusion_for("opencode").reason == "INVALID_MODEL_ID"
+
+
+def test_opencode_requires_explicit_planning_selection_and_exact_model():
+    profile = AgentRegistry().get_resource("opencode")
+    backend = CountingBackend("opencode")
+    resources = {
+        "opencode": operator_settings()
+    }
+    pool = ProviderPoolManager(
+        registry=AgentRegistry(agents=[profile]),
+        resources=resources,
+        backend_resolver=lambda resource_id: backend,
+        probe_on_start=False,
+    )
+
+    automatic = pool.select_resource(make_task(), role="planning")
+    assert automatic.status == ResourceSelectionStatus.BLOCKED
+    assert automatic.exclusion_for("opencode").reason == "EXPLICIT_SELECTION_REQUIRED"
+
+    implementation = pool.select_resource(make_task(), role="implementation", explicit_resource_id="opencode")
+    assert implementation.exclusion_for("opencode").reason == "ROLE_NOT_SUPPORTED"
+
+    unclassified = pool.select_resource(make_task(), role="planning", explicit_resource_id="opencode")
+    assert unclassified.status == ResourceSelectionStatus.BLOCKED
+    assert unclassified.exclusion_for("opencode").reason == "PRIVACY_UNVERIFIED"
+
+    selected = pool.select_resource(make_task(data_class="synthetic"), role="planning", explicit_resource_id="opencode")
+    assert selected.status == ResourceSelectionStatus.SELECTED
+    assert selected.selected.resource_id == "opencode"
+    assert selected.selected.model_id == "opencode-go/kimi-k3.1-pro#high"
 
 
 def test_temporary_rate_limit_recovers_after_bounded_cooldown():
@@ -1170,3 +1264,63 @@ def test_runtime_legacy_exclusion_not_refreshed(last_failure):
     state.last_failure_at = last_failure
     pool.record_result("resource", failed_result("resource", "tests failed"), role="review")
     assert pool.check_capacity_exclusion("resource", "implementation") is None
+
+
+@pytest.mark.parametrize("mode", ["connected", "local_only"])
+def test_disabled_opencode_block_does_not_suppress_legacy_migration(mode):
+    baseline = ProviderPoolManager.from_settings(
+        AppSettings(operating_mode=mode, providers={}), probe_on_start=False
+    )
+    with_block = ProviderPoolManager.from_settings(
+        AppSettings(
+            operating_mode=mode,
+            providers={"opencode": ProviderResourceSettings(enabled=False)},
+        ),
+        probe_on_start=False,
+    )
+
+    def configured(pool):
+        return {
+            resource_id for resource_id, state in
+            ((r.resource_id, pool.get_resource_status(r.resource_id)) for r in pool.registry.list_resources())
+            if state.unavailable_reason != "NOT_CONFIGURED"
+        }
+
+    assert configured(with_block) - {"opencode"} == configured(baseline) - {"opencode"}
+    assert len(configured(baseline)) > 1 or mode == "local_only"
+    assert with_block.get_resource_status("opencode").unavailable_reason == "OPERATOR_DISABLED"
+    if mode == "connected":
+        assert with_block.get_resource_status("agy").unavailable_reason != "NOT_CONFIGURED"
+
+
+def test_planning_only_provider_is_not_implementation_capacity_for_exhaustion():
+    builtin = AgentRegistry()
+    registry = AgentRegistry(agents=[builtin.get_resource("claude_code"), builtin.get_resource("opencode")])
+    now = datetime.now(timezone.utc)
+    pool = ProviderPoolManager(
+        registry=registry,
+        resources={
+            "claude_code": ProviderResourceSettings(enabled=True),
+            "opencode": ProviderResourceSettings(
+                enabled=True, model_id="opencode-go/kimi-k3.1-pro#high",
+                included_entitlement_confirmed=True, paid_overflow_disabled=True,
+                entitlement_observed_at=now, privacy_confirmed=True,
+                data_region="europe_us", privacy_observed_at=now,
+            ),
+        },
+        probe_on_start=False,
+    )
+    assert pool.get_resource_status("opencode").status != ProviderAvailabilityStatus.DISABLED
+    pool._provider_states["claude_code"].status = ProviderAvailabilityStatus.QUOTA_EXHAUSTED
+
+    assert pool.is_all_cloud_exhausted() is True
+    assert pool.is_all_exhausted() is True
+    assert pool.has_available_providers() is False
+
+
+@pytest.mark.parametrize("field", ["entitlement_observed_at", "privacy_observed_at"])
+def test_naive_attestation_timestamp_error_names_the_offending_field(field):
+    with pytest.raises(ValueError) as caught:
+        ProviderResourceSettings(**{field: datetime(2026, 12, 18, 18, 0)})
+
+    assert f"{field} must include a timezone" in str(caught.value)

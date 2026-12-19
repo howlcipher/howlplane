@@ -300,3 +300,24 @@ def test_dispatcher_backend_failure_and_timeout():
         "Provider quota exceeded" in res.error_message
         or "Exit code 1" in res.error_message
     )
+
+
+def test_dispatcher_never_falls_back_to_explicit_selection_only_providers():
+    registry = RoleBindingRegistry()
+    registry.register_binding(
+        RoleBinding(domain="writing", role="meaning_reviewer", provider="claude_code")
+    )
+    builtin = AgentRegistry()
+    agent_registry = AgentRegistry(agents=[
+        builtin.get_agent("claude_code"),
+        builtin.get_agent("opencode"),
+    ])
+    dispatcher = RoleDispatcher(binding_registry=registry, agent_registry=agent_registry)
+
+    with patch("shutil.which", return_value="/usr/bin/synthetic"):
+        provider_id, _, status = dispatcher.resolve_provider(
+            domain="writing", role="meaning_reviewer", avoid_provider="claude_code",
+        )
+
+    assert provider_id == "claude_code"
+    assert status == IndependenceStatus.SAME_PROVIDER.value

@@ -15,6 +15,19 @@ enabled = true
 [ai_resources.providers.codex]
 enabled = true
 
+# OpenCode 2.6.4 text-only planning. Discover the current selector with
+# `opencode models`. Enabling requires an exact Go model and truthful, current
+# Console verification of included entitlement and disabled Use balance.
+[ai_resources.providers.opencode]
+enabled = false
+model_id = "opencode-go/kimi-k3.1-pro#high"
+included_entitlement_confirmed = false
+paid_overflow_disabled = false
+entitlement_observed_at = 2026-12-18T18:00:00Z
+privacy_confirmed = false
+data_region = "unknown" # "europe_us" or "global" after explicit privacy review
+privacy_observed_at = 2026-12-18T18:00:00Z
+
 [ai_resources.providers.local_ollama]
 enabled = true
 # model_id may be set only when the registered adapter declares it configurable.
