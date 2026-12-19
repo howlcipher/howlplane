@@ -1324,3 +1324,72 @@ def test_naive_attestation_timestamp_error_names_the_offending_field(field):
         ProviderResourceSettings(**{field: datetime(2026, 12, 18, 18, 0)})
 
     assert f"{field} must include a timezone" in str(caught.value)
+
+
+def _attested_opencode_settings(**overrides):
+    now = datetime.now(timezone.utc)
+    values = dict(
+        enabled=True, model_id="opencode-go/kimi-k3.1-pro#high",
+        included_entitlement_confirmed=True, paid_overflow_disabled=True,
+        entitlement_observed_at=now, privacy_confirmed=True,
+        data_region="europe_us", privacy_observed_at=now,
+    )
+    values.update(overrides)
+    return ProviderResourceSettings(**values)
+
+
+def test_resets_never_unpark_an_attestation_blocked_opencode():
+    stale = datetime.now(timezone.utc) - timedelta(hours=30)
+    pool = ProviderPoolManager(
+        registry=AgentRegistry(agents=[AgentRegistry().get_resource("opencode")]),
+        resources={"opencode": _attested_opencode_settings(entitlement_observed_at=stale)},
+        probe_on_start=False,
+    )
+    assert pool.get_resource_status("opencode").status == ProviderAvailabilityStatus.DISABLED
+
+    pool.reset_resource("opencode")
+    pool.reset_transient_exhaustion()
+
+    state = pool.get_resource_status("opencode")
+    assert state.status == ProviderAvailabilityStatus.DISABLED
+    assert state.unavailable_reason == "ENTITLEMENT_STALE"
+    assert pool.is_routable("opencode") is False
+
+
+def test_operator_worker_count_excludes_planning_only_providers(monkeypatch):
+    from howlplane.control_plane import product_cli
+
+    pool = ProviderPoolManager(
+        registry=AgentRegistry(agents=[
+            AgentRegistry().get_resource("claude_code"), AgentRegistry().get_resource("opencode"),
+        ]),
+        resources={
+            "claude_code": ProviderResourceSettings(enabled=True),
+            "opencode": _attested_opencode_settings(),
+        },
+        probe_on_start=False,
+    )
+    monkeypatch.setattr(ProviderPoolManager, "from_config", classmethod(lambda cls, **k: pool))
+    checks = [{"id": "agent.claude_code", "status": "ready"}, {"id": "agent.opencode", "status": "ready"}]
+
+    routable, installed = product_cli._worker_counts(checks)
+
+    assert routable == 1 and installed == 2
+
+
+@pytest.mark.parametrize("model,region,reason", [
+    ("opencode-go/kimi-k3.1-pro#high", "global", "DATA_REGION_NOT_PERMITTED"),
+    ("opencode-go/deepseek-v4.1-flash#high", "europe_us", "DATA_REGION_NOT_PERMITTED"),
+    ("opencode-go/deepseek-v4.1-flash#high", "global", None),
+    ("opencode-go/kimi-k3.1-pro#high", "europe_us", None),
+])
+def test_pool_enforces_model_specific_data_region(model, region, reason):
+    pool = ProviderPoolManager(
+        registry=AgentRegistry(agents=[AgentRegistry().get_resource("opencode")]),
+        resources={"opencode": _attested_opencode_settings(model_id=model, data_region=region)},
+        probe_on_start=False,
+    )
+
+    state = pool.get_resource_status("opencode")
+    assert state.unavailable_reason == reason
+    assert (state.status == ProviderAvailabilityStatus.DISABLED) is bool(reason)

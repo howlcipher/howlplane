@@ -255,7 +255,7 @@ def test_opencode_explicit_smoke_ignores_repo_and_uses_empty_scratch(tmp_path, m
     assert (record.get("unattended") or {}).get("source") != "live smoke in workspace"
     assert summary["live_smoke"]["status"] == "PASS"
     cwd = (tmp_path / "cwd.log").read_text(encoding="utf-8").splitlines()[-1]
-    assert cwd != str(repo) and "howl-smoke-" in cwd
+    assert cwd != str(repo) and "howlplane-opencode-cwd-" in cwd
     assert len(smokes(log)) == 1
 
 
@@ -617,3 +617,30 @@ def test_structured_model_identity_outranks_generated_text(tmp_path, monkeypatch
 
     assert summary["live_smoke"]["status"] == "PASS"
     assert summary["live_smoke"]["model_reported"] == "opencode-go/kimi-k3.1-pro#high"
+
+
+def test_opt_in_not_probed_render_uses_the_opt_in_reason_and_skips_auth(tmp_path, monkeypatch):
+    log = install(tmp_path, monkeypatch, agents=["opencode"])
+    monkeypatch.setitem(
+        AgentBackendRegistry._instances, "opencode", OpenCodeBackend(operator_settings=None)
+    )
+
+    summaries = readiness.evaluate(["opencode"])
+    text = readiness.render(summaries)
+
+    assert readiness.OPT_IN_DETAIL in text
+    assert readiness.LOCAL_ONLY_DETAIL not in text
+    assert invocations(log) == []
+
+
+def test_opt_in_auth_probe_never_runs_without_the_minimal_environment(tmp_path, monkeypatch):
+    log = install(tmp_path, monkeypatch, agents=["opencode"])
+    spec = readiness.SPECS["opencode"]
+    local = {"installed": True, "models": {"status": "LISTED"}}
+    monkeypatch.setattr(readiness, "opt_in_probe_env", lambda spec: (False, None))
+    monkeypatch.setattr(readiness, "run_probe", lambda *a, **k: pytest.fail("must not probe"))
+
+    section = readiness.probe_auth(spec, local, readiness.now(), True)
+
+    assert section["authenticated"] is None and section["detail"] == readiness.OPT_IN_DETAIL
+    assert invocations(log) == []

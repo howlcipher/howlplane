@@ -336,7 +336,12 @@ def probe_auth(spec: AgentProbeSpec, local: dict[str, Any], at: datetime, hosted
     if local.get("opt_in_blocked"):
         section["detail"] = OPT_IN_DETAIL
         return section
-    _, probe_env = opt_in_probe_env(spec)
+    allowed, probe_env = opt_in_probe_env(spec)
+    if not allowed:
+        # Configuration became invalid after the local probe: never fall back
+        # to the parent environment for an opt-in provider.
+        section["detail"] = OPT_IN_DETAIL
+        return section
     if spec.auth_argv and spec.parse_auth:
         code, output = run_probe(spec.auth_argv, env=probe_env)
         section["authenticated"], section["detail"] = spec.parse_auth(code, output)
@@ -912,7 +917,7 @@ def render(summaries: list[dict[str, Any]], workspace: dict[str, Any] | None = N
             model_text = {"LISTED": f"{len(models['items'])} listed ({', '.join(models['items'][:4])}"
                                     f"{', …' if len(models['items']) > 4 else ''})",
                           "UNSUPPORTED": "not listed by this CLI", "FAILED": "listing failed",
-                          "NOT_PROBED": LOCAL_ONLY_DETAIL}.get(models["status"], models["status"])
+                          "NOT_PROBED": models.get("detail") or LOCAL_ONLY_DETAIL}.get(models["status"], models["status"])
             if models.get("default"):
                 model_text += f"; default {models['default']} ({models['default_source']})"
             rows += [("Version", summary["version"] or "unknown"),

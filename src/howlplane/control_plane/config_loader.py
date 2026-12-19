@@ -187,6 +187,17 @@ def confirmation_freshness_error(
     return None
 
 
+# Reviewed regions per model family. A family that is not listed has no reviewed
+# region and fails closed. Kimi needs a Europe or United States region; DeepSeek
+# routes globally and must be attested as such.
+_MODEL_DATA_REGIONS = {
+    "opencode_go": (
+        ("opencode-go/kimi-", frozenset({"europe_us"})),
+        ("opencode-go/deepseek-", frozenset({"global"})),
+    ),
+}
+
+
 def provider_configuration_error(profile, resource_config) -> Optional[str]:
     """Apply profile gates consistently to dry-run selection and direct dispatch."""
     if profile.requires_model_id and not resource_config.model_id:
@@ -217,6 +228,14 @@ def provider_configuration_error(profile, resource_config) -> Optional[str]:
         )
         if privacy_error or resource_config.data_region == "unknown":
             return privacy_error or "PRIVACY_UNVERIFIED"
+        permitted = _MODEL_DATA_REGIONS.get(profile.provider)
+        if permitted is not None and resource_config.model_id:
+            base = resource_config.model_id.split("#", 1)[0]
+            regions = next(
+                (allowed for prefix, allowed in permitted if base.startswith(prefix)), frozenset()
+            )
+            if resource_config.data_region not in regions:
+                return "DATA_REGION_NOT_PERMITTED"
     return None
 
 

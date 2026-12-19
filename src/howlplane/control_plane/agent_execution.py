@@ -11,7 +11,7 @@ from abc import ABC, abstractmethod
 from collections import deque
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
-import hashlib, inspect, json, os, re, selectors, shlex, shutil, signal, subprocess, tempfile, time
+import hashlib, inspect, json, math, os, re, selectors, shlex, shutil, signal, subprocess, tempfile, time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -1530,13 +1530,30 @@ class OpenCodeBackend(SubprocessAgentBackend):
         if requested_model and requested_model != "UNKNOWN" and requested_model != model_id:
             return self._policy_failure(self.agent_id, role, "MODEL_ID_MISMATCH")
         if not self.is_available():
-            return super().execute(task=task, cwd=cwd, role=role, **{
-                key: value for key, value in kwargs.items() if key != "model_id"
-            })
+            # Never launch outside the temporary policy; report the unlaunched fact.
+            return AgentExecutionResult(
+                agent_id=self.agent_id,
+                role=role,
+                command="opencode <not launched>",
+                exit_code=127,
+                stdout="",
+                stderr="",
+                duration_seconds=0.0,
+                success=False,
+                error_message="MISSING_EXECUTABLE",
+                metadata={
+                    LAUNCH_OUTCOME_KEY: LAUNCH_OUTCOME_NOT_INSTALLED,
+                    PROVIDER_FAILURE_CLASS_KEY: "MISSING_EXECUTABLE",
+                },
+            )
         if not self._version_supported():
             return self._policy_failure(self.agent_id, role, "UNSUPPORTED_CLI_VERSION")
         kwargs["model_id"] = model_id
-        with tempfile.TemporaryDirectory(prefix="howlplane-opencode-") as config_root:
+        # A text-only planner needs no repository. It always runs in a fresh
+        # empty directory so repository-local OpenCode configuration, plugins
+        # or policy files can never apply; the task directory is never its cwd.
+        with tempfile.TemporaryDirectory(prefix="howlplane-opencode-") as config_root, \
+                tempfile.TemporaryDirectory(prefix="howlplane-opencode-cwd-") as empty_cwd:
             config_dir = Path(config_root) / "opencode"
             config_dir.mkdir(mode=0o700)
             policy_path = config_dir / "opencode.json"
@@ -1549,7 +1566,7 @@ class OpenCodeBackend(SubprocessAgentBackend):
             launch_env["XDG_CONFIG_HOME"] = config_root
             result = super().execute(
                 task=task,
-                cwd=cwd,
+                cwd=empty_cwd,
                 role=role,
                 prompt_override=prompt_override,
                 timeout_seconds=timeout_seconds,
@@ -1563,6 +1580,13 @@ class OpenCodeBackend(SubprocessAgentBackend):
         raw_stdout = result.stdout
         result.stderr = ""
         result.metadata.pop("watchdog_diagnostics", None)
+        if result.metadata.get(TIMEOUT_SOURCE_KEY) not in (
+            TIMEOUT_SOURCE_HARNESS, TIMEOUT_SOURCE_BUDGET
+        ):
+            # Generated or provider text never sets timeout evidence: the
+            # shared transcript scan is discarded; only the harness may time out.
+            result.timed_out = False
+            result.metadata.pop(TIMEOUT_SOURCE_KEY, None)
         if result.metadata.get(TIMEOUT_SOURCE_KEY) in (
             TIMEOUT_SOURCE_HARNESS, TIMEOUT_SOURCE_BUDGET
         ):
@@ -1641,6 +1665,23 @@ class OpenCodeBackend(SubprocessAgentBackend):
         model_id: str,
         raw_stdout: str,
     ) -> AgentExecutionResult:
+        """Decode, then drop generated text from any result that is not a success."""
+        result = self._decode_json_events(result, model_id, raw_stdout)
+        if not result.success:
+            result.stdout = ""
+        return result
+
+    _CONTENT_EVENTS = frozenset({
+        "text", "session.text.delta", "session.text.ended", "model",
+        "session.model.selected", "step_finish", "session.execution.succeeded",
+    })
+
+    def _decode_json_events(
+        self,
+        result: AgentExecutionResult,
+        model_id: str,
+        raw_stdout: str,
+    ) -> AgentExecutionResult:
         text_parts: List[str] = []
         terminal_completed = False
         incomplete_finish = False
@@ -1649,6 +1690,7 @@ class OpenCodeBackend(SubprocessAgentBackend):
         model_mismatch = False
         model_observed: Optional[str] = None
         session_id: Optional[str] = None
+        events_without_session = False
         structured_error: Optional[Dict[str, Any]] = None
         structured_class: Optional[str] = None
         denied_tools = set()
@@ -1675,7 +1717,9 @@ class OpenCodeBackend(SubprocessAgentBackend):
             part = event.get("part") or {}
             data = event.get("data") or {}
             seen_ids = [
-                value for value in (event.get("sessionID"), data.get("sessionID"))
+                value for value in (
+                    event.get("sessionID"), data.get("sessionID"), part.get("sessionID")
+                )
                 if value is not None
             ]
             if any(
@@ -1684,48 +1728,65 @@ class OpenCodeBackend(SubprocessAgentBackend):
             ):
                 malformed = True
                 continue
-            for value in seen_ids:
-                if session_id is None:
-                    session_id = value
-                elif value != session_id:
-                    malformed = True
-            if seen_ids and session_id is not None and any(v != session_id for v in seen_ids):
+            if len(set(seen_ids)) > 1:
+                malformed = True
                 continue
-            if event_type == "text" and isinstance(part.get("text"), str):
-                text_parts.append(part["text"])
-            elif event_type == "session.text.delta" and isinstance(data.get("delta"), str):
-                delta_seen = True
-                text_parts.append(data["delta"])
-            elif event_type == "session.text.ended" and not delta_seen:
-                if isinstance(data.get("text"), str):
+            if seen_ids:
+                if session_id is None:
+                    session_id = seen_ids[0]
+                elif seen_ids[0] != session_id:
+                    malformed = True
+                    continue
+            elif event_type in self._CONTENT_EVENTS:
+                events_without_session = True
+            # Nothing but usage and error evidence may follow completion.
+            if terminal_completed and event_type in self._CONTENT_EVENTS:
+                malformed = True
+                continue
+            if event_type == "text":
+                if isinstance(part.get("text"), str):
+                    text_parts.append(part["text"])
+                else:
+                    malformed = True
+            elif event_type == "session.text.delta":
+                if isinstance(data.get("delta"), str):
+                    delta_seen = True
+                    text_parts.append(data["delta"])
+                else:
+                    malformed = True
+            elif event_type == "session.text.ended":
+                if not isinstance(data.get("text"), str):
+                    malformed = True
+                elif not delta_seen:
                     text_parts.append(data["text"])
-            elif event_type == "model" and isinstance(event.get("model"), str):
-                observed = event["model"]
-                if not self._SAFE_TOKEN.fullmatch(observed):
-                    model_mismatch = True
+            elif event_type == "model":
+                observed = event.get("model")
+                if not isinstance(observed, str) or not self._SAFE_TOKEN.fullmatch(observed):
+                    malformed = True
                 else:
                     model_observed = observed
                     if observed != model_id:
                         model_mismatch = True
             elif event_type == "session.model.selected":
-                model = data.get("model") if isinstance(data.get("model"), dict) else {}
-                provider, name, variant = (
-                    model.get("providerID"), model.get("id"), model.get("variant")
-                )
+                model = data.get("model")
+                provider = model.get("providerID") if isinstance(model, dict) else None
+                name = model.get("id") if isinstance(model, dict) else None
+                variant = model.get("variant") if isinstance(model, dict) else None
                 observed = f"{provider}/{name}"
-                if isinstance(variant, str) and variant:
-                    observed += f"#{variant}"
-                configured_base = model_id.split("#", 1)[0]
                 if (
                     not isinstance(provider, str) or not isinstance(name, str)
+                    or (variant is not None and not (
+                        isinstance(variant, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", variant)
+                    ))
                     or not self._SAFE_TOKEN.fullmatch(observed)
                 ):
-                    model_mismatch = True
+                    malformed = True
                 else:
-                    model_observed = observed
-                    if observed.split("#", 1)[0] != configured_base or (
-                        "#" in model_id and observed != model_id
-                    ):
+                    # The configured selector fixes the variant exactly. A
+                    # base-only selector means the variantless default.
+                    observed_full = f"{observed}#{variant}" if variant else observed
+                    model_observed = observed_full
+                    if observed_full != model_id:
                         model_mismatch = True
             elif event_type == "step_finish":
                 reason = part.get("finishReason", part.get("reason"))
@@ -1769,6 +1830,13 @@ class OpenCodeBackend(SubprocessAgentBackend):
             if cost is not None:
                 result.metadata["cost"] = cost
 
+        if session_id and events_without_session:
+            # Once any identity appears, every content event must carry it.
+            malformed = True
+        # A terminal event must be preceded by generated content.
+        if terminal_completed and not text_parts:
+            malformed = True
+
         if session_id:
             result.metadata["opencode_session_id"] = session_id
         if text_parts:
@@ -1790,7 +1858,8 @@ class OpenCodeBackend(SubprocessAgentBackend):
                 result.metadata["provider_error_status"] = status
             retry_ms = self._bounded_number(structured_error.get("retryAfterMs"))
             if retry_ms is not None and retry_ms <= 86_400_000:
-                result.metadata[PROVIDER_RETRY_AFTER_SECONDS_KEY] = retry_ms / 1000
+                # The pool only honours an integer number of seconds.
+                result.metadata[PROVIDER_RETRY_AFTER_SECONDS_KEY] = math.ceil(retry_ms / 1000)
             return result
         if denied_tools:
             result.success = False

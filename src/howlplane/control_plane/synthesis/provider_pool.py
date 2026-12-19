@@ -1300,6 +1300,12 @@ class ProviderPoolManager:
         if not config.enabled:
             raise ProviderConfigurationError(f"Resource '{resource_id}' is operator disabled.")
         state = self._provider_states[normalized]
+        blocked = self._configuration_exclusion(profile, config)
+        if blocked:
+            # Missing or stale attestations are not transient exhaustion.
+            self._disable_without_probe(state, blocked)
+            self._persist()
+            return state
         state.status = ProviderAvailabilityStatus.UNKNOWN
         state.normalized_failure_class = None
         state.exhaustion_event = None
