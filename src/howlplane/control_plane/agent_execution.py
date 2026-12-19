@@ -1773,11 +1773,17 @@ class OpenCodeBackend(SubprocessAgentBackend):
                 malformed = True
                 continue
             part_kind = str(part.get("type") or "").lower().replace("-", "_")
-            if event_type.startswith("tool") or part_kind.startswith("tool"):
+            data_kind = str(data.get("type") or "").lower().replace("-", "_")
+            if (
+                "tool" in event_type.lower().replace("-", "_").split(".")
+                or event_type.startswith("tool")
+                or part_kind.startswith("tool")
+                or data_kind.startswith("tool")
+            ):
                 # Any tool activity is a denied-tool attempt, whatever its finish.
                 denied_tools.add("tool")
             elif event_type == "text":
-                if not isinstance(part.get("text"), str) or text_format == "v2" or delta_buffer:
+                if not isinstance(part.get("text"), str) or text_format == "v2":
                     malformed = True
                 else:
                     text_format = "v1"
@@ -1871,7 +1877,8 @@ class OpenCodeBackend(SubprocessAgentBackend):
                 result.metadata["cost"] = cost
 
         if delta_buffer:
-            text_parts.append("".join(delta_buffer))
+            # v2 text is only trusted once a completed text confirms it.
+            malformed = True
         if session_id and events_without_session:
             # Once any identity appears, every content event must carry it.
             malformed = True

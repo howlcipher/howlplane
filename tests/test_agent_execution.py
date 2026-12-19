@@ -553,6 +553,7 @@ def test_opencode_decodes_v2_text_usage_and_completion(tmp_path, monkeypatch):
         '{"type":"session.model.selected","data":{"model":{"providerID":"opencode-go","id":"kimi-k3.1-pro","variant":"high"}}}\n'
         '{"type":"session.text.delta","data":{"delta":"HOWL_"}}\n'
         '{"type":"session.text.delta","data":{"delta":"READY"}}\n'
+        '{"type":"session.text.ended","data":{"text":"HOWL_READY"}}\n'
         '{"type":"session.usage.updated","data":{"tokens":{"input":2,"output":1,"reasoning":0,"cache":{"read":0,"write":0}},"cost":0}}\n'
         '{"type":"session.execution.succeeded","data":{}}\n'
     ))
@@ -576,6 +577,7 @@ def test_opencode_rejects_textless_completion_and_unobserved_identity(tmp_path, 
 
     monkeypatch.setattr(backend, "_launch", lambda *args, **kwargs: completed_opencode_result(
         '{"type":"session.text.delta","data":{"delta":"HOWL_READY"}}\n'
+        '{"type":"session.text.ended","data":{"text":"HOWL_READY"}}\n'
         '{"type":"session.execution.succeeded","data":{}}\n'
     ))
     unobserved = backend.execute(opencode_task(), tmp_path, role="planning")
@@ -1244,6 +1246,11 @@ def test_opencode_retry_after_is_an_integer_the_pool_honours(tmp_path, monkeypat
     # a text event mixed with streamed deltas for the same content
     ('{"type":"session.text.delta","data":{"delta":"A"}}\n{"type":"text","part":{"text":"A"}}\n', None),
     ('{"type":"text","part":{"text":"A"}}\n{"type":"session.text.delta","data":{"delta":"A"}}\n', None),
+    # deltas never confirmed by a completed text, or arriving after the last one
+    ('{"type":"session.text.delta","data":{"delta":"A"}}\n', None),
+    ('{"type":"session.text.delta","data":{"delta":"A"}}\n'
+     '{"type":"session.text.ended","data":{"text":"A"}}\n'
+     '{"type":"session.text.delta","data":{"delta":"B"}}\n', None),
     # consistent deltas plus completion, and an ended-only part after streamed parts
     ('{"type":"session.text.delta","data":{"delta":"A"}}\n'
      '{"type":"session.text.ended","data":{"text":"A"}}\n'
@@ -1262,6 +1269,9 @@ def test_opencode_text_is_assembled_consistently(tmp_path, monkeypatch, stream, 
 @pytest.mark.parametrize("tool_event", [
     '{"type":"tool_use","part":{"type":"tool","tool":"bash"}}',
     '{"type":"step_start","part":{"type":"tool-call"}}',
+    '{"type":"session.tool.called","data":{"name":"bash"}}',
+    '{"type":"session.step.progress","data":{"type":"tool","name":"bash"}}',
+    '{"type":"session.step.progress","data":{"type":"tool_call"}}',
 ])
 def test_opencode_tool_events_are_permission_failures_even_with_a_stop_finish(tmp_path, monkeypatch, tool_event):
     result = _decode(
@@ -1285,11 +1295,11 @@ def test_opencode_deeply_nested_json_is_malformed_output_not_an_exception(tmp_pa
     assert result.metadata["provider_failure_class"] == "MALFORMED_OUTPUT"
 
 
-@pytest.mark.parametrize("runtime", ["valid", "missing", "unset"])
+@pytest.mark.parametrize("runtime", ["valid", "missing", "unset", "foreign"])
 def test_opencode_scratch_directories_prefer_a_user_owned_runtime_dir(tmp_path, monkeypatch, runtime):
     run_dir = tmp_path / "run"
     run_dir.mkdir()
-    if runtime == "valid":
+    if runtime in ("valid", "foreign"):
         monkeypatch.setenv("XDG_RUNTIME_DIR", str(run_dir))
     elif runtime == "missing":
         monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "absent"))
@@ -1303,7 +1313,11 @@ def test_opencode_scratch_directories_prefer_a_user_owned_runtime_dir(tmp_path, 
         return completed_opencode_result("")
 
     monkeypatch.setattr(backend, "_launch", launch)
-    backend.execute(opencode_task(), tmp_path, role="planning")
+    with monkeypatch.context() as scoped:
+        if runtime == "foreign":
+            # Simulate a directory owned by another user without chown.
+            scoped.setattr(os, "getuid", lambda: os.stat(run_dir).st_uid + 1)
+        backend.execute(opencode_task(), tmp_path, role="planning")
 
     for path in seen.values():
         assert path.startswith(str(run_dir)) is (runtime == "valid")
