@@ -114,3 +114,20 @@ def process_running(pid):
     except FileNotFoundError:
         return False
     return stat.rsplit(")", 1)[-1].strip().split()[0] != "Z"
+
+
+def configured_pool():
+    """A pool in which OpenCode is configured and attested (not NOT_CONFIGURED)."""
+    from howlplane.control_plane.agent_registry import AgentRegistry
+    from howlplane.control_plane.synthesis.provider_pool import (
+        ProviderAvailabilityStatus,
+        ProviderPoolManager,
+    )
+
+    pool = ProviderPoolManager(
+        registry=AgentRegistry(agents=[AgentRegistry().get_resource("opencode")]),
+        resources={"opencode": operator_settings()},
+        probe_on_start=False,
+    )
+    assert pool.get_resource_status("opencode").status != ProviderAvailabilityStatus.DISABLED
+    return pool

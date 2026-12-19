@@ -37,6 +37,7 @@ from tests._opencode_fixtures import (
     spawn_child_and_hang,
     assert_child_reaped,
     refused_backend,
+    configured_pool,
     operator_settings as opencode_operator_settings,
     process_running,
     task as opencode_task,
@@ -659,7 +660,7 @@ def test_opencode_discards_raw_provider_diagnostics(tmp_path, monkeypatch):
     ))
 
     result = backend.execute(opencode_task(), tmp_path, role="planning")
-    pool = ProviderPoolManager(probe_on_start=False)
+    pool = configured_pool()
     pool.record_result("opencode", result)
     serialized = result.to_json() + json.dumps(pool.get_resource_status("opencode").to_dict())
 
@@ -916,7 +917,7 @@ def test_opencode_provider_text_never_enters_evidence(tmp_path, monkeypatch):
         }) + "\n",
         exit_code=1, success=False,
     )
-    pool = ProviderPoolManager(probe_on_start=False)
+    pool = configured_pool()
     pool.record_result("opencode", result)
     serialized = result.to_json() + json.dumps(pool.get_resource_status("opencode").to_dict())
 
@@ -1234,3 +1235,75 @@ def test_opencode_retry_after_is_an_integer_the_pool_honours(tmp_path, monkeypat
 
     assert isinstance(seconds, int) and seconds == 4
     assert pool.get_resource_status("opencode").retry_after is not None
+
+
+@pytest.mark.parametrize("stream,expected", [
+    # truncated deltas disagree with the completed text
+    ('{"type":"session.text.delta","data":{"delta":"Deploy"}}\n'
+     '{"type":"session.text.ended","data":{"text":"Deploy only after approval"}}\n', None),
+    # a text event mixed with streamed deltas for the same content
+    ('{"type":"session.text.delta","data":{"delta":"A"}}\n{"type":"text","part":{"text":"A"}}\n', None),
+    ('{"type":"text","part":{"text":"A"}}\n{"type":"session.text.delta","data":{"delta":"A"}}\n', None),
+    # consistent deltas plus completion, and an ended-only part after streamed parts
+    ('{"type":"session.text.delta","data":{"delta":"A"}}\n'
+     '{"type":"session.text.ended","data":{"text":"A"}}\n'
+     '{"type":"session.text.ended","data":{"text":"B"}}\n', "AB"),
+])
+def test_opencode_text_is_assembled_consistently(tmp_path, monkeypatch, stream, expected):
+    result = _decode(
+        monkeypatch, tmp_path,
+        MODEL_EVENT + stream + '{"type":"session.execution.succeeded","data":{}}\n',
+    )
+
+    assert result.success is (expected is not None)
+    assert result.stdout == (expected or "")
+
+
+@pytest.mark.parametrize("tool_event", [
+    '{"type":"tool_use","part":{"type":"tool","tool":"bash"}}',
+    '{"type":"step_start","part":{"type":"tool-call"}}',
+])
+def test_opencode_tool_events_are_permission_failures_even_with_a_stop_finish(tmp_path, monkeypatch, tool_event):
+    result = _decode(
+        monkeypatch, tmp_path,
+        MODEL_EVENT + '{"type":"text","part":{"text":"answer"}}\n' + tool_event + "\n"
+        '{"type":"step_finish","part":{"finishReason":"stop"}}\n',
+    )
+
+    assert result.success is False and result.stdout == ""
+    assert result.metadata["provider_failure_class"] == "EXECUTION_PERMISSION_REQUIRED"
+
+
+def test_opencode_deeply_nested_json_is_malformed_output_not_an_exception(tmp_path, monkeypatch):
+    result = _decode(
+        monkeypatch, tmp_path,
+        MODEL_EVENT + "[" * 100_000 + "]" * 100_000 + "\n"
+        '{"type":"text","part":{"text":"a"}}\n{"type":"step_finish","part":{"finishReason":"stop"}}\n',
+    )
+
+    assert result.success is False
+    assert result.metadata["provider_failure_class"] == "MALFORMED_OUTPUT"
+
+
+@pytest.mark.parametrize("runtime", ["valid", "missing", "unset"])
+def test_opencode_scratch_directories_prefer_a_user_owned_runtime_dir(tmp_path, monkeypatch, runtime):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    if runtime == "valid":
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(run_dir))
+    elif runtime == "missing":
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "absent"))
+    else:
+        monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    backend = opencode_backend(monkeypatch)
+    seen = {}
+
+    def launch(argv, cwd, role, timeout_seconds, env_vars, **kwargs):
+        seen["cwd"], seen["config"] = str(cwd), env_vars["XDG_CONFIG_HOME"]
+        return completed_opencode_result("")
+
+    monkeypatch.setattr(backend, "_launch", launch)
+    backend.execute(opencode_task(), tmp_path, role="planning")
+
+    for path in seen.values():
+        assert path.startswith(str(run_dir)) is (runtime == "valid")

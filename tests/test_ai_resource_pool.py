@@ -1393,3 +1393,18 @@ def test_pool_enforces_model_specific_data_region(model, region, reason):
     state = pool.get_resource_status("opencode")
     assert state.unavailable_reason == reason
     assert (state.status == ProviderAvailabilityStatus.DISABLED) is bool(reason)
+
+
+@pytest.mark.parametrize("data_class", [["public"], {"public": 1}, 5, None])
+def test_malformed_data_class_is_privacy_unverified_not_an_exception(data_class):
+    pool = ProviderPoolManager(
+        registry=AgentRegistry(agents=[AgentRegistry().get_resource("opencode")]),
+        resources={"opencode": _attested_opencode_settings()},
+        probe_on_start=False,
+    )
+    task = make_task(preferred="opencode")
+    task.metadata = {"data_class": data_class}
+
+    decision = pool.select_resource(task, role="planning", explicit_resource_id="opencode")
+
+    assert decision.exclusion_for("opencode").reason == "PRIVACY_UNVERIFIED"
