@@ -609,3 +609,70 @@ def test_refused_test_command_without_edits_keeps_claude_ready_across_sessions(t
     assert "Claude refused (not granted): python3 -m pytest tests/test_x.py" in stderr
     assert "marked interactive-only" not in stderr
     assert module.agent_readiness.load_cache()["claude_code"]["unattended"]["value"] is True
+
+
+_VERIFY = ["python3", "-m", "pytest", "tests/test_x.py", "-q"]
+_VERIFY_SCOPE_PHRASES = (
+    "`python3 -m pytest tests/test_x.py -q`.",
+    "run only that command",
+    "only the tests directly affected by your change",
+    "do not run the full test suite",
+    "Do not start long-running background jobs",
+    "HowlPlane runs the verification command itself after you finish",
+    "without pipes or redirections",
+)
+
+
+def _implementation_prompt(tmp_path, monkeypatch, *, verify=None, planned=None, goal=None, rework=None):
+    """Return the one prompt an implementation assignment sends for the given session state."""
+    repo = repository(tmp_path)
+    install_all(tmp_path, monkeypatch, models=("m1",))
+    args = arguments(repo, input=goal) if goal else arguments(repo)
+    doc = module.setup(args, repo)
+    doc["verify_command"], doc["planned_verify_command"] = verify, planned
+    if rework:
+        doc["rework"] = rework
+    seen = []
+
+    class Backend:
+        def execute(self, task, cwd, role, prompt_override, **kwargs):
+            seen.append(prompt_override)
+            return accepted("codex", role)
+
+    monkeypatch.setattr(module.AgentBackendRegistry, "get_backend", lambda agent: Backend())
+    module.execute_assignment(doc, "implementation", "codex", "UNKNOWN", repo)
+    assert len(seen) == 1
+    return seen[0]
+
+
+def test_implementation_instructions_scope_test_runs_to_the_verify_command(tmp_path, monkeypatch):
+    prompt = _implementation_prompt(tmp_path, monkeypatch, planned=_VERIFY)
+    assert "run relevant local tests" not in prompt
+    for phrase in _VERIFY_SCOPE_PHRASES:
+        assert phrase in prompt
+
+
+def test_implementation_instructions_without_a_verify_command_still_limit_tests(tmp_path, monkeypatch):
+    prompt = _implementation_prompt(tmp_path, monkeypatch)
+    assert "run relevant local tests" not in prompt
+    assert "Run only the tests directly affected by your change" in prompt
+    assert "do not run the full test suite" in prompt
+    assert "Do not start long-running background jobs" in prompt
+    assert "HowlPlane runs the verification command itself" not in prompt
+    assert "test command is" not in prompt
+
+
+def test_rework_instructions_keep_the_verify_scope(tmp_path, monkeypatch):
+    prompt = _implementation_prompt(tmp_path, monkeypatch, planned=_VERIFY,
+                                    rework={"source": "verification", "round": 1, "findings": "x"})
+    assert "keeping to the test scope above" in prompt
+    assert "Treat each valid finding as an example of a defect class" in prompt
+    for phrase in _VERIFY_SCOPE_PHRASES:
+        assert phrase in prompt
+
+
+def test_existing_wip_instructions_keep_the_test_scope(tmp_path, monkeypatch):
+    prompt = _implementation_prompt(tmp_path, monkeypatch, verify=_VERIFY, goal="Validate existing WIP changes")
+    assert "verify them against the tests in the scope above" in prompt
+    assert "verify them against local tests" not in prompt
+    assert _VERIFY_SCOPE_PHRASES[0] in prompt

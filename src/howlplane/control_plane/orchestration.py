@@ -1343,14 +1343,26 @@ def execute_assignment(doc: dict[str, Any], role: str, agent: str, model: str, r
                              "wrong, and say where you departed from it:\n" + plan + "\n")
         instructions += ("If you cannot complete the goal, say so: end with IMPLEMENTATION_STATUS: INCOMPLETE and the "
                          "reason, and do not present partial work as finished. ")
-        instructions += ("Implement the goal and run relevant local tests. Inspect existing partial changes first. Before "
+        instructions += ("Implement the goal. Inspect existing partial changes first. Before "
                          "finishing, check that every behavior your documentation promises holds for all inputs it "
                          "covers, error cases included, and that its examples run in the order shown.")
+        # Session 4bbeab74 lost four 600 s implementation assignments to full-suite runs and background jobs
+        # even though verification already passed; keep workers to the verify command or directly affected tests.
         verify = implementation_verify_command(doc)
         if verify:
             # Backticks delimit it: a bare `-t .` followed by the sentence's full stop was run as `-t ..` (DOG-020).
-            instructions += (f" The plan's test command is `{shlex.join(verify)}`. Make it pass and run it exactly as "
-                             "written, without pipes or redirections.")
+            test_scope = (
+                f" The plan's test command is `{shlex.join(verify)}`. Make it pass: run only that command, "
+                "exactly as written and without pipes or redirections, or only the tests directly affected by "
+                "your change; do not run the full test suite. Do not start long-running background jobs. "
+                "HowlPlane runs the verification command itself after you finish."
+            )
+        else:
+            test_scope = (
+                " Run only the tests directly affected by your change; do not run the full test suite. "
+                "Do not start long-running background jobs."
+            )
+        instructions += test_scope
         if doc.get("rework"):
             source = {"acceptance": "The acceptance check", "verification": "HowlPlane's verification run"}.get(
                 doc["rework"].get("source"), "Independent review")
@@ -1359,13 +1371,15 @@ def execute_assignment(doc: dict[str, Any], role: str, agent: str, model: str, r
             instructions += (f" {source} (rework round {doc['rework']['round']}) found issues with the current work. Treat "
                              "each valid finding as an example of a defect class: fix its root cause, check the other inputs "
                              "and error paths the same code or documented claim covers, and add regression tests for them. "
-                             "Run the tests again, and state which findings you rejected and why. If no change is warranted, "
+                             "Run the tests again, keeping to the test scope above, and state which findings you rejected "
+                             "and why. If no change is warranted, "
                              "report IMPLEMENTATION_STATUS: NO_CHANGE_REQUIRED with your reasons. Findings:\n"
                              + doc["rework"]["findings"])
         if is_existing_wip_context(doc["goal"], doc.get("constraints", [])):
             instructions += (" Treat current repository changes as intentional work in progress. "
                              "If existing changes completely satisfy the goal and no further edits are required, "
-                             "verify them against local tests and report IMPLEMENTATION_STATUS: NO_CHANGE_REQUIRED.")
+                             "verify them against the tests in the scope above and report "
+                             "IMPLEMENTATION_STATUS: NO_CHANGE_REQUIRED.")
     else:
         instructions += "Produce a bounded implementation plan and acceptance criteria. Do not edit files."
         if doc["policy"] != "PLAN ONLY":
