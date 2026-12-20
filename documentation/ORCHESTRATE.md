@@ -85,6 +85,18 @@ Factory queue JSON uses literal argv arrays throughout, including retries:
 `"verify": ["python3", "-m", "pytest", "-q"]` or
 `"verify": ["/opt/my tests/run.sh"]`. Queue arrays are never shell-split.
 
+Repeat `--verify` on start or `resume` to verify several CI layers in one
+session, for example `--verify "python3 -m pytest -q" --verify "slopslint check --classify --enforce"`.
+Each occurrence is normalized like a single `--verify` (including quoting rules,
+existing executable paths, and `INVALID_VERIFICATION_COMMAND` errors on empty
+values or unbalanced quotes). The commands run in the order given, all must
+pass, and each command gets the full `--verify-timeout` limit. HowlPlane stops
+at the first failure, records every command that ran, and sends a runnable
+failure to rework within the rework budget (a command that cannot start hands
+off directly, naming that command). A single quoted shell command such as
+`--verify "bash -c 'a && b'"` also works. Factory queue `"verify"` stays a
+single literal argv array.
+
 The verification command gets 300 seconds by default. A longer required gate,
 such as a full regression suite, needs `--verify-timeout SECONDS` (1 to 3600,
 refused rather than clamped outside that range), on a new session or on

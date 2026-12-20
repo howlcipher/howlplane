@@ -11,6 +11,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- `howlplane orchestrate --verify` can be repeated on start and resume to verify multiple CI layers; every command is normalized, runs in order with the verification timeout, and must pass.
 - Remediation prompts and the timed-out partial-changes note now keep workers to the verification command or directly affected tests, never the full suite or long background jobs, matching #251.
 - Implementation and rework instructions now tell workers to run only the plan's verification command or the tests their change directly affects, never the full suite or long-running background jobs, and that HowlPlane runs the verification command itself after the worker finishes.
 - `work_next_item` starts from the HowlProject roadmap in repositories that carry a `.howlproject` marker. HowlPlane keeps selecting from its own ledgers until the recorded backlog cutover.
