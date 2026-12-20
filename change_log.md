@@ -12,6 +12,7 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
 - `work_next_item` starts from the HowlProject roadmap in repositories that carry a `.howlproject` marker. HowlPlane keeps selecting from its own ledgers until the recorded backlog cutover.
+- On a failed or cancelled task with no prior approval, `howlplane reject` now reports that the task is already closed and exits 0 without changing the task, decision, or ledger (`--json` output carries `already_closed: true` and the task `state`, and omits `leftover_changes`), instead of failing with `INTERNAL_ERROR` or turning a cancelled task into `failed`.
 
 ## [0.1.1]
 
