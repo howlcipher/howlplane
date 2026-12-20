@@ -1,0 +1,185 @@
+"""Repeatable --verify covers multiple CI layers in order."""
+
+import sys
+
+import pytest
+
+from howlplane.control_plane.cli import build_parser
+from tests.test_orchestration import arguments
+from tests.test_orchestration_capability_recovery import (
+    accepted, install_all, module, persist, repository,
+)
+from tests.test_orchestration_handoff_recovery import only
+from tests.test_orchestration_verification_rework import parsed_verify
+
+
+pytestmark = pytest.mark.contract
+
+
+def _marker_cmd(marker, tag, code=0):
+    script = f"open({str(marker)!r}, 'a').write('{tag}\\n'); raise SystemExit({code})"
+    return [sys.executable, "-c", script]
+
+
+def test_repeated_verify_parses_and_setup_stores_first_and_all(tmp_path, monkeypatch):
+    repo = repository(tmp_path)
+    install_all(tmp_path, monkeypatch, models=("m1",))
+    raw = parsed_verify("--verify", "python3 -m pytest -q", "--verify", "go test ./...")
+    assert raw == [["python3 -m pytest -q"], ["go test ./..."]]
+
+    doc = module.setup(arguments(repo, verify=raw), repo)
+    assert doc["verify_command"] == ["python3", "-m", "pytest", "-q"]
+    assert doc["verify_commands"] == [["python3", "-m", "pytest", "-q"], ["go", "test", "./..."]]
+    assert module.verify_commands(doc) == doc["verify_commands"]
+    assert module.verification_commands(parsed_verify("--verify", "bash -c 'a && b'")) == [
+        ["bash", "-c", "a && b"],
+    ]
+    with pytest.raises(module.OperatorFailure, match="No closing quotation"):
+        module.verification_commands([["pytest"], ["python3 -m 'unclosed"]])
+
+
+def test_resume_stores_repeated_verify_commands(tmp_path, monkeypatch):
+    repo = repository(tmp_path)
+    install_all(tmp_path, monkeypatch, models=("m1",))
+    doc = module.setup(arguments(repo, orchestrator="codex", policy="PLAN + EXECUTE"), repo)
+    doc["verify_command"], doc["verify_source"] = ["make", "test"], "derived from the project's discovered test command"
+    persist(doc)
+    captured = []
+    monkeypatch.setattr(module, "run", lambda doc, path, cwd, progress: captured.append(doc) or 0)
+
+    args = build_parser().parse_args([
+        "orchestrate", "resume", "--repo", str(repo),
+        "--verify=python3 -m pytest -q", "--verify=bash scripts/slopslint.sh",
+    ])
+    assert module.command(args) == 0
+    assert captured[0]["verify_command"] == ["python3", "-m", "pytest", "-q"]
+    assert captured[0]["verify_commands"] == [
+        ["python3", "-m", "pytest", "-q"], ["bash", "scripts/slopslint.sh"],
+    ]
+    assert "verify_source" not in captured[0]  # explicit commands must not keep the derived label
+
+
+@pytest.mark.parametrize("codes, expected_log, expected_count, expected_exit", [
+    ((0, 0), ["first", "second"], 2, 0),
+    ((1, 0), ["first"], 1, 1),
+    ((0, 2), ["first", "second"], 2, 2),
+])
+def test_run_verification_runs_in_order_and_stops_on_first_failure(
+        tmp_path, codes, expected_log, expected_count, expected_exit):
+    marker = tmp_path / "order.log"
+    cmds = [_marker_cmd(marker, "first", codes[0]), _marker_cmd(marker, "second", codes[1])]
+    doc = {"id": "sess-multi", "verify_command": cmds[0], "verify_commands": cmds, "tests": []}
+
+    last = module.run_verification(doc, tmp_path)
+    assert marker.read_text().splitlines() == expected_log
+    assert len(doc["tests"]) == expected_count
+    assert last is doc["tests"][-1]
+    assert last["exit_code"] == expected_exit
+    assert last["command"] == cmds[expected_count - 1]
+
+
+def test_old_session_with_only_verify_command_still_verifies(tmp_path):
+    marker = tmp_path / "legacy.log"
+    cmd = _marker_cmd(marker, "legacy", 0)
+    doc = {"id": "sess-legacy", "verify_command": cmd}
+
+    assert module.verify_commands(doc) == [cmd]
+    record = module.run_verification(doc, tmp_path)
+    assert record["exit_code"] == 0
+    assert marker.read_text().splitlines() == ["legacy"]
+    assert doc["tests"] == [record]
+
+
+@pytest.mark.parametrize("role, expected_snippets", [
+    ("implementation", (
+        "The session's verification commands are `python3 -m pytest -q` ; `bash scripts/slopslint.sh`, run in order; all must pass.",
+        "Run only those commands, each exactly as written",
+    )),
+    ("review", (
+        "The session's verification commands are `python3 -m pytest -q` ; `bash scripts/slopslint.sh`, set explicitly by the user",
+        "was superseded by that list",
+    )),
+    ("acceptance", (
+        "configured verification commands are `python3 -m pytest -q` and `bash scripts/slopslint.sh`; all must pass.",
+        "was superseded by that list",
+    )),
+])
+def test_prompts_and_metadata_name_every_verify_command(tmp_path, monkeypatch, role, expected_snippets):
+    repo = repository(tmp_path)
+    install_all(tmp_path, monkeypatch, models=("m1",))
+    seen = {}
+
+    class Backend:
+        def execute(self, task, cwd, role="implementation", prompt_override="", **kwargs):
+            seen["prompt"] = prompt_override
+            seen["meta"] = task.metadata.get("verification_commands")
+            return accepted("codex", role)
+
+    monkeypatch.setattr(module.AgentBackendRegistry, "get_backend", staticmethod(lambda agent: Backend()))
+    doc = module.setup(arguments(
+        repo, orchestrator="codex",
+        verify=[["python3 -m pytest -q"], ["bash scripts/slopslint.sh"]],
+        **only("codex"),
+    ), repo)
+    doc["plan_excerpt"] = "Plan.\nVERIFY_COMMAND: python3 -m pytest -q"
+    doc["planned_verify_command"] = ["python3", "-m", "pytest", "-q"]
+    doc["tests"] = [
+        {"command": ["python3", "-m", "pytest", "-q"], "exit_code": 0, "output": "ok\n"},
+        {"command": ["bash", "scripts/slopslint.sh"], "exit_code": 0, "output": "clean\n"},
+    ]
+
+    module.execute_assignment(doc, role, "codex", "m1", repo)
+    for snippet in expected_snippets:
+        assert snippet in seen["prompt"]
+    if role == "implementation":
+        assert seen["meta"] == [["python3", "-m", "pytest", "-q"], ["bash", "scripts/slopslint.sh"]]
+    else:
+        assert seen["meta"] is None
+
+
+def test_progress_report_and_rework_name_multi_verify_commands_without_duplicates(tmp_path, monkeypatch, capsys):
+    repo = repository(tmp_path)
+    install_all(tmp_path, monkeypatch, models=("m1",))
+    script = repo / "layer2.sh"
+    script.write_text("#!/bin/sh\ngrep -q LAYER2 README\n")
+    script.chmod(0o755)
+    # Relative, so progress lines stay under SessionProgress's 160-character cap wherever tmp_path lives.
+    second = "./layer2.sh"
+    attempts = []
+
+    def execute(doc, role, agent, model, cwd):
+        if role == "implementation":
+            attempts.append(dict(doc.get("rework") or {}))
+            (cwd / "README").write_text("LAYER2\n" if len(attempts) >= 2 else "LAYER1\n")
+        return accepted(agent, role)
+
+    monkeypatch.setattr(module, "execute_assignment", execute)
+    args = arguments(
+        repo, input="Pass two layers", orchestrator="codex", policy="PLAN + EXECUTE",
+        verify=[["sh -c 'grep -q LAYER README'"], [second]], **only("codex"),
+    )
+    assert module.command(args) == 0
+    out, err = capsys.readouterr()
+    assert "Status: COMPLETE" in out
+    assert f"Running configured validation: sh -c 'grep -q LAYER README' ; {second}" in err
+    assert f"Configured validation failed: `{second}` exited 1" in err
+    assert f"`{second}` on the implemented tree and it exited 1" in attempts[1]["findings"]
+
+    # Report summary joins multiple verify_commands with " ; " when verify_source is present.
+    doc = module.active_sessions(module.state_root(), repo, include_terminal=True)[0]
+    verify_records = [t for t in doc["tests"] if t["command"] != "git diff --check"]
+    first = ["sh", "-c", "grep -q LAYER README"]
+    assert [(t["command"], t["exit_code"], t["rework_round"]) for t in verify_records] == [
+        (first, 0, 0), ([second], 1, 0), (first, 0, 1), ([second], 0, 1),
+    ]
+    doc["verify_source"] = "explicit"
+    module.report(doc)
+    assert f"Verification command: sh -c 'grep -q LAYER README' ; {second} (explicit)" in capsys.readouterr().out
+
+
+def test_review_evidence_keeps_argv_lists_that_join_to_the_same_text():
+    one, two = ["./check", "a b"], ["./check", "a", "b"]
+    doc = {"stage": "review", "tests": [{"command": one, "exit_code": 0, "output": "one ran"},
+                                        {"command": two, "exit_code": 1, "output": "two ran"}]}
+    evidence = module.verification_evidence_for_review(doc)
+    assert "one ran" in evidence and "two ran" in evidence

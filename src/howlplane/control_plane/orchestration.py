@@ -19,7 +19,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Callable, TextIO
+from typing import Any, Callable, Sequence, TextIO
 
 from howlplane.control_plane import agent_readiness, workspace_trust
 from howlplane.control_plane.context_library import apply_to_prompt as apply_context_library
@@ -586,6 +586,31 @@ def verification_command(value: Any, repo: Path | None = None, *, literal: bool 
     return command
 
 
+def verification_commands(value: Any, repo: Path | None = None, *, literal: bool = False) -> list[list[str]]:
+    """Normalize one or more CLI --verify values, preserving flat argv lists."""
+    if not value:
+        return []
+    items = list(value)
+    entries = items if isinstance(items[0], (list, tuple)) else [items]
+    commands = [verification_command(entry, repo, literal=literal) for entry in entries]
+    return [command for command in commands if command]
+
+
+def verify_commands(doc: dict[str, Any]) -> list[list[str]]:
+    """Return the session's ordered verification commands, keeping single-command docs working."""
+    commands = doc.get("verify_commands")
+    if commands:
+        return [list(item) for item in commands]
+    single = doc.get("verify_command")
+    return [list(single)] if single else []
+
+
+def commands_text(commands: Sequence[Sequence[str]], *, backticks: bool = False, sep: str = " ; ") -> str:
+    """Format verification commands for progress lines, reports, and prompts."""
+    parts = [f"`{shlex.join(command)}`" if backticks else shlex.join(command) for command in commands]
+    return sep.join(parts)
+
+
 def live_lease(doc: dict[str, Any]) -> bool:
     """True while another process still holds this session's coordinator lease."""
     lease = doc.get("lease") or {}
@@ -1123,7 +1148,8 @@ def verification_timeout(value: Any) -> int | None:
 
 
 def setup(args: argparse.Namespace, repo: Path) -> dict[str, Any]:
-    verify = verification_command(args.verify, repo, literal=getattr(args, "verify_is_argv", False))
+    verifies = verification_commands(args.verify, repo, literal=getattr(args, "verify_is_argv", False))
+    verify = verifies[0] if verifies else None
     verify_timeout = verification_timeout(getattr(args, "verify_timeout", None))
     interactive = sys.stdin.isatty() and not args.input
     goal = args.input or (question("1. Goal", "") if interactive else "")
@@ -1190,7 +1216,7 @@ def setup(args: argparse.Namespace, repo: Path) -> dict[str, Any]:
         "failover": failover, "policy": policy, "status": "PLANNED", "stage": "planning",
         "model_states": model_states, "known_models": {}, "attempts": [], "tests": [], "reroutes": [],
         "execution_budget": budget, "timed_out_assignments": [], "workspace_trust_policy": resolved_policy,
-        "verify_command": verify, "verify_timeout_seconds": verify_timeout,
+        "verify_command": verify, "verify_commands": verifies, "verify_timeout_seconds": verify_timeout,
         "worker_network": bool(getattr(args, "worker_network", False)),
         "repository_evidence": snapshot, "base_dirty": dirty_paths(Path(snapshot["root"])),
         "lease": {"token": token, "pid": os.getpid(), "renewed_at": time.time()},
@@ -1198,16 +1224,22 @@ def setup(args: argparse.Namespace, repo: Path) -> dict[str, Any]:
 
 
 def verification_command_note(doc: dict[str, Any]) -> str:
-    """Say which command verifies the session when an explicit --verify superseded the plan's (DOG-041).
+    """Say which command(s) verify the session when explicit --verify superseded the plan's (DOG-041).
 
     The plan excerpt still carries its VERIFY_COMMAND line; two acceptors read it as the session's
     verification command and rejected the work for naming a file that did not exist.
     """
-    explicit, planned = doc.get("verify_command"), doc.get("planned_verify_command")
-    if not explicit or not planned or list(explicit) == list(planned):
+    explicit, planned = verify_commands(doc), doc.get("planned_verify_command")
+    if not explicit or not planned or explicit == [list(planned)]:
         return ""
-    return (f" The session's verification command is `{shlex.join(explicit)}`, set explicitly by the user; the plan's "
-            f"VERIFY_COMMAND `{shlex.join(planned)}` was superseded and HowlPlane did not run it.\n")
+    if len(explicit) == 1:
+        return (f" The session's verification command is `{shlex.join(explicit[0])}`, set explicitly by the user; the plan's "
+                f"VERIFY_COMMAND `{shlex.join(planned)}` was superseded and HowlPlane did not run it.\n")
+    superseded = (f"the plan's single VERIFY_COMMAND `{shlex.join(planned)}` was superseded by that list."
+                  if list(planned) in explicit else
+                  f"the plan's VERIFY_COMMAND `{shlex.join(planned)}` was superseded and HowlPlane did not run it.")
+    return (f" The session's verification commands are {commands_text(explicit, backticks=True)}, "
+            f"set explicitly by the user; {superseded}\n")
 
 
 def audit_evidence_for_acceptance(doc: dict[str, Any]) -> str:
@@ -1256,7 +1288,8 @@ def verification_evidence_for_review(doc: dict[str, Any], *, acceptance: bool = 
     """
     latest: dict[str, dict[str, Any]] = {}
     for item in doc.get("tests", []):
-        command = item["command"] if isinstance(item["command"], str) else " ".join(item["command"])
+        # shlex.join: distinct argv lists must not collapse to one key (`./c 'a b'` vs `./c a b`).
+        command = item["command"] if isinstance(item["command"], str) else shlex.join(item["command"])
         latest[command] = item
     if not latest and not acceptance:
         return ""
@@ -1266,9 +1299,14 @@ def verification_evidence_for_review(doc: dict[str, Any], *, acceptance: bool = 
         return (" HowlPlane harness evidence: no verification command ran on the current tree."
                 + diff_check + "\n")
     lines = [" HowlPlane itself ran these checks on the current tree (harness evidence, not implementer claims):"]
-    verify_command = doc.get("verify_command")
-    if acceptance and verify_command:
-        lines.append(f"\nThe session's configured verification command is `{shlex.join(verify_command)}`.")
+    configured = verify_commands(doc)
+    if acceptance and configured:
+        if len(configured) == 1:
+            lines.append(f"\nThe session's configured verification command is `{shlex.join(configured[0])}`.")
+        else:
+            quoted = [f"`{shlex.join(command)}`" for command in configured]
+            joined = f"{', '.join(quoted[:-1])} and {quoted[-1]}"
+            lines.append(f"\nThe session's configured verification commands are {joined}; all must pass.")
     for command, item in latest.items():
         lines.append(f"\n--- `{command}` exit {item['exit_code']} ---\n{item.get('output', '').strip()[-600:]}")
     return "".join(lines) + "\n--- end of verification evidence ---"
@@ -1303,9 +1341,19 @@ def planned_verify_command(plan: str) -> list[str] | None:
     return command if command_to_bash_specifier(command) else None
 
 
+def implementation_verify_commands(doc: dict[str, Any]) -> list[list[str]]:
+    """The test commands the implementer is told about and, for bounded shells, granted."""
+    configured = verify_commands(doc)
+    if configured:
+        return configured
+    planned = doc.get("planned_verify_command")
+    return [list(planned)] if planned else []
+
+
 def implementation_verify_command(doc: dict[str, Any]) -> list[str] | None:
-    """The test command the implementer is told about and, for bounded shells, granted."""
-    return doc.get("verify_command") or doc.get("planned_verify_command")
+    """The first test command the implementer is told about and, for bounded shells, granted."""
+    commands = implementation_verify_commands(doc)
+    return commands[0] if commands else None
 
 
 def execute_assignment(doc: dict[str, Any], role: str, agent: str, model: str, repo: Path) -> Any:
@@ -1348,14 +1396,22 @@ def execute_assignment(doc: dict[str, Any], role: str, agent: str, model: str, r
                          "covers, error cases included, and that its examples run in the order shown.")
         # Session 4bbeab74 lost four 600 s implementation assignments to full-suite runs and background jobs
         # even though verification already passed; keep workers to the verify command or directly affected tests.
-        verify = implementation_verify_command(doc)
-        if verify:
+        verifies = implementation_verify_commands(doc)
+        if len(verifies) == 1:
             # Backticks delimit it: a bare `-t .` followed by the sentence's full stop was run as `-t ..` (DOG-020).
             test_scope = (
-                f" The plan's test command is `{shlex.join(verify)}`. Make it pass: run only that command, "
+                f" The plan's test command is `{shlex.join(verifies[0])}`. Make it pass: run only that command, "
                 "exactly as written and without pipes or redirections, or only the tests directly affected by "
                 "your change; do not run the full test suite. Do not start long-running background jobs. "
                 "HowlPlane runs the verification command itself after you finish."
+            )
+        elif len(verifies) > 1:
+            test_scope = (
+                f" The session's verification commands are {commands_text(verifies, backticks=True)}, run in order; "
+                "all must pass. Run only those commands, each exactly as written and without pipes or redirections, "
+                "or only the tests directly affected by your change; do not run the full test suite. "
+                "Do not start long-running background jobs. "
+                "HowlPlane runs the verification commands itself after you finish."
             )
         else:
             test_scope = (
@@ -1406,9 +1462,10 @@ def execute_assignment(doc: dict[str, Any], role: str, agent: str, model: str, r
     if is_mutating_role(role) and doc.get("worker_network"):
         # Opt-in for goals that must fetch public data; read-only roles never get it (DOG-038).
         task.metadata["worker_network"] = True
-    if is_mutating_role(role) and implementation_verify_command(doc):
-        # A bounded shell (Claude) is granted this command alongside any it discovers (DOG-018).
-        task.metadata["verification_commands"] = [implementation_verify_command(doc)]
+    granted_verifies = implementation_verify_commands(doc)
+    if is_mutating_role(role) and granted_verifies:
+        # A bounded shell (Claude) is granted these commands alongside any it discovers (DOG-018).
+        task.metadata["verification_commands"] = granted_verifies
     backend = AgentBackendRegistry.get_backend(agent)
     extra: dict[str, Any] = {}
     parameters = inspect.signature(backend.execute).parameters
@@ -1481,42 +1538,54 @@ def test_output_excerpt(text: str, limit: int = TEST_OUTPUT_CHARS) -> str:
     return "\n[...]\n".join(parts) + "\n[... output trimmed by HowlPlane; tail follows ...]\n" + tail
 
 
-def run_verification(doc: dict[str, Any], repo: Path) -> dict[str, Any]:
-    """Run the session's verification command and return its test record.
+def run_verification(doc: dict[str, Any], repo: Path, *, record_tests: bool = True) -> dict[str, Any]:
+    """Run the session's verification commands in order, recording each in doc['tests'].
 
-    A command that cannot start or overruns its deadline is a verification
-    result, not a crash: the record says so in place of the runner's output.
+    Stops at the first non-zero exit and returns that failing record, or the
+    last passing record. A command that cannot start or overruns its deadline
+    is a verification result, not a crash: the record says so in place of the
+    runner's output. `record_tests=False` runs a pre-check whose result is
+    not test evidence because the regular verification runs again afterwards.
     """
-    command = doc["verify_command"]
-    record: dict[str, Any] = {"command": command, "rework_round": doc.get("rework_rounds", 0)}
+    commands = verify_commands(doc)
+    if not commands:
+        raise ValueError("No verification command configured")
     timeout = doc.get("verify_timeout_seconds") or VERIFY_TIMEOUT_SECONDS
-    with observe_operation("verification", doc.get("id")) as observation:
-        try:
-            verified = subprocess.run(command, cwd=repo, capture_output=True, text=True, timeout=timeout)
-        except subprocess.TimeoutExpired as exc:
-            partial = "".join(part.decode(errors="replace") if isinstance(part, bytes) else part
-                              for part in (exc.stdout, exc.stderr) if part)
-            record.update(exit_code=124, timed_out=True, output=test_output_excerpt(
-                f"{partial}\nHowlPlane stopped the command after {timeout}s (raise it with --verify-timeout)."))
-        except OSError as exc:
-            record.update(exit_code=127, not_runnable=True, output=redact(f"HowlPlane could not run the command: {exc}"))
-        else:
-            record.update(exit_code=verified.returncode, output=test_output_excerpt(verified.stdout + verified.stderr))
-        if observation is not None:
-            if record.get("timed_out"):
-                observation.result = "timeout"
-                observation.validation = "unavailable"
-            elif record.get("not_runnable"):
-                observation.result = "unavailable"
-                observation.detail = "dependency"
-                observation.validation = "unavailable"
-            elif record["exit_code"] < 0:
-                observation.result = "interrupted"
-                observation.validation = "unavailable"
+    tests = doc.setdefault("tests", [])
+    record: dict[str, Any] = {}
+    for command in commands:
+        record = {"command": command, "rework_round": doc.get("rework_rounds", 0)}
+        with observe_operation("verification", doc.get("id")) as observation:
+            try:
+                verified = subprocess.run(command, cwd=repo, capture_output=True, text=True, timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
+                partial = "".join(part.decode(errors="replace") if isinstance(part, bytes) else part
+                                  for part in (exc.stdout, exc.stderr) if part)
+                record.update(exit_code=124, timed_out=True, output=test_output_excerpt(
+                    f"{partial}\nHowlPlane stopped the command after {timeout}s (raise it with --verify-timeout)."))
+            except OSError as exc:
+                record.update(exit_code=127, not_runnable=True, output=redact(f"HowlPlane could not run the command: {exc}"))
             else:
-                passed = record["exit_code"] == 0
-                observation.result = "ok" if passed else "failed"
-                observation.validation = "passed" if passed else "failed"
+                record.update(exit_code=verified.returncode, output=test_output_excerpt(verified.stdout + verified.stderr))
+            if observation is not None:
+                if record.get("timed_out"):
+                    observation.result = "timeout"
+                    observation.validation = "unavailable"
+                elif record.get("not_runnable"):
+                    observation.result = "unavailable"
+                    observation.detail = "dependency"
+                    observation.validation = "unavailable"
+                elif record["exit_code"] < 0:
+                    observation.result = "interrupted"
+                    observation.validation = "unavailable"
+                else:
+                    passed = record["exit_code"] == 0
+                    observation.result = "ok" if passed else "failed"
+                    observation.validation = "passed" if passed else "failed"
+        if record_tests:
+            tests.append(record)
+        if record["exit_code"]:
+            return record
     return record
 
 
@@ -1594,16 +1663,20 @@ def run(doc: dict[str, Any], path: Path, repo: Path, progress: SessionProgress |
         if doc["stage"] != "acceptance":
             raise OrchestrateRequestError("Verification-only resume requires an acceptance checkpoint")
         stages = ["acceptance"]  # Findings must hand off, never reopen accepted implementation.
-        if not doc.get("verify_command"):
+        if not verify_commands(doc):
             raise OrchestrateRequestError("Verification-only resume requires an explicit verification command")
         before = evidence(repo)
         verified = run_verification(doc, repo)
-        doc["tests"].append(verified)
-        if before != evidence(repo) or verified["exit_code"]:
+        changed = before != evidence(repo)
+        if changed or verified["exit_code"]:
             doc["status"] = "HANDOFF REQUIRED"
-            doc["validation_failure"] = {"command": doc["verify_command"],
+            # A change cannot be pinned on one command: the repository is compared once, after all of them ran.
+            doc["validation_failure"] = {"command": verified["command"] if verified["exit_code"] else
+                                         commands_text(verify_commands(doc)),
                                          "exit_code": verified["exit_code"],
-                                         "reason": "verification failed or changed accepted repository"}
+                                         "rework_rounds": doc.get("rework_rounds", 0),
+                                         "reason": "verification changed accepted repository" if changed and not
+                                         verified["exit_code"] else "verification failed or changed accepted repository"}
             checkpoint(doc, path, token, repo)
             return report(doc)
     index = stages.index(doc["stage"]) if doc["stage"] in stages else 0
@@ -1643,14 +1716,13 @@ def run(doc: dict[str, Any], path: Path, repo: Path, progress: SessionProgress |
             if doc.get("implementer"):
                 # Implementation already completed or previously succeeded
                 succeeded = True
-            elif doc.get("reconciliation", {}).get("needs_validation") and doc.get("verify_command"):
+            elif doc.get("reconciliation", {}).get("needs_validation") and verify_commands(doc):
                 check = subprocess.run(["git", "-C", str(repo), *guarded_git_args(["diff", "--check"])], capture_output=True, text=True, timeout=30)
                 if check.returncode == 0:
                     verified = run_verification(doc, repo)
                     if verified["exit_code"] == 0:
                         doc["implementer"] = "external"
                         doc["tests"].append({"command": "git diff --check", "exit_code": check.returncode, "output": redact(check.stderr[:500])})
-                        doc["tests"].append(verified)
                         doc["reconciliation"]["needs_validation"] = False
                         doc.pop("validation_failure", None)
                         succeeded = True
@@ -1714,8 +1786,9 @@ def run(doc: dict[str, Any], path: Path, repo: Path, progress: SessionProgress |
                 if has_repo_wip and (is_wip or reports_no_change):
                     check = subprocess.run(["git", "-C", str(repo), *guarded_git_args(["diff", "--check"])], capture_output=True, text=True, timeout=30)
                     verified_ok = True
-                    if doc.get("verify_command"):
-                        verified_ok = run_verification(doc, repo)["exit_code"] == 0
+                    if verify_commands(doc):
+                        # The regular verification below runs again and records the evidence once.
+                        verified_ok = run_verification(doc, repo, record_tests=False)["exit_code"] == 0
                     if check.returncode == 0 and verified_ok:
                         accepted_no_change = True
                         assignment["state"] = "SUCCEEDED"
@@ -1904,32 +1977,34 @@ def run(doc: dict[str, Any], path: Path, repo: Path, progress: SessionProgress |
                 if progress:
                     progress.blocked("HANDOFF REQUIRED", "Repository diff validation failed", f"howlplane orchestrate resume --repo {repo}" if is_resumable(doc) else None)
                 return report(doc)
-            if not doc.get("verify_command"):
+            if not verify_commands(doc):
                 derived = derive_verify_command(repo)
                 if derived:
                     # Not user-supplied: record that, so the report and the user can see where it came from.
-                    doc["verify_command"], doc["verify_source"] = derived, "derived from the project's discovered test command"
+                    doc["verify_command"], doc["verify_commands"], doc["verify_source"] = (
+                        derived, [derived], "derived from the project's discovered test command")
                     if progress:
                         progress._write("VERIFY", f"No --verify given; using the project's test command: {' '.join(derived)}")
                 elif doc.get("planned_verify_command"):
                     # Nothing discoverable (e.g. a plain unittest layout), but the plan named its
                     # test command; without it reviewers get no test evidence at all (DOG-019).
                     planned = doc["planned_verify_command"]
-                    doc["verify_command"], doc["verify_source"] = planned, "named by the plan (VERIFY_COMMAND)"
+                    doc["verify_command"], doc["verify_commands"], doc["verify_source"] = (
+                        planned, [planned], "named by the plan (VERIFY_COMMAND)")
                     if progress:
                         progress._write("VERIFY", f"No --verify given; using the plan's test command: {' '.join(planned)}")
-            if doc.get("verify_command"):
-                command = doc["verify_command"]
+            configured = verify_commands(doc)
+            if configured:
                 if progress:
-                    progress.validation(True, f"Running configured validation: {' '.join(command)}")
+                    progress.validation(True, f"Running configured validation: {commands_text(configured)}")
                     with progress.waiting():
                         verified = run_verification(doc, repo)
                 else:
                     verified = run_verification(doc, repo)
-                doc["tests"].append(verified)
                 if progress:
+                    failed_cmd = verified["command"] if isinstance(verified["command"], str) else shlex.join(verified["command"])
                     progress.validation(False, "Configured validation passed" if verified["exit_code"] == 0 else
-                                        f"Configured validation failed: `{' '.join(command)}` exited {verified['exit_code']}")
+                                        f"Configured validation failed: `{failed_cmd}` exited {verified['exit_code']}")
                 if verified["exit_code"]:
                     # A failing test is a finding about the implementation, as actionable as a reviewer's;
                     # handing off at once left the user to rediscover what HowlPlane had just seen (DOG-026).
@@ -1943,7 +2018,7 @@ def run(doc: dict[str, Any], path: Path, repo: Path, progress: SessionProgress |
                         index = stages.index("implementation")
                         continue
                     doc["status"] = "HANDOFF REQUIRED"
-                    doc["validation_failure"] = {"command": command, "exit_code": verified["exit_code"],
+                    doc["validation_failure"] = {"command": verified["command"], "exit_code": verified["exit_code"],
                                                  "rework_rounds": doc.get("rework_rounds", 0),
                                                  "not_runnable": bool(verified.get("not_runnable"))}
                     checkpoint(doc, path, token, repo)
@@ -1985,8 +2060,8 @@ def report(doc: dict[str, Any]) -> int:
     print(f"Tests: {json.dumps(doc['tests'])}")
     print(f"Independent audit: {doc.get('audit', 'completed' if doc['stage'] == 'review' and (is_final(doc) or doc['status'] == 'HANDOFF REQUIRED') else 'not requested or incomplete')}")
     print(f"Recovery: {json.dumps(doc.get('reconciliation', {}))}")
-    if doc.get("verify_source"):
-        print(f"Verification command: {' '.join(doc['verify_command'])} ({doc['verify_source']})")
+    if doc.get("verify_source") and verify_commands(doc):
+        print(f"Verification command: {commands_text(verify_commands(doc))} ({doc['verify_source']})")
     if doc.get("rework_rounds"):
         print(f"Rework rounds: {doc['rework_rounds']} of {MAX_REWORK_ROUNDS}")
     if doc.get("validation_gap"):
@@ -2160,7 +2235,7 @@ def command(args: argparse.Namespace) -> int:
                 active = [doc for doc in active if doc["id"] == factory_session_id]
             if not active:
                 raise OrchestrateRequestError("No unfinished session", "Start a session with a goal, or inspect earlier ones.", "howlplane orchestrate inspect")
-            verify = verification_command(args.verify, repo, literal=getattr(args, "verify_is_argv", False))
+            verifies = verification_commands(args.verify, repo, literal=getattr(args, "verify_is_argv", False))
             verify_timeout = verification_timeout(getattr(args, "verify_timeout", None))
             doc = active[0]
             try:
@@ -2203,8 +2278,10 @@ def command(args: argparse.Namespace) -> int:
                     doc["role_models"].setdefault(role, {})[agent] = model
             if getattr(args, "strategy", None):
                 doc["strategy"] = args.strategy
-            if getattr(args, "verify", None):
-                doc["verify_command"] = verify
+            if verifies:
+                doc["verify_command"] = verifies[0]
+                doc["verify_commands"] = verifies
+                doc.pop("verify_source", None)  # explicit now; a stale "derived" label would misattribute it
             if verify_timeout is not None:
                 doc["verify_timeout_seconds"] = verify_timeout
             if getattr(args, "worker_network", False):
@@ -2272,9 +2349,9 @@ def add_parser(subparsers: Any, common_parser: Any) -> None:
     parser.add_argument("--failover", choices=["AUTO REROUTE", "OFF"])
     parser.add_argument("--policy", choices=["PLAN + EXECUTE + INDEPENDENT AUDIT", "PLAN + EXECUTE", "PLAN ONLY"])
     parser.add_argument("--constraint", action="append", default=[])
-    parser.add_argument("--verify", nargs="+",
-                        help='Explicit verification command. Quote a command that has options: '
-                             '--verify "python3 -m pytest -q"')
+    parser.add_argument("--verify", action="append", nargs="+",
+                        help='Explicit verification command (repeatable; all must pass in order). '
+                             'Quote a command that has options: --verify "python3 -m pytest -q"')
     parser.add_argument("--verify-timeout", type=int, metavar="SECONDS",
                         help=f"Seconds the verification command may run (default {VERIFY_TIMEOUT_SECONDS}, "
                              f"max {MAX_VERIFY_TIMEOUT_SECONDS}); also accepted on resume")

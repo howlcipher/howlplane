@@ -136,7 +136,7 @@ def test_quoted_verification_command_keeps_its_options_and_runs_split(tmp_path, 
     """DOG-035: `--verify python3 -m unittest` (howl's documented example) died in argparse on `-m`."""
     command = "sh -c 'grep -q FIXED README'"
     quoted = parsed_verify(f"--verify={command}") if equals else parsed_verify("--verify", command)
-    assert quoted == ["sh -c 'grep -q FIXED README'"]
+    assert quoted == [["sh -c 'grep -q FIXED README'"]]
     repo, args, implementations = session(tmp_path, monkeypatch, lambda repo: quoted, fixed_on_attempt=2)
 
     assert module.command(args) == 0
