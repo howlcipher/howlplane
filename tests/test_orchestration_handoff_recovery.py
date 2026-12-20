@@ -285,6 +285,9 @@ def test_no_change_required_accepted_with_existing_wip(tmp_path, monkeypatch, ca
     impl_calls = [c for c in calls if c[0] == "implementation"]
     assert len(impl_calls) == 1
     assert impl_calls[0][1] == "codex"
+    # The WIP pre-check runs the verify command without recording it; the regular verification records it once.
+    saved = module.active_sessions(module.state_root(), repo, include_terminal=True)[0]
+    assert [t["command"] for t in saved["tests"]].count(["git", "diff", "--check"]) == 1
 
 
 def test_no_change_fails_closed_for_ordinary_request_without_wip(tmp_path, monkeypatch, capsys):
