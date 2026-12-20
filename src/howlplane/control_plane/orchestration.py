@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Sequence, TextIO
 
 from howlplane.control_plane import agent_readiness, workspace_trust
+from howlplane.control_plane.ci_coverage import uncovered_ci_checks
 from howlplane.control_plane.context_library import apply_to_prompt as apply_context_library
 from howlplane.control_plane.agent_execution import (
     AgentBackendRegistry,
@@ -1550,6 +1551,9 @@ def run_verification(doc: dict[str, Any], repo: Path, *, record_tests: bool = Tr
     commands = verify_commands(doc)
     if not commands:
         raise ValueError("No verification command configured")
+    # Every verification run, pre-checks included, refreshes the advisory, so any later report or handoff
+    # names the gaps of the commands that actually ran.
+    record_ci_coverage_gaps(doc, repo, commands)
     timeout = doc.get("verify_timeout_seconds") or VERIFY_TIMEOUT_SECONDS
     tests = doc.setdefault("tests", [])
     record: dict[str, Any] = {}
@@ -1652,6 +1656,26 @@ def reconcile(doc: dict[str, Any], repo: Path) -> None:
     doc["repository_evidence"] = actual
 
 
+def record_ci_coverage_gaps(
+    doc: dict[str, Any], repo: Path, configured: list[list[str]], progress: SessionProgress | None = None
+) -> list[str]:
+    # Workflows live at the Git root, which may differ from the directory orchestrate was started in.
+    root = Path((doc.get("repository_evidence") or {}).get("root") or doc.get("repository") or repo)
+    gaps = uncovered_ci_checks(root, configured)
+    doc["ci_coverage_gaps"] = gaps
+    # Warn once per distinct gap list actually shown. Tracked apart from the stored gaps, so a quiet refresh
+    # (resume replacing --verify, or a disabled progress stream) still lets a later visible run show it, and
+    # rework rounds do not repeat it.
+    warned = [list(item) for item in doc.get("ci_coverage_warned") or [] if isinstance(item, list)]
+    if progress and progress.enabled and gaps and gaps not in warned:
+        progress._write(
+            "VERIFY",
+            f"--verify may not cover CI checks: {', '.join(gaps)}; add another --verify for each",
+        )
+        doc["ci_coverage_warned"] = [*warned, gaps]
+    return gaps
+
+
 def run(doc: dict[str, Any], path: Path, repo: Path, progress: SessionProgress | None = None) -> int:
     token = doc["lease"]["token"]
     stages = ["planning"] if doc["policy"] == "PLAN ONLY" else ["planning", "implementation"]
@@ -1663,8 +1687,10 @@ def run(doc: dict[str, Any], path: Path, repo: Path, progress: SessionProgress |
         if doc["stage"] != "acceptance":
             raise OrchestrateRequestError("Verification-only resume requires an acceptance checkpoint")
         stages = ["acceptance"]  # Findings must hand off, never reopen accepted implementation.
-        if not verify_commands(doc):
+        configured = verify_commands(doc)
+        if not configured:
             raise OrchestrateRequestError("Verification-only resume requires an explicit verification command")
+        record_ci_coverage_gaps(doc, repo, configured, progress)
         before = evidence(repo)
         verified = run_verification(doc, repo)
         changed = before != evidence(repo)
@@ -1995,6 +2021,7 @@ def run(doc: dict[str, Any], path: Path, repo: Path, progress: SessionProgress |
                         progress._write("VERIFY", f"No --verify given; using the plan's test command: {' '.join(planned)}")
             configured = verify_commands(doc)
             if configured:
+                record_ci_coverage_gaps(doc, repo, configured, progress)
                 if progress:
                     progress.validation(True, f"Running configured validation: {commands_text(configured)}")
                     with progress.waiting():
@@ -2062,6 +2089,8 @@ def report(doc: dict[str, Any]) -> int:
     print(f"Recovery: {json.dumps(doc.get('reconciliation', {}))}")
     if doc.get("verify_source") and verify_commands(doc):
         print(f"Verification command: {commands_text(verify_commands(doc))} ({doc['verify_source']})")
+    if doc.get("ci_coverage_gaps"):
+        print(f"CI checks not covered by verification: {', '.join(doc['ci_coverage_gaps'])}")
     if doc.get("rework_rounds"):
         print(f"Rework rounds: {doc['rework_rounds']} of {MAX_REWORK_ROUNDS}")
     if doc.get("validation_gap"):
@@ -2282,6 +2311,9 @@ def command(args: argparse.Namespace) -> int:
                 doc["verify_command"] = verifies[0]
                 doc["verify_commands"] = verifies
                 doc.pop("verify_source", None)  # explicit now; a stale "derived" label would misattribute it
+                # A resume at an unchanged review or acceptance checkpoint skips implementation verification,
+                # where the advisory is otherwise computed; refresh it now so the report names the new commands' gaps.
+                record_ci_coverage_gaps(doc, repo, verifies)
             if verify_timeout is not None:
                 doc["verify_timeout_seconds"] = verify_timeout
             if getattr(args, "worker_network", False):

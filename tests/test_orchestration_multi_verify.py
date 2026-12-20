@@ -1,5 +1,6 @@
 """Repeatable --verify covers multiple CI layers in order."""
 
+import subprocess
 import sys
 
 import pytest
@@ -42,8 +43,10 @@ def test_resume_stores_repeated_verify_commands(tmp_path, monkeypatch):
     repo = repository(tmp_path)
     install_all(tmp_path, monkeypatch, models=("m1",))
     doc = module.setup(arguments(repo, orchestrator="codex", policy="PLAN + EXECUTE"), repo)
-    doc["verify_command"], doc["verify_source"] = ["make", "test"], "derived from the project's discovered test command"
+    doc["verify_command"], doc["verify_source"] = ["make", "test-fast"], "derived from the project's discovered test command"
+    doc["ci_coverage_gaps"] = ["stale gap"]
     persist(doc)
+    _commit_workflow(repo, "make test-fast")
     captured = []
     monkeypatch.setattr(module, "run", lambda doc, path, cwd, progress: captured.append(doc) or 0)
 
@@ -57,6 +60,7 @@ def test_resume_stores_repeated_verify_commands(tmp_path, monkeypatch):
         ["python3", "-m", "pytest", "-q"], ["bash", "scripts/slopslint.sh"],
     ]
     assert "verify_source" not in captured[0]  # explicit commands must not keep the derived label
+    assert captured[0]["ci_coverage_gaps"] == ["make test-fast"]  # refreshed for the new commands, not stale
 
 
 @pytest.mark.parametrize("codes, expected_log, expected_count, expected_exit", [
@@ -183,3 +187,134 @@ def test_review_evidence_keeps_argv_lists_that_join_to_the_same_text():
                                         {"command": two, "exit_code": 1, "output": "two ran"}]}
     evidence = module.verification_evidence_for_review(doc)
     assert "one ran" in evidence and "two ran" in evidence
+
+
+def _commit_workflow(repo, run_script):
+    workflow = repo / ".github" / "workflows" / "ci.yml"
+    workflow.parent.mkdir(parents=True, exist_ok=True)
+    workflow.write_text(f"jobs:\n  test:\n    steps:\n      - run: {run_script}\n")
+    subprocess.run(["git", "-C", str(repo), "add", ".github/workflows/ci.yml"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "add ci"], check=True)
+
+
+def test_advisory_ci_coverage_gap_warns_and_completes(tmp_path, monkeypatch, capsys):
+    repo = repository(tmp_path)
+    install_all(tmp_path, monkeypatch, models=("m1",))
+    _commit_workflow(repo, "make test-fast")
+
+    def execute(doc, role, agent, model, cwd):
+        if role == "implementation":
+            (cwd / "README").write_text("updated\n")
+        return accepted(agent, role)
+
+    monkeypatch.setattr(module, "execute_assignment", execute)
+    args = arguments(
+        repo, input="Update README", orchestrator="codex", policy="PLAN + EXECUTE",
+        verify=[["sh -c 'test -f README'"]], **only("codex"),
+    )
+    assert module.command(args) == 0
+    out, err = capsys.readouterr()
+    assert "Status: COMPLETE" in out
+    assert "CI checks not covered by verification: make test-fast" in out
+    verify_lines = [line for line in err.splitlines() if "VERIFY" in line and "make test-fast" in line]
+    assert len(verify_lines) == 1
+    doc = module.active_sessions(module.state_root(), repo, include_terminal=True)[0]
+    assert doc["status"] == "COMPLETE"  # advisory only: never "COMPLETE WITH WARNINGS" or blocked
+    assert doc["ci_coverage_gaps"] == ["make test-fast"]
+    assert not doc.get("rework_rounds")
+
+
+def test_advisory_ci_coverage_warning_suppressed_across_rework(tmp_path, monkeypatch, capsys):
+    repo = repository(tmp_path)
+    install_all(tmp_path, monkeypatch, models=("m1",))
+    _commit_workflow(repo, "make test-fast")
+    rounds = []
+
+    def execute(doc, role, agent, model, cwd):
+        if role == "implementation":
+            rounds.append(doc.get("rework_rounds", 0))
+            (cwd / "README").write_text("READY\n" if len(rounds) >= 2 else "DRAFT\n")
+        return accepted(agent, role)
+
+    monkeypatch.setattr(module, "execute_assignment", execute)
+    args = arguments(
+        repo, input="Pass after rework", orchestrator="codex", policy="PLAN + EXECUTE",
+        verify=[["sh -c 'grep -q READY README'"]], **only("codex"),
+    )
+    assert module.command(args) == 0
+    out, err = capsys.readouterr()
+    assert "CI checks not covered by verification: make test-fast" in out
+    assert len([line for line in err.splitlines() if "VERIFY" in line and "make test-fast" in line]) == 1
+    doc = module.active_sessions(module.state_root(), repo, include_terminal=True)[0]
+    assert doc["status"] == "COMPLETE"
+    assert doc["rework_rounds"] == 1
+    assert doc["ci_coverage_gaps"] == ["make test-fast"]
+
+
+@pytest.mark.parametrize("prior_gaps, verify_cmd, expected_gaps, expect_warning", [
+    (["make test-fast"], "sh -c 'test -f README || make test-fast'", [], False),
+    ([], "sh -c 'test -f README'", ["make test-fast"], True),
+])
+def test_verification_only_resume_refreshes_ci_coverage_gaps(
+        tmp_path, monkeypatch, capsys, prior_gaps, verify_cmd, expected_gaps, expect_warning):
+    repo = repository(tmp_path)
+    install_all(tmp_path, monkeypatch, models=("m1",))
+    _commit_workflow(repo, "make test-fast")
+    doc = module.setup(arguments(repo, orchestrator="codex", policy="PLAN + EXECUTE", **only("codex")), repo)
+    doc.update({
+        "stage": "acceptance",
+        "status": "HANDOFF REQUIRED",
+        "implementer": "codex",
+        "attempts": [{"stage": "implementation", "state": "SUCCEEDED", "agent": "codex", "model": "m1"}],
+        "ci_coverage_gaps": list(prior_gaps),
+    })
+    persist(doc)
+    monkeypatch.setattr(module, "execute_assignment", lambda d, role, agent, model, cwd: accepted(agent, role))
+
+    args = arguments(
+        repo, input="resume", verification_only=True, orchestrator="codex",
+        verify=[[verify_cmd]], **only("codex"),
+    )
+    assert module.command(args) == 0
+    out, err = capsys.readouterr()
+    assert "Status: COMPLETE" in out
+    assert ("CI checks not covered by verification: make test-fast" in out) is bool(expected_gaps)
+    verify_lines = [line for line in err.splitlines() if "VERIFY" in line and "make test-fast" in line]
+    assert len(verify_lines) == (1 if expect_warning else 0)
+    saved = module.active_sessions(module.state_root(), repo, include_terminal=True)[0]
+    assert saved["status"] == "COMPLETE"
+    assert saved["ci_coverage_gaps"] == expected_gaps
+
+
+def test_ci_coverage_warning_is_shown_once_per_list_and_only_when_visible(tmp_path):
+    import io
+    _workflow_repo = tmp_path / "repo"
+    _workflow_repo.mkdir()
+    workflow = _workflow_repo / ".github" / "workflows" / "ci.yml"
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text("jobs:\n  ci:\n    steps:\n      - run: make test\n      - run: make lint\n")
+    doc = {"id": "warn", "repository_evidence": {"root": str(_workflow_repo)}}
+    hidden = module.SessionProgress(doc, stream=io.StringIO(), enabled=False)
+    shown_stream = io.StringIO()
+    shown = module.SessionProgress(doc, stream=shown_stream)
+    test_only, lint_only = [["make", "test"]], [["make", "lint"]]
+
+    # A disabled stream must not mark the warning as shown (finding: --quiet then a visible retry).
+    module.record_ci_coverage_gaps(doc, tmp_path, test_only, hidden)
+    assert "ci_coverage_warned" not in doc
+    # Every distinct list is warned once, even when lists alternate (test, lint, test).
+    for commands in (test_only, lint_only, test_only, lint_only):
+        module.record_ci_coverage_gaps(doc, tmp_path, commands, shown)
+    lines = [line for line in shown_stream.getvalue().splitlines() if "may not cover CI checks" in line]
+    assert len(lines) == 2 and "make lint" in lines[0] and "make test" in lines[1]
+    # Workflows are read from the recorded Git root, not the directory passed in (tmp_path has no .github).
+    assert doc["ci_coverage_gaps"] == ["make test"]
+
+
+def test_every_verification_run_refreshes_the_gaps(tmp_path):
+    workflow = tmp_path / ".github" / "workflows" / "ci.yml"
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text("jobs:\n  ci:\n    steps:\n      - run: make lint\n")
+    doc = {"id": "pre", "verify_commands": [[sys.executable, "-c", "pass"]], "ci_coverage_gaps": ["stale"]}
+    module.run_verification(doc, tmp_path, record_tests=False)  # a pre-check path that skips the main hook
+    assert doc["ci_coverage_gaps"] == ["make lint"]
