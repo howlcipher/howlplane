@@ -22,6 +22,9 @@ from howlplane.control_plane.factory.dispatcher import DispatchOutcome
 from howlplane.control_plane.factory.service import load_process, process_status
 from howlplane.control_plane.factory.supervisor_state import SupervisorState, SupervisorStateStore
 from howlplane.control_plane.factory.work_item import WorkItemOrigin, WorkItemState
+from howlplane.control_plane.orchestrator import GovernedTaskOrchestrator
+from howlplane.control_plane.reconciliation import ReviewFinding
+from howlplane.control_plane.task_spec import TaskSpec
 
 
 def _make_bounded_supervisor(tmp_path, *, max_work_items, dispatcher=None, pool=None):
@@ -719,3 +722,55 @@ def test_observer_derives_process_status_without_persisting(tmp_path, state, exp
     assert process_status(campaign, persist=False) == expected
     assert (path.read_bytes(), path.stat().st_mtime_ns) == original
     assert load_process(campaign).status == "running"
+
+
+def _remediation_prompt(tmp_path: Path, verification_commands=None) -> str:
+    task = TaskSpec(task_id="t", repository=str(tmp_path), objective="o")
+    if verification_commands is not None:
+        task.metadata["verification_commands"] = verification_commands
+    finding = ReviewFinding(id="f1", reviewer_role="r", title="T", severity="high", category="c", description="d")
+    return object.__new__(GovernedTaskOrchestrator)._build_remediation_prompt(task, "diff", [finding])
+
+
+@pytest.mark.parametrize(
+    "verification_commands, expected_snippets, forbidden_snippets",
+    [
+        (
+            [["python3", "-m", "pytest", "tests/test_x.py", "-q"]],
+            (
+                "`python3 -m pytest tests/test_x.py -q`",
+                "tests directly affected by your fix",
+                "do not run the full test suite",
+                "Do not start long-running background jobs",
+            ),
+            ("Ensure all edge cases and tests pass",),
+        ),
+        (
+            [["python3", "-m", "pytest", "tests/test_x.py", "-q"], "pytest tests/test_y.py"],
+            (
+                "`python3 -m pytest tests/test_x.py -q`, `pytest tests/test_y.py`",
+                "tests directly affected by your fix",
+                "do not run the full test suite",
+                "Do not start long-running background jobs",
+            ),
+            ("Ensure all edge cases and tests pass",),
+        ),
+        (
+            None,
+            (
+                "Run only the tests directly affected by your fix",
+                "do not run the full test suite",
+                "Do not start long-running background jobs",
+            ),
+            ("Ensure all edge cases", "`"),
+        ),
+    ],
+)
+def test_remediation_prompt_scopes_test_runs(tmp_path, verification_commands, expected_snippets, forbidden_snippets):
+    prompt = _remediation_prompt(tmp_path, verification_commands)
+    assert "Ensure all edge cases" not in prompt
+    instructions = prompt.split("## Instructions\n", 1)[1]
+    for snippet in expected_snippets:
+        assert snippet in instructions
+    for snippet in forbidden_snippets:
+        assert snippet not in instructions

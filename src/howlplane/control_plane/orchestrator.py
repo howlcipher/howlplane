@@ -13,7 +13,7 @@ Human Authority Boundary Gate -> Complete Evidence Ledger.
 from contextlib import ExitStack
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
-import hashlib, inspect, json, os, shutil, sys, time
+import hashlib, inspect, json, os, shlex, shutil, sys, time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple, Union
 import yaml
@@ -4423,6 +4423,24 @@ class GovernedTaskOrchestrator:
                 lines.append(f"- **Suggested Fix:** {f.suggested_fix}")
             lines.append("")
 
+        # Match #251 (execute_assignment): keep workers to the verification command(s) or directly affected tests.
+        rendered_commands = [
+            f"`{command.strip() if isinstance(command, str) else shlex.join(command)}`"
+            for command in ((task.metadata or {}).get("verification_commands") or [])
+            if (command.strip() if isinstance(command, str) else command)
+        ]
+        if rendered_commands:
+            instructions = (
+                "Fix the reported defects in the repository. Run only the verification command(s) "
+                f"{', '.join(rendered_commands)} or the tests directly affected by your fix; "
+                "do not run the full test suite. Do not start long-running background jobs."
+            )
+        else:
+            instructions = (
+                "Fix the reported defects in the repository. Run only the tests directly affected by "
+                "your fix; do not run the full test suite. Do not start long-running background jobs."
+            )
+
         lines.extend([
             "## Current Implementation Diff",
             "```diff",
@@ -4430,7 +4448,7 @@ class GovernedTaskOrchestrator:
             "```",
             "",
             "## Instructions",
-            "Fix the reported defects in the repository. Ensure all edge cases and tests pass.",
+            instructions,
         ])
         return "\n".join(lines)
 
