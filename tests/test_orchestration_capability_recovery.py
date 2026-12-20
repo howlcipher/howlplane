@@ -623,7 +623,7 @@ _VERIFY_SCOPE_PHRASES = (
 )
 
 
-def _implementation_prompt(tmp_path, monkeypatch, *, verify=None, planned=None, goal=None, rework=None):
+def _implementation_prompt(tmp_path, monkeypatch, *, verify=None, planned=None, goal=None, rework=None, attempts=None):
     """Return the one prompt an implementation assignment sends for the given session state."""
     repo = repository(tmp_path)
     install_all(tmp_path, monkeypatch, models=("m1",))
@@ -632,6 +632,8 @@ def _implementation_prompt(tmp_path, monkeypatch, *, verify=None, planned=None, 
     doc["verify_command"], doc["planned_verify_command"] = verify, planned
     if rework:
         doc["rework"] = rework
+    if attempts:
+        doc["attempts"].extend(attempts)
     seen = []
 
     class Backend:
@@ -676,3 +678,15 @@ def test_existing_wip_instructions_keep_the_test_scope(tmp_path, monkeypatch):
     assert "verify them against the tests in the scope above" in prompt
     assert "verify them against local tests" not in prompt
     assert _VERIFY_SCOPE_PHRASES[0] in prompt
+
+
+def test_timed_out_partial_changes_note_keeps_the_test_scope(tmp_path, monkeypatch):
+    timed_out = dict(attempt("implementation", "claude_code", "m1", "TIMED_OUT", "EXECUTION_BUDGET_EXCEEDED"),
+                     partial_changes=True)
+    prompt = _implementation_prompt(tmp_path, monkeypatch, planned=_VERIFY, attempts=[timed_out])
+    assert "reached its execution budget" in prompt
+    assert "inspect and continue them rather than starting over." in prompt
+    assert "likely ran out of time" in prompt
+    assert "keep to the test scope above" in prompt
+    for phrase in _VERIFY_SCOPE_PHRASES:
+        assert phrase in prompt

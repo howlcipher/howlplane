@@ -1397,7 +1397,9 @@ def execute_assignment(doc: dict[str, Any], role: str, agent: str, model: str, r
                          "command per call (chained commands are refused), and anything else is refused.")
     if any(item.get("stage") == role and item.get("state") == "TIMED_OUT" and item.get("partial_changes") for item in doc["attempts"]):
         instructions += (" An earlier attempt at this role reached its execution budget and left partial changes: "
-                         "inspect and continue them rather than starting over.")
+                         "inspect and continue them rather than starting over. "
+                         "The previous attempt likely ran out of time running tests: keep to the test scope above "
+                         "and do not run the full test suite or start long-running background jobs.")
     if model != "UNKNOWN":
         instructions += f" Use model {model} if the CLI supports selecting it; report actual model identity."
     task = TaskSpec(task_id=doc["id"], repository=str(repo), objective=doc["goal"], constraints=doc["constraints"])
