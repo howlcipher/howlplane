@@ -128,8 +128,30 @@ def _leftover_report(target_repo: str, task_id: str):
     return public, lines
 
 
+def _report_already_closed(exc, as_json: bool) -> None:
+    record = exc.existing
+    if as_json:
+        import json
+        recorded = record.to_dict() if record else {}
+        print(json.dumps({**recorded, "task_id": exc.task_id, "state": exc.state, "already_closed": True}, indent=2))
+        return
+
+    print("=" * 60)
+    print(f"HOWLPLANE — TASK ALREADY CLOSED: {exc.task_id}")
+    print("=" * 60)
+    print(f"State:              {exc.state.upper()}")
+    if record:
+        print(f"Recorded decision:  {record.decision.upper()}")
+        print(f"Timestamp:          {record.timestamp}")
+    else:
+        print("Recorded decision:  none recorded")
+    print("Nothing was changed.")
+    print("=" * 60)
+
+
 def _handle_decision(args: argparse.Namespace, decision: str) -> int:
     import json
+    from howlplane.control_plane.human_boundary import TaskAlreadyClosedError
     from howlplane.control_plane.presentation.errors import OperatorError, OperatorFailure
     targets = [getattr(args, name, None) for name in ("task_id", "work_item", "proposal")]
     if sum(1 for target in targets if target) != 1:
@@ -162,14 +184,18 @@ def _handle_decision(args: argparse.Namespace, decision: str) -> int:
         fn = _cli().HumanLifecycleManager.approve
     else:
         fn = _cli().HumanLifecycleManager.reject
-    record = fn(
-        target_repo=target_repo,
-        task_id=args.task_id,
-        reason=getattr(args, "reason", None),
-        operator_source="cli",
-        ledger=ledger,
-        **kwargs,
-    )
+    try:
+        record = fn(
+            target_repo=target_repo,
+            task_id=args.task_id,
+            reason=getattr(args, "reason", None),
+            operator_source="cli",
+            ledger=ledger,
+            **kwargs,
+        )
+    except TaskAlreadyClosedError as exc:
+        _report_already_closed(exc, getattr(args, "json", False))
+        return 0
     leftover = None
     if decision == "rejected":
         # Only after the rejection is recorded; nothing in here may change the outcome.

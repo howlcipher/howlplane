@@ -94,6 +94,21 @@ class InvalidReceiptError(HumanLifecycleError):
     pass
 
 
+class TaskAlreadyClosedError(HumanLifecycleError):
+    """A failed or cancelled task needs no further rejection."""
+
+    def __init__(
+        self,
+        task_id: str,
+        state: str,
+        existing: Optional["HumanDecisionRecord"] = None,
+    ) -> None:
+        self.task_id = task_id
+        self.state = state
+        self.existing = existing
+        super().__init__(f"Task '{task_id}' is already closed ({state}).")
+
+
 HUMAN_BOUNDARY_TRIGGERS = {
     "production_deployment": "Production deployment or live environment modification",
     "infrastructure_apply": "Infrastructure-as-code apply (e.g. terraform apply, k8s apply)",
@@ -699,15 +714,18 @@ class HumanLifecycleManager:
         task_spec = cls.load_task_spec(run_dir)
 
         existing = cls.load_decision(run_dir)
-        if existing:
-            if existing.decision == decision:
-                if not reason or reason == existing.reason:
-                    return run_dir, task_spec, None, None, None, None
-            else:
-                opp = "APPROVED" if decision == "rejected" else "REJECTED"
-                raise ContradictoryDecisionError(
-                    f"Task '{task_id}' was previously {opp}. Contradictory {decision} rejected (fail-closed)."
-                )
+        if existing and existing.decision != decision:
+            opp = "APPROVED" if decision == "rejected" else "REJECTED"
+            raise ContradictoryDecisionError(
+                f"Task '{task_id}' was previously {opp}. Contradictory {decision} rejected (fail-closed)."
+            )
+
+        # Even an identical retry must report closure after checking for a conflicting approval.
+        if decision == "rejected" and task_spec.current_state in ("failed", "cancelled"):
+            raise TaskAlreadyClosedError(task_id, task_spec.current_state, existing)
+
+        if existing and (not reason or reason == existing.reason):
+            return run_dir, task_spec, None, None, None, None
 
         if decision == "approved" and task_spec.current_state != "awaiting_human":
             if task_spec.current_state == "complete":
@@ -836,6 +854,8 @@ class HumanLifecycleManager:
         """
         Records an explicit human rejection for a task.
         Enforces fail-closed behavior, transitions task to FAILED, and records evidence.
+        A prior approval raises ContradictoryDecisionError. Otherwise, failed or
+        cancelled tasks raise TaskAlreadyClosedError before any writes.
         """
         run_dir, task_spec, current_fp, dp_sha, triggers, changeops_dec_id = cls._prepare_decision(
             target_repo, task_id, "rejected", reason=reason

@@ -22,6 +22,7 @@ import subprocess
 from types import SimpleNamespace
 import pytest
 
+from howlplane.control_plane import human_boundary
 from howlplane.control_plane.evidence_ledger import EvidenceEntry, EvidenceLedger
 from howlplane.control_plane.human_boundary import (
     HumanDecisionRecord,
@@ -560,3 +561,103 @@ def test_reject_json_keeps_existing_output_and_adds_leftover_changes(
         "files_added": added, "files_modified": modified, "files_deleted": deleted,
         "determined": leftover is not None,
     }
+
+
+def _setup_closed_task(tmp_path: Path, state: str, prior_decision: str | None):
+    _init_git_repo(tmp_path)
+    ledger = EvidenceLedger(str(tmp_path / "ledger.jsonl"))
+    task_id = "TASK-CLOSED"
+    run_dir = _create_awaiting_human_task_run(tmp_path, task_id)
+    existing = None
+    if prior_decision == "rejected":
+        existing = HumanLifecycleManager.reject(tmp_path, task_id, reason="Original reason", ledger=ledger)
+    elif prior_decision == "approved":
+        existing = HumanLifecycleManager.approve(tmp_path, task_id, reason="Approved earlier", ledger=ledger)
+
+    spec = TaskSpec.load_from_file(run_dir / "task.yaml")
+    if spec.current_state != state:
+        spec.transition_to(state, f"Task {state}")
+        spec.save_to_file(run_dir / "task.yaml")
+    assert (run_dir / "human_decision.json").exists() == (prior_decision is not None)
+    return run_dir, ledger, existing
+
+
+def _decision_snapshot(run_dir: Path, ledger: EvidenceLedger):
+    """Include absent files, checkpoint updates, and the ledger bytes and entry count."""
+    files = {p.relative_to(run_dir): p.read_bytes() for p in run_dir.rglob("*") if p.is_file()}
+    ledger_bytes = ledger.ledger_file.read_bytes() if ledger.ledger_file.is_file() else None
+    return files, ledger_bytes, len(ledger.get_task_entries(run_dir.name))
+
+
+@pytest.mark.parametrize("state, prior_decision, reason", [
+    ("failed", "rejected", "Different reason"),
+    ("failed", "rejected", "Original reason"),
+    ("failed", "rejected", None),
+    ("failed", None, "New reason"),
+    ("cancelled", None, "New reason"),
+    ("cancelled", "rejected", "Different reason"),
+])
+def test_reject_on_closed_task_is_noop(tmp_path: Path, state, prior_decision, reason):
+    run_dir, ledger, existing = _setup_closed_task(tmp_path, state, prior_decision)
+    before = _decision_snapshot(run_dir, ledger)
+
+    with pytest.raises(human_boundary.HumanLifecycleError) as exc:
+        HumanLifecycleManager.reject(tmp_path, run_dir.name, reason=reason, ledger=ledger)
+
+    assert isinstance(exc.value, human_boundary.TaskAlreadyClosedError)
+    assert exc.value.task_id == run_dir.name
+    assert exc.value.state == state
+    assert exc.value.existing == existing
+    assert _decision_snapshot(run_dir, ledger) == before
+
+
+@pytest.mark.parametrize("state", ["failed", "cancelled"])
+@pytest.mark.parametrize("prior_decision", [None, "rejected"])
+@pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
+def test_cli_reject_on_closed_task_reports_already_closed(tmp_path: Path, capsys, state, prior_decision, as_json):
+    run_dir, ledger, existing = _setup_closed_task(tmp_path, state, prior_decision)
+    before = _decision_snapshot(run_dir, ledger)
+    argv = [
+        "reject",
+        run_dir.name,
+        "--repo",
+        str(tmp_path),
+        "--ledger-file",
+        str(ledger.ledger_file),
+        "--reason",
+        "Different reason",
+    ]
+    if as_json:
+        argv.append("--json")
+
+    assert cmd_reject(build_parser().parse_args(argv)) == 0
+
+    out, err = capsys.readouterr()
+    assert err == ""
+    assert "INTERNAL_ERROR" not in out
+    assert _decision_snapshot(run_dir, ledger) == before
+    if as_json:
+        recorded = existing.to_dict() if existing else {}
+        assert json.loads(out) == {**recorded, "task_id": run_dir.name, "already_closed": True, "state": state}
+    else:
+        assert f"HOWLPLANE — TASK ALREADY CLOSED: {run_dir.name}" in out
+        assert f"State:              {state.upper()}" in out
+        assert "Nothing was changed." in out
+        assert "Terminal state:" not in out
+        assert "working tree" not in out
+        if existing:
+            assert "Recorded decision:  REJECTED" in out
+            assert f"Timestamp:          {existing.timestamp}" in out
+        else:
+            assert "Recorded decision:  none recorded" in out
+
+
+@pytest.mark.parametrize("state", ["failed", "cancelled"])
+def test_reject_on_approved_then_closed_task_still_fails_closed(tmp_path: Path, state):
+    run_dir, ledger, _ = _setup_closed_task(tmp_path, state, "approved")
+    before = _decision_snapshot(run_dir, ledger)
+
+    with pytest.raises(ContradictoryDecisionError, match="previously APPROVED"):
+        HumanLifecycleManager.reject(tmp_path, run_dir.name, reason="Late reject", ledger=ledger)
+
+    assert _decision_snapshot(run_dir, ledger) == before
