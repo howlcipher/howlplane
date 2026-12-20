@@ -97,6 +97,26 @@ off directly, naming that command). A single quoted shell command such as
 `--verify "bash -c 'a && b'"` also works. Factory queue `"verify"` stays a
 single literal argv array.
 
+Before running configured verification (including `--verification-only`
+resume), HowlPlane compares the check commands in `.github/workflows/*.yml` and
+`*.yaml` against the session's verification commands and records any checks
+that look uncovered in `ci_coverage_gaps`, printing one `VERIFY` progress line
+and a `CI checks not covered by verification:` line in the report when gaps
+exist. Checks are known tools (for example `pytest`, `go test`, `make <target>`,
+`slopslint`, `ruff`, `npm test`) and scripts whose file name contains `test`,
+`check`, `lint` or `verify` (and not `install`), whether run through `bash`/`sh`, run directly
+(`./scripts/test.sh`) or run by Python (`python3 tests/browser_test.py`).
+A check counts as covered only when a verify command runs the same words in
+the same order (`make test-fast` does not cover `make test`); a quoted
+`bash -c "a && b"` script is read as the commands it runs, and a script path
+matches with or without a leading `./`. Resuming with new `--verify` flags
+recomputes the gaps. The matching is
+heuristic and advisory only: it never blocks, changes
+session status, or triggers rework. To cover a reported gap, add another
+`--verify` on start; on `resume`, explicit `--verify` flags replace the
+previous list, so repeat any existing commands you want to keep alongside the
+new ones.
+
 The verification command gets 300 seconds by default. A longer required gate,
 such as a full regression suite, needs `--verify-timeout SECONDS` (1 to 3600,
 refused rather than clamped outside that range), on a new session or on
