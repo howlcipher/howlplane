@@ -3,7 +3,7 @@
 ## Summary
 
 - **Task:** HP-OPENCODE-20261218, integrate the preserved OpenCode CLI with HowlPlane and improve provider replaceability
-- **Status:** In progress
+- **Status:** Blocked on owner billing and privacy verification plus the pre-existing HowlFrame TUI runtime
 - **Started:** 2026-12-18
 - **Agent and model:** OpenCode lead, `opencode-go/kimi-k3.1-pro`, harness supplied default effort
 - **Base commit:** `b9ca7a14c14c710437694a5b45ae2b1d0d4d4289`
@@ -145,6 +145,10 @@ Disable `[ai_resources.providers.opencode]` or remove that local configuration b
 - 2026-12-19 15:00 UTC — Round 2 reviews requested further changes. Corrected: dispatch always runs in a fresh empty directory (never the task repository); model-specific region enforcement (`DATA_REGION_NOT_PERMITTED`); session identity checked on event, data, and part with coherent attribution; ordered, validated event sequences with variant validation; no generated-text timeout evidence; generated text cleared on every failure; opt-in auth probe never uses the parent environment; missing binary returns the unlaunched result directly; retry-after stored as integer seconds; resets do not unpark attestation-blocked OpenCode; doctor render shows the opt-in reason; planning-only providers are not counted as workers.
 - 2026-12-19 18:00 UTC — Round 3: Codex requested changes, Claude and Antigravity approved. Corrected the SlopsLint ceiling (python_src 9, python_tests 2) by sharing the pipe-read step and test helpers, text assembly validation against completed text, tool events as permission failures, bounded JSON nesting, fail-closed malformed `data_class`, scratch directories under `XDG_RUNTIME_DIR`, and a configured-pool leak test. Ancestor and `~/.opencode` configuration precedence and probe isolation are documented as known limitations.
 
+- 2026-12-21 03:05 UTC — Final review fixes and duplication consolidation pass `359` focused tests. Hygiene passes at 9 source clones and 2 test clones. Flake8, Bandit, and Gosec report no issues. `go test ./...` passes all packages.
+- 2026-12-21 03:20 UTC — Final `make test-full` reports `3617 passed`, `52 failed`, `1 skipped`, and one pre-existing ChromaDB deprecation warning. All 52 failures are old HowlFrame 0.1.0 TUI and replay incompatibilities in unchanged paths. The earlier hygiene failure was fixed by deduplication, not by raising a ceiling. The Test Impact Assessment is recorded as `ev-6763fbba03ec` and `tia check` passes.
+- 2026-12-21 03:25 UTC — HowlProject candidate `86e8970ca0c79b1f9837453389e5d8cfb32aca3f` has a verified ED25519 signature and is not attached to `main` or published. Another session integrated the adapter as PR #249 `887c20d`; subsequent main commits are preserved.
+
 ## Next Step
 
-Resume the full regression after the unrelated `adapter.test` build exits, then run lint, record the Test Impact Assessment, and deliver the handoff with live owner blockers explicit. The first full run hit its ten minute command ceiling at 21 percent; the retry was deliberately stopped to avoid overlapping the existing build.
+Owner: confirm active OpenCode Go entitlement, disable Use balance, review the selected model's privacy and region terms, and only then enable the exact model and current attestations. Run the explicit synthetic doctor smoke in `devbox`. A separate HowlFrame runtime upgrade decision is required for the 52 TUI failures; it is outside this adapter's scope. No valid live inference or repository edit has occurred.
