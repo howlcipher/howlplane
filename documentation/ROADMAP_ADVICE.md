@@ -2,7 +2,7 @@
 
 `howlplane roadmap` asks HowlProject what to work on next and checks the answer. It reads. It starts no task, writes no file, ledger entry, reservation or queue, and never follows a link or instruction found in the roadmap.
 
-It needs HowlProject 1.3.0 or later. HowlPlane releases up to 0.1.1 do not have the command.
+It needs HowlProject 1.3.0 or later. The command first ships in HowlPlane 0.2.0; releases up to 0.1.1 do not have it.
 
 ## Why it exists
 

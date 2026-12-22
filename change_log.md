@@ -4,56 +4,26 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-22
+
+### Security
+
+- The evidence ledger no longer stores bearer tokens or URL-embedded
+  credentials in plain text: `redact_sensitive_data` now applies its own
+  patterns and then `redact_operator_text`, the shared credential set, and that
+  set now also masks PEM private keys in operator text. Prose that only names a
+  secret is kept. Records already written are not rewritten (decision in
+  `documentation/data_flows.md`).
+- Evidence ledger files and archives the ledger creates are owner-only (0600);
+  an existing file keeps its mode.
+
 ### Added
 
+- Added owner-gated HowlLoop candidate intake and optional finite queue observations (#214).
+- Added opt-in provider and verification timings correlated with finite queue dispatches and orchestration sessions (#218).
 - `howlplane orchestrate` compares configured `--verify` commands against check steps in `.github/workflows/*.yml` and `*.yaml` before configured verification (including `--verification-only` resume), recording uncovered check labels in `ci_coverage_gaps` and printing an advisory `VERIFY` progress line and report summary without blocking or triggering rework.
 - `howlplane roadmap` reads what to work on next from HowlProject 1.3.0 or later, checks it against the published contract at one pinned revision, and reports whether the task may be proposed. It is read-only and grants no authority. See `documentation/ROADMAP_ADVICE.md`.
 - OpenCode 2.6.4 can be explicitly selected for text-only planning through the existing resource pool. The adapter requires an exact Go model, verified operator billing, model privacy, and region attestations, and `public` or `synthetic` task classification. `route --data-class` supports an explicit read-only privacy preview. Standalone invocation uses a minimal environment, temporary higher-precedence provider and tool policies, bounded JSON event parsing, and process-group cancellation. Repository tools, automatic routing, fallback, paid overflow, and unverified live smoke are blocked. Readiness makes no probe for a disabled or unconfigured install, reports stored authentication separately from entitlement, and keeps quota unknown without evidence. The decoder requires a `stop` finish and one session identity, fails closed on malformed events, and keeps provider text out of evidence. Dispatch runs in an empty temporary directory, and attested regions are enforced per model family. See `documentation/OPENCODE.md`.
-
-### Changed
-
-- `howlplane orchestrate --verify` can be repeated on start and resume to verify multiple CI layers; every command is normalized, runs in order with the verification timeout, and must pass.
-- Remediation prompts and the timed-out partial-changes note now keep workers to the verification command or directly affected tests, never the full suite or long background jobs, matching #251.
-- Implementation and rework instructions now tell workers to run only the plan's verification command or the tests their change directly affects, never the full suite or long-running background jobs, and that HowlPlane runs the verification command itself after the worker finishes.
-- `work_next_item` starts from the HowlProject roadmap in repositories that carry a `.howlproject` marker. HowlPlane keeps selecting from its own ledgers until the recorded backlog cutover.
-- On a failed or cancelled task with no prior approval, `howlplane reject` now reports that the task is already closed and exits 0 without changing the task, decision, or ledger (`--json` output carries `already_closed: true` and the task `state`, and omits `leftover_changes`), instead of failing with `INTERNAL_ERROR` or turning a cancelled task into `failed`.
-
-## [0.1.1]
-
-### Changed
-
-- Mark HowlProject canonical planning placement with `.howlproject` (`howlplane`) and check it in the lint workflow. `improvements.md` matches its pinned HowlProject archive and `issues.md` carries a named placement exception. Native readers (`BacklogSource`, Factory discovery, the Board Pending projection) are unchanged and still read both files.
-
-### Fixed
-
-- Factory records the exact orchestration session ID before launch and uses it for finish and interrupted-start recovery.
-
-- `howlplane factory snapshot` named a shallow clone's boundary commit as the snapshot's `tip_sha`, the value Board shows to prove it reads the Git tip (issues.md #43). In a shallow clone of `main` it reported `cafca95`, where the clone's history starts, instead of `6276da3`, the commit that published the snapshot. Where shallow history may hide the real commit, `tip_sha` is now null, and the plain output says the tip is unknown and how to fetch the history.
-- `howlplane resume --json` skipped an implementation attempt record it could not read (issues.md #42). It then named an earlier, failed attempt as the run's execution and reported a run duration that left the unreadable attempt out. Such a record now stays in place as unknown, so those values are null.
-- `howlplane reject` said the leftover changes "could not be listed" when the task's `baseline.json` was not UTF-8; a corrupt baseline now says they "could not be determined" (issues.md #42).
-- A failed `howlplane work` task exited with the provider CLI's own exit code (issues.md #39). A remediator stopped at its time limit made it exit 255, and a provider exiting 2 read as "awaiting a human decision". A failed task now exits 1, and the provider's code stays in the attempt record.
-- `howlplane resume`, `approve` or `cancel` on a task that had ended, or on an unknown task id, reported `INTERNAL_ERROR` ("likely a HowlPlane bug") and saved a traceback (issues.md #40). These refusals are now `INVALID_TASK_STATE`, `TASK_NOT_FOUND` or `DECISION_ALREADY_RECORDED`, with the command that lists the task runs.
-- After a cancelled run or an unreadable reply, the TUI told the operator to run `howlplane status <task>`, which `status` refuses (issues.md #41). It now names `howlplane status --verbose`, and a test parses every command the TUI suggests.
-- `howlplane work` could give Gemini CLI a review, planning or acceptance role, although HowlPlane launches it with no read-only mode (issues.md #38). Gemini now declares that it does not enforce read-only operation, so the pool excludes it from those roles, as it does AGY.
-- `howlplane resume --json` dropped `implementation_timeout_seconds` when the run's `execution_limits.json` was malformed, and raised when the record or the resume document was not a JSON object (issues.md #37). An unreadable record now gives `null`, and an unexpected document passes through untouched. The `--implementation-timeout` tests now also cover the parser's edge cases, refusals under `--execute`, and a timeout stopped at HowlPlane's own deadline.
-- `howlplane work` lost what a reviewer said when every candidate answered unusably, so the failure could not be diagnosed (issues.md #30). Each unusable attempt now keeps a redacted 4000-character excerpt and its length in the review record.
-- Reviewers of a pure Python change got HowlFrame `.howl` rules, because a repository holding any `.howl` file gives every task the HowlFrame skill (issues.md #30). The rules now go only to reviews whose diff changes a `.howl` file.
-- The test suite failed eight unrelated tests when the shell exported a stale `HOWLPLANE_HOME` (issues.md #30). Tests now ignore the operator's control-plane location unless they set one.
-- `howlplane status` and bare `howlplane` said "N available" for every ready AI CLI, including ones the operator had disabled and, under the built-in `local_only` mode, every hosted one (issues.md #35). They now count only the workers routing could choose. Ready CLIs it cannot use are counted separately, with a pointer to `howlplane providers`.
-- `howlplane work` parked a task on unavailable independent review before remediating the findings the available reviewers had raised (issues.md #31, part 2). Now the usual bounded remediation cycles run, and each remediation is reviewed again. The task then parks after verification, with the remediated diff and the findings still open. Independence is still reported as unavailable, and the cycle limit is unchanged.
-- A refused command no longer costs `howlplane work` a finished candidate (issues.md #33). Sometimes an implementation or remediation attempt fails only because commands were refused, yet still leaves a candidate. The refusals are now recorded as evidence: `refused_commands` in the attempt result, and an `implementation_refusals_recorded` or `remediation_refusals_recorded` event. The provider is not charged, and the candidate goes on to review and deterministic verification, which still decide it. An attempt that left nothing fails as before, and no grant changes.
-- The factory SIGTERM test could signal a resumed supervisor during its first tick, and it failed on a slow CI runner (issues.md #36). The supervisor honours a signal only once the tick settles. The test now waits for a tick by the process it signals.
-- `howlplane work` reviewers ran in editing modes (issues.md #27). The agy, Devin and Cursor launchers chose read-only mode only for the literal roles `planning`, `review` and `acceptance`. `work`'s reviewers (`correctness-reviewer`, `test-falsifier` and the rest) therefore launched agy with `--mode accept-edits`, Devin with `accept-edits` and Cursor in editing mode, and Codex gave the test falsifier a writable workspace. Every launcher now uses `is_mutating_role`, so only implementation and remediation can edit. A CLI that cannot enforce read-only operation (agy) is excluded from those roles by the pool (`READ_ONLY_NOT_ENFORCED`). A review attempt that changes the repository is discarded, and failover stops instead of showing the changed tree to another reviewer.
-
-### Changed
-
-- `howlplane work` keeps remediation to the task's acceptance criteria (improvements.md #87, issues.md #23). Reviewers now say which numbered criterion a finding concerns. A medium, low or informational finding placed outside them becomes a follow-up instead of driving another remediation cycle; blocker, high, security and regression findings are still fixed. Follow-ups carry their reason in `follow_ups.yaml`, `follow_ups.md`, the run summary, `work --json` and every decision packet. Review findings gain an optional `criterion` field; an older HowlPlane cannot reload findings that carry it.
-- Backlog grooming (2026-11-29, the final audit of the roadmap loop). No bug in issues.md is Pending. In improvements.md, only rows 70, 72 and 74 remain; they wait on the owner machine and the running supervisor.
-- Backlog: improvements.md #66 is closed as obsolete, because the legacy orchestrator and its MCP dispatch no longer exist. #68 is closed with evidence: cold and warm collection agree, and the count differs between environments only by the optional dependencies installed. `documentation/TESTING.md` notes #66 against its audit row.
-- The HowlFrame CI pin moves to `e8f3349` (howlframe#320 and #321; improvements.md #86). Against #320 the TUI replay tests failed 31 of 32. #320's persistent VM lists reached the `--replay` recorder, which still expected the old list type, so records lost list-literal views and effects; the live terminal path was unaffected. howlframe#321 fixed the recorder, and the suites pass against its merge. The TUI artifact rebuilds to identical bytes, so only the recorded revisions change.
-- Backlog grooming (2026-11-27). Bugs #34 and #26 are marked Done: PRs #210 and #212 had fixed them, and their open follow-ups stay listed. #26's `status` worker-count note is now #35. #18 is closed, because the optional extras skip with a reason and the HowlFrame dogfood suite fails closed by design. The owner's rules for #33 and #31 part 2 are recorded. Improvement #86 checks HowlPlane against HowlFrame #320. Of ten task journals for finished August items, nine are deleted. The #60A record moves to `documentation/journals/`, where its recovery test reads it.
-
-### Added
 
 - The published Factory snapshot carries the admit path's `Pending` rows under `pending` (improvements.md #72). Each row gives only its `item_id`, `source_file`, `task_id`, rank and score, read from the checkout that holds the snapshot, so a remote reader can match a row id across the snapshot, `factory pending` and `--validate` evidence from Git. Titles, statuses and exclusion reasons stay out, at most 40 rows are listed, and a backlog that cannot be read leaves the field null without stopping the publish. The schema stays `howlplane.factory.status/v1`; the field is additive.
 
@@ -67,18 +37,6 @@ All notable changes to this project will be documented in this file.
 - The notice for a route that selects a provider the inventory does not report as usable is back. The TUI-00 reducer had it; the port lost it.
 - `tests/test_tui_logic.py` replays recorded events through the committed TUI with `howlframe run --replay`. It covers confirmation, running-mode commands, progress and failover, outcomes, failure explanations, schema refusal, provider choice, notices, the cancel sequence, stale replies and styles. It needs no grant, terminal or child.
 
-### Changed
-
-- The HowlFrame CI pin moves to `e64256e` (howlframe#318 and #319). `howlplane tui` now refuses, before it starts, a runtime whose interop descriptor lacks a flag it passes.
-
-### Fixed
-
-- An unreadable child reply in the TUI suggested `howlplane status run` and a reconcile for read-only probes. It now names the task for a run or cancel, and `howlplane doctor` with a safe retry for a probe.
-- The TUI launcher's path error no longer points at the removed `--engine python`, and ADR 0010 no longer says such paths need the Python engine.
-- The TUI artifact provenance records `hfbc_format` 2, which is what the artifact header carries.
-
-### Added
-
 - The `howlplane tui` build is HowlFrame too: `scripts/build_tui_app.sh` runs
   `howlframe build` and then `scripts/tui_provenance.howl`, a HowlFrame program
   with read and write grants on two directories only, which records the
@@ -90,18 +48,8 @@ All notable changes to this project will be documented in this file.
   alone, without the Python launcher. Each run of a saved command draws its own
   session id.
 
-### Changed
-
-- `howlplane tui` is now only the pure HowlFrame engine (ADR 0010). The Python
-  host (`tui/app.py`, `backend.py`, `reducer.py`, `terminal.py`), the ADR 0009
-  reducer artifact and `--engine` were removed after both engines passed the
-  same governed-run tests on CI. `scripts/build_tui_reducer.sh` is now
-  `scripts/build_tui_app.sh`. `[tui] step_deadline_seconds` is still accepted
-  and no longer used.
-
-### Added
-
-- `howlplane tui --engine howlframe`: the TUI as a pure HowlFrame
+- `howlplane tui --engine howlframe` (intermediate; later removed in this
+  release — use `howlplane tui`): the TUI as a pure HowlFrame
   `terminal_app` (`integrations/howlframe/tui/tui_app.howl`, ADR 0010). The
   launcher writes a private entry script and an exact grant profile (the
   operator's environment for that entry only, seven `howlplane` argv shapes,
@@ -180,30 +128,6 @@ All notable changes to this project will be documented in this file.
   `implementation_timeout_seconds` by `work --json`, `work --dry-run --json` and
   `resume --json`.
 
-### Fixed
-
-- HowlPlane runs `slopslint` without `BUN_OPTIONS`, which the Bun runtime would
-  otherwise pass to it as flags (`unknown option: --smol`). A shell exporting
-  that variable no longer turns a healthy hygiene gate red (issues.md #19).
-- `howlplane resume --json` now reports the verification, reviews, duration,
-  review cycles and provider execution the run directory recorded, instead of
-  `none` and `[]`; values the records lack are `null` or marked unrecorded, never
-  `0.0` (issues.md #34, HP-SELF-34D). An invalid `howlplane work --task-class` is a
-  `USAGE_ERROR` that lists the allowed values, refused before any pin, repository
-  access or run directory, instead of `INTERNAL_ERROR`.
-- A task whose independent review is unavailable now runs the deterministic
-  verification plan before it parks (issues.md #29, HP-SELF-29C). A pass parks
-  `awaiting_human` as before, with the real verification status, one
-  `verification <step>: <status>` evidence line per step and the reviewers'
-  findings kept in the decision packet. A failure on a required step fails the
-  task with "Independent review was also unavailable." appended. The park reason
-  names the true cause, and no longer carries the "Max remediation cycles
-  exceeded" prefix. The pending escalation is a small frozen dataclass
-  (`PendingEscalation`) shared with the remediation-limit path, whose behaviour
-  and text are unchanged.
-
-### Added
-
 - Added the two missing self hosting regression tests (issues.md #30,
   HP-SELF-30C2). One checks that `cli._package_dir()` returns the directory of
   the howlplane package actually imported. One starts a real subprocess against
@@ -240,7 +164,52 @@ All notable changes to this project will be documented in this file.
   summary now reads the same reviewer verdicts, which removed a duplicated block
   (slopslint `python_src` ceiling 10 to 9).
 
+- An optional `[context_library]` config section points implementation and
+  remediation workers at an operator's private context library. It is off by
+  default, excludes reviewers and the local model, grants no authority, and
+  `howlplane doctor` reports its status. See `documentation/CONTEXT_LIBRARY.md`.
+
+- The evidence ledger rotates. An append that leaves
+  `logs/control_plane/evidence_ledger.jsonl` at or above 64 MiB compresses it into
+  `evidence_ledger.jsonl.<UTC timestamp>.gz` beside it, and the next append starts a
+  new file. No history is dropped: every read (`read_entries`, `list_all_entries`,
+  `get_task_entries`, and so the completion gate, `metrics` and `doctor`) returns
+  the archives oldest first, then the active file. Appends and reads hold a shared
+  `flock` on the ledger's directory and rotation holds it exclusively, so a
+  concurrent writer never loses an entry and a reader never sees a segment move;
+  a crash during rotation is finished by the next one without losing or
+  duplicating an entry. A rotation that fails is logged and never fails the
+  append that triggered it. `EvidenceLedger.rotate()` archives on demand and
+  `rotate_bytes=0` disables rotation; without `flock` (Windows) the ledger does
+  not rotate. Diagnostics name the segment (`line N of <file>`), and `doctor`
+  validates history that lives only in archives.
+
 ### Changed
+
+- Bumped the container base image from `python:3.14-slim` to `python:3.15-slim` (#177).
+
+- `howlplane orchestrate --verify` can be repeated on start and resume to verify multiple CI layers; every command is normalized, runs in order with the verification timeout, and must pass.
+- Remediation prompts and the timed-out partial-changes note now keep workers to the verification command or directly affected tests, never the full suite or long background jobs, matching #251.
+- Implementation and rework instructions now tell workers to run only the plan's verification command or the tests their change directly affects, never the full suite or long-running background jobs, and that HowlPlane runs the verification command itself after the worker finishes.
+- `work_next_item` starts from the HowlProject roadmap in repositories that carry a `.howlproject` marker. HowlPlane keeps selecting from its own ledgers until the recorded backlog cutover.
+- On a failed or cancelled task with no prior approval, `howlplane reject` now reports that the task is already closed and exits 0 without changing the task, decision, or ledger (`--json` output carries `already_closed: true` and the task `state`, and omits `leftover_changes`), instead of failing with `INTERNAL_ERROR` or turning a cancelled task into `failed`.
+
+- Mark HowlProject canonical planning placement with `.howlproject` (`howlplane`) and check it in the lint workflow. `improvements.md` matches its pinned HowlProject archive and `issues.md` carries a named placement exception. Native readers (`BacklogSource`, Factory discovery, the Board Pending projection) are unchanged and still read both files.
+
+- `howlplane work` keeps remediation to the task's acceptance criteria (improvements.md #87, issues.md #23). Reviewers now say which numbered criterion a finding concerns. A medium, low or informational finding placed outside them becomes a follow-up instead of driving another remediation cycle; blocker, high, security and regression findings are still fixed. Follow-ups carry their reason in `follow_ups.yaml`, `follow_ups.md`, the run summary, `work --json` and every decision packet. Review findings gain an optional `criterion` field; an older HowlPlane cannot reload findings that carry it.
+- Backlog grooming (2026-11-29, the final audit of the roadmap loop). No bug in issues.md is Pending. In improvements.md, only rows 70, 72 and 74 remain; they wait on the owner machine and the running supervisor.
+- Backlog: improvements.md #66 is closed as obsolete, because the legacy orchestrator and its MCP dispatch no longer exist. #68 is closed with evidence: cold and warm collection agree, and the count differs between environments only by the optional dependencies installed. `documentation/TESTING.md` notes #66 against its audit row.
+- The HowlFrame CI pin moves to `e8f3349` (howlframe#320 and #321; improvements.md #86). Against #320 the TUI replay tests failed 31 of 32. #320's persistent VM lists reached the `--replay` recorder, which still expected the old list type, so records lost list-literal views and effects; the live terminal path was unaffected. howlframe#321 fixed the recorder, and the suites pass against its merge. The TUI artifact rebuilds to identical bytes, so only the recorded revisions change.
+- Backlog grooming (2026-11-27). Bugs #34 and #26 are marked Done: PRs #210 and #212 had fixed them, and their open follow-ups stay listed. #26's `status` worker-count note is now #35. #18 is closed, because the optional extras skip with a reason and the HowlFrame dogfood suite fails closed by design. The owner's rules for #33 and #31 part 2 are recorded. Improvement #86 checks HowlPlane against HowlFrame #320. Of ten task journals for finished August items, nine are deleted. The #60A record moves to `documentation/journals/`, where its recovery test reads it.
+
+- The HowlFrame CI pin moves to `e64256e` (howlframe#318 and #319). `howlplane tui` now refuses, before it starts, a runtime whose interop descriptor lacks a flag it passes.
+
+- `howlplane tui` is now only the pure HowlFrame engine (ADR 0010). The Python
+  host (`tui/app.py`, `backend.py`, `reducer.py`, `terminal.py`), the ADR 0009
+  reducer artifact and `--engine` were removed after both engines passed the
+  same governed-run tests on CI. `scripts/build_tui_reducer.sh` is now
+  `scripts/build_tui_app.sh`. `[tui] step_deadline_seconds` is still accepted
+  and no longer used.
 
 - The remediation limit no longer sends every low-risk task to the owner
   (issues.md #23). Dogfooding showed the test-falsifier raising a new LOW nit on
@@ -259,7 +228,62 @@ All notable changes to this project will be documented in this file.
     failure does, and the error names the open review findings too. Approval could
     not have overruled the failed gate.
 
+- Global installs now load `AGENTS.global.md`, generated from the marked part of
+  `AGENTS.md`, instead of the full rulebook with its repository-only routing and
+  skills table. `AGENTS.md` stays canonical.
+- `install_global.sh` routes skills, rules, launchers, imports, and the control
+  plane path through `~/.howlplane`, so a changed mount path means re-pointing
+  one link.
+
+- A branch push now runs a fast pre-push check of lint and affected tests, stopping
+  at the first failure, instead of the full suite. Pushes targeting `main` and
+  `HOWLPLANE_PUSH_GATE=full` still run everything, and CI runs the full regression
+  on every pull request. Re-run `scripts/install_pre_push_hook.py` to adopt it.
+
 ### Fixed
+
+- Factory records the exact orchestration session ID before launch and uses it for finish and interrupted-start recovery.
+
+- `howlplane factory snapshot` named a shallow clone's boundary commit as the snapshot's `tip_sha`, the value Board shows to prove it reads the Git tip (issues.md #43). In a shallow clone of `main` it reported `cafca95`, where the clone's history starts, instead of `6276da3`, the commit that published the snapshot. Where shallow history may hide the real commit, `tip_sha` is now null, and the plain output says the tip is unknown and how to fetch the history.
+- `howlplane resume --json` skipped an implementation attempt record it could not read (issues.md #42). It then named an earlier, failed attempt as the run's execution and reported a run duration that left the unreadable attempt out. Such a record now stays in place as unknown, so those values are null.
+- `howlplane reject` said the leftover changes "could not be listed" when the task's `baseline.json` was not UTF-8; a corrupt baseline now says they "could not be determined" (issues.md #42).
+- A failed `howlplane work` task exited with the provider CLI's own exit code (issues.md #39). A remediator stopped at its time limit made it exit 255, and a provider exiting 2 read as "awaiting a human decision". A failed task now exits 1, and the provider's code stays in the attempt record.
+- `howlplane resume`, `approve` or `cancel` on a task that had ended, or on an unknown task id, reported `INTERNAL_ERROR` ("likely a HowlPlane bug") and saved a traceback (issues.md #40). These refusals are now `INVALID_TASK_STATE`, `TASK_NOT_FOUND` or `DECISION_ALREADY_RECORDED`, with the command that lists the task runs.
+- After a cancelled run or an unreadable reply, the TUI told the operator to run `howlplane status <task>`, which `status` refuses (issues.md #41). It now names `howlplane status --verbose`, and a test parses every command the TUI suggests.
+- `howlplane work` could give Gemini CLI a review, planning or acceptance role, although HowlPlane launches it with no read-only mode (issues.md #38). Gemini now declares that it does not enforce read-only operation, so the pool excludes it from those roles, as it does AGY.
+- `howlplane resume --json` dropped `implementation_timeout_seconds` when the run's `execution_limits.json` was malformed, and raised when the record or the resume document was not a JSON object (issues.md #37). An unreadable record now gives `null`, and an unexpected document passes through untouched. The `--implementation-timeout` tests now also cover the parser's edge cases, refusals under `--execute`, and a timeout stopped at HowlPlane's own deadline.
+- `howlplane work` lost what a reviewer said when every candidate answered unusably, so the failure could not be diagnosed (issues.md #30). Each unusable attempt now keeps a redacted 4000-character excerpt and its length in the review record.
+- Reviewers of a pure Python change got HowlFrame `.howl` rules, because a repository holding any `.howl` file gives every task the HowlFrame skill (issues.md #30). The rules now go only to reviews whose diff changes a `.howl` file.
+- The test suite failed eight unrelated tests when the shell exported a stale `HOWLPLANE_HOME` (issues.md #30). Tests now ignore the operator's control-plane location unless they set one.
+- `howlplane status` and bare `howlplane` said "N available" for every ready AI CLI, including ones the operator had disabled and, under the built-in `local_only` mode, every hosted one (issues.md #35). They now count only the workers routing could choose. Ready CLIs it cannot use are counted separately, with a pointer to `howlplane providers`.
+- `howlplane work` parked a task on unavailable independent review before remediating the findings the available reviewers had raised (issues.md #31, part 2). Now the usual bounded remediation cycles run, and each remediation is reviewed again. The task then parks after verification, with the remediated diff and the findings still open. Independence is still reported as unavailable, and the cycle limit is unchanged.
+- A refused command no longer costs `howlplane work` a finished candidate (issues.md #33). Sometimes an implementation or remediation attempt fails only because commands were refused, yet still leaves a candidate. The refusals are now recorded as evidence: `refused_commands` in the attempt result, and an `implementation_refusals_recorded` or `remediation_refusals_recorded` event. The provider is not charged, and the candidate goes on to review and deterministic verification, which still decide it. An attempt that left nothing fails as before, and no grant changes.
+- The factory SIGTERM test could signal a resumed supervisor during its first tick, and it failed on a slow CI runner (issues.md #36). The supervisor honours a signal only once the tick settles. The test now waits for a tick by the process it signals.
+- `howlplane work` reviewers ran in editing modes (issues.md #27). The agy, Devin and Cursor launchers chose read-only mode only for the literal roles `planning`, `review` and `acceptance`. `work`'s reviewers (`correctness-reviewer`, `test-falsifier` and the rest) therefore launched agy with `--mode accept-edits`, Devin with `accept-edits` and Cursor in editing mode, and Codex gave the test falsifier a writable workspace. Every launcher now uses `is_mutating_role`, so only implementation and remediation can edit. A CLI that cannot enforce read-only operation (agy) is excluded from those roles by the pool (`READ_ONLY_NOT_ENFORCED`). A review attempt that changes the repository is discarded, and failover stops instead of showing the changed tree to another reviewer.
+
+- An unreadable child reply in the TUI suggested `howlplane status run` and a reconcile for read-only probes. It now names the task for a run or cancel, and `howlplane doctor` with a safe retry for a probe.
+- The TUI launcher's path error no longer points at the removed `--engine python`, and ADR 0010 no longer says such paths need the Python engine.
+- The TUI artifact provenance records `hfbc_format` 2, which is what the artifact header carries.
+
+- HowlPlane runs `slopslint` without `BUN_OPTIONS`, which the Bun runtime would
+  otherwise pass to it as flags (`unknown option: --smol`). A shell exporting
+  that variable no longer turns a healthy hygiene gate red (issues.md #19).
+- `howlplane resume --json` now reports the verification, reviews, duration,
+  review cycles and provider execution the run directory recorded, instead of
+  `none` and `[]`; values the records lack are `null` or marked unrecorded, never
+  `0.0` (issues.md #34, HP-SELF-34D). An invalid `howlplane work --task-class` is a
+  `USAGE_ERROR` that lists the allowed values, refused before any pin, repository
+  access or run directory, instead of `INTERNAL_ERROR`.
+- A task whose independent review is unavailable now runs the deterministic
+  verification plan before it parks (issues.md #29, HP-SELF-29C). A pass parks
+  `awaiting_human` as before, with the real verification status, one
+  `verification <step>: <status>` evidence line per step and the reviewers'
+  findings kept in the decision packet. A failure on a required step fails the
+  task with "Independent review was also unavailable." appended. The park reason
+  names the true cause, and no longer carries the "Max remediation cycles
+  exceeded" prefix. The pending escalation is a small frozen dataclass
+  (`PendingEscalation`) shared with the remediation-limit path, whose behaviour
+  and text are unchanged.
 
 - Claude now receives the operator's `[ai_resources.providers.claude_code.execution_profile]`
   grants and denials (issues.md #32). The shared backend was built without them,
@@ -337,26 +361,28 @@ All notable changes to this project will be documented in this file.
   autouse fixture points it at a temporary file, and a session guard refuses any
   save outside the temporary directory.
 
+- The test suite no longer writes into real evidence ledgers. Orchestrators built
+  without `control_plane_root` recorded into this checkout's ledger, and commands
+  run without `--ledger-file` recorded into the operator's configured HowlPlane
+  through `~/.config/howlplane/config.toml`: over 300 fixture records per full
+  run, fake approvals and rejections included. The operator ledger had reached
+  422 MB, 99% of it fixtures. `tests/conftest.py` now refuses evidence appends
+  outside the temporary directory and names the test, and the leaking tests use
+  temporary ledgers or a private install (`tests/_control_plane_home.py`).
+
+- `HumanLifecycleManager.resume` records into the ledger it was given. The
+  orchestrators it builds to run a skipped verification or to continue the task
+  wrote to their own default ledger instead (for an installed wheel, a `logs/`
+  directory inside the virtual environment), so `verification_started`,
+  `verification_completed` and the continued run's evidence landed apart from
+  the approval and the TIA the completion gate reads. Repository fingerprints
+  also leave rotated ledger segments out (`is_ledger_file`), so a ledger kept
+  inside a repository never reads as drift.
+
+## [0.1.1]
+
 - Generated HTTP products use explicit child filesystem inheritance and database authority only for CRUD. Runners bound filesystem access to reads in static/ and data/ and writes in data/; this preserves portability without embedding build-machine paths. Existing real acceptance tests and a new actual-VM out-of-scope read denial verify the migration.
-### Changed
-
-- Global installs now load `AGENTS.global.md`, generated from the marked part of
-  `AGENTS.md`, instead of the full rulebook with its repository-only routing and
-  skills table. `AGENTS.md` stays canonical.
-- `install_global.sh` routes skills, rules, launchers, imports, and the control
-  plane path through `~/.howlplane`, so a changed mount path means re-pointing
-  one link.
-
 ### Security
-
-- The evidence ledger no longer stores bearer tokens or URL-embedded
-  credentials in plain text: `redact_sensitive_data` now applies its own
-  patterns and then `redact_operator_text`, the shared credential set, and that
-  set now also masks PEM private keys in operator text. Prose that only names a
-  secret is kept. Records already written are not rewritten (decision in
-  `documentation/data_flows.md`).
-- Evidence ledger files and archives the ledger creates are owner-only (0600);
-  an existing file keeps its mode.
 
 - HowlPlane no longer signs the HowlChangeOps approval it waits for (issues.md #20).
   `howlplane approve` relays the owner's decision to `howlchangeops approve
@@ -364,13 +390,6 @@ All notable changes to this project will be documented in this file.
   `--owner-confirmed`; otherwise it tells the owner to run `howlchangeops approve`.
   Bounded execution never calls `approve`: without an approval it stops with the
   exact commands to run and the task stays resumable.
-
-### Added
-
-- An optional `[context_library]` config section points implementation and
-  remediation workers at an operator's private context library. It is off by
-  default, excludes reviewers and the local model, grants no authority, and
-  `howlplane doctor` reports its status. See `documentation/CONTEXT_LIBRARY.md`.
 
 ### Changed
 
@@ -417,32 +436,7 @@ All notable changes to this project will be documented in this file.
   its pinned commit. `documentation/CLI_COMPOSITION.md` no longer recommends the
   `howl plane` command tree Howl removed.
 
-### Changed
-
-- A branch push now runs a fast pre-push check of lint and affected tests, stopping
-  at the first failure, instead of the full suite. Pushes targeting `main` and
-  `HOWLPLANE_PUSH_GATE=full` still run everything, and CI runs the full regression
-  on every pull request. Re-run `scripts/install_pre_push_hook.py` to adopt it.
-
 ### Fixed
-
-- The test suite no longer writes into real evidence ledgers. Orchestrators built
-  without `control_plane_root` recorded into this checkout's ledger, and commands
-  run without `--ledger-file` recorded into the operator's configured HowlPlane
-  through `~/.config/howlplane/config.toml`: over 300 fixture records per full
-  run, fake approvals and rejections included. The operator ledger had reached
-  422 MB, 99% of it fixtures. `tests/conftest.py` now refuses evidence appends
-  outside the temporary directory and names the test, and the leaking tests use
-  temporary ledgers or a private install (`tests/_control_plane_home.py`).
-
-- `HumanLifecycleManager.resume` records into the ledger it was given. The
-  orchestrators it builds to run a skipped verification or to continue the task
-  wrote to their own default ledger instead (for an installed wheel, a `logs/`
-  directory inside the virtual environment), so `verification_started`,
-  `verification_completed` and the continued run's evidence landed apart from
-  the approval and the TIA the completion gate reads. Repository fingerprints
-  also leave rotated ledger segments out (`is_ledger_file`), so a ledger kept
-  inside a repository never reads as drift.
 
 - `howlplane write` fixes from its first runs against a real local model: a local
   model named only in `HOWLWRITER_LOCAL_MODEL` is now recorded in the run and the
@@ -470,21 +464,6 @@ All notable changes to this project will be documented in this file.
   from recovery routing.
 
 ### Added
-
-- The evidence ledger rotates. An append that leaves
-  `logs/control_plane/evidence_ledger.jsonl` at or above 64 MiB compresses it into
-  `evidence_ledger.jsonl.<UTC timestamp>.gz` beside it, and the next append starts a
-  new file. No history is dropped: every read (`read_entries`, `list_all_entries`,
-  `get_task_entries`, and so the completion gate, `metrics` and `doctor`) returns
-  the archives oldest first, then the active file. Appends and reads hold a shared
-  `flock` on the ledger's directory and rotation holds it exclusively, so a
-  concurrent writer never loses an entry and a reader never sees a segment move;
-  a crash during rotation is finished by the next one without losing or
-  duplicating an entry. A rotation that fails is logged and never fails the
-  append that triggered it. `EvidenceLedger.rotate()` archives on demand and
-  `rotate_bytes=0` disables rotation; without `flock` (Windows) the ledger does
-  not rotate. Diagnostics name the segment (`line N of <file>`), and `doctor`
-  validates history that lives only in archives.
 
 - `howlplane write {run,resume,status}` (`write_pipeline.py`, schemas `howlplane.write_run/v1` and `howlplane.write_audit/v1`) hands a writing prompt to the `howlwriter` CLI as a governed, resumable run: compose, `project draft`, or humanize, chosen from the inputs, then HowlWriter's deterministic `lint` check and an audit. HowlWriter's exit codes are kept (3 not ready, 4 awaiting the owner, 2 needs input) and `write resume` retries the blocked stage. Plane never relays `--owner-confirmed` or `--allow-remote`, passes the prompt so it cannot become an option, runs HowlWriter with stdin closed and without inherited model choices, and refuses `--provider claude` inside a Claude Code session unless `--allow-nested`. Authorized by the §1.1.2 carve-out in `documentation/CONTROL_PLANE.md` (ADR 0008).
 
@@ -1530,6 +1509,3 @@ Recorded repository and release discovery, a bounded standalone log-CLI mission,
 Added a standard-library runner for existing deterministic component suites, bounded process-group cleanup and source-freshness receipts. Twenty regression tests cover failure, timeout, stale evidence and source-output collision protections. Independent review reproduced two false-success defects before their correction. Added real Factory worker/recovery evidence, a portable independently tested standalone log application, actual Frame/Board/installer boundary results and an explicitly partial mission assessment. Native independent provider review, protected authority deployment, Board atomic finalization and the strict warning-free completion gate remain unresolved. No production authority or release was enabled.
 
 The final six-group deterministic component matrix passed with unchanged source fingerprints. ChangeOps used a mode-0700 runtime home because this host's ordinary `/home` ancestry is rejected by its protected-ledger guard. GitHub PR #187's first lint attempt failed while downloading/verifying an upstream Go module checksum (sum.golang.org HTTP/2 stream error); the retry passed, as did all other checks on implementation/evidence commit `2e892ab`. Its full regression still reports one external ChromaDB deprecation warning, so no warning-free completion or merge is claimed.
-
-- Added owner-gated HowlLoop candidate intake and optional finite queue observations.
-- Added opt-in provider and verification timings correlated with finite queue dispatches and orchestration sessions.
