@@ -1,7 +1,10 @@
 """Repeatable --verify covers multiple CI layers in order."""
 
+import os
 import subprocess
 import sys
+import threading
+import time
 
 import pytest
 
@@ -197,17 +200,30 @@ def _commit_workflow(repo, run_script):
     subprocess.run(["git", "-C", str(repo), "commit", "-qm", "add ci"], check=True)
 
 
+def _implement_readme(doc, role, agent, model, cwd):
+    if role == "implementation":
+        (cwd / "README").write_text("updated\n")
+    return accepted(agent, role)
+
+
+def _persisted_acceptance_handoff(repo, **extra):
+    doc = module.setup(arguments(repo, orchestrator="codex", policy="PLAN + EXECUTE", **only("codex")), repo)
+    doc.update({
+        "stage": "acceptance",
+        "status": "HANDOFF REQUIRED",
+        "implementer": "codex",
+        "attempts": [{"stage": "implementation", "state": "SUCCEEDED", "agent": "codex", "model": "m1"}],
+        **extra,
+    })
+    persist(doc)
+    return doc
+
+
 def test_advisory_ci_coverage_gap_warns_and_completes(tmp_path, monkeypatch, capsys):
     repo = repository(tmp_path)
     install_all(tmp_path, monkeypatch, models=("m1",))
     _commit_workflow(repo, "make test-fast")
-
-    def execute(doc, role, agent, model, cwd):
-        if role == "implementation":
-            (cwd / "README").write_text("updated\n")
-        return accepted(agent, role)
-
-    monkeypatch.setattr(module, "execute_assignment", execute)
+    monkeypatch.setattr(module, "execute_assignment", _implement_readme)
     args = arguments(
         repo, input="Update README", orchestrator="codex", policy="PLAN + EXECUTE",
         verify=[["sh -c 'test -f README'"]], **only("codex"),
@@ -260,15 +276,7 @@ def test_verification_only_resume_refreshes_ci_coverage_gaps(
     repo = repository(tmp_path)
     install_all(tmp_path, monkeypatch, models=("m1",))
     _commit_workflow(repo, "make test-fast")
-    doc = module.setup(arguments(repo, orchestrator="codex", policy="PLAN + EXECUTE", **only("codex")), repo)
-    doc.update({
-        "stage": "acceptance",
-        "status": "HANDOFF REQUIRED",
-        "implementer": "codex",
-        "attempts": [{"stage": "implementation", "state": "SUCCEEDED", "agent": "codex", "model": "m1"}],
-        "ci_coverage_gaps": list(prior_gaps),
-    })
-    persist(doc)
+    _persisted_acceptance_handoff(repo, ci_coverage_gaps=list(prior_gaps))
     monkeypatch.setattr(module, "execute_assignment", lambda d, role, agent, model, cwd: accepted(agent, role))
 
     args = arguments(
@@ -318,3 +326,227 @@ def test_every_verification_run_refreshes_the_gaps(tmp_path):
     doc = {"id": "pre", "verify_commands": [[sys.executable, "-c", "pass"]], "ci_coverage_gaps": ["stale"]}
     module.run_verification(doc, tmp_path, record_tests=False)  # a pre-check path that skips the main hook
     assert doc["ci_coverage_gaps"] == ["make lint"]
+
+
+class _FakeClock:
+    def __init__(self, initial: float = 1000.0) -> None:
+        self.now = initial
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> float:
+        self.now += seconds
+        return self.now
+
+
+def _other_live_pid() -> int:
+    ppid = os.getppid()
+    return ppid if ppid > 0 and ppid != os.getpid() else 1
+
+
+def _wait_for_renewal(path, target: float, timeout: float = 2.0) -> dict:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        disk = module.safe_load_json(path)
+        if isinstance(disk, dict) and disk["lease"]["renewed_at"] >= target:
+            return disk
+        time.sleep(0.005)
+    raise AssertionError(f"Lease renewed_at did not reach {target} within {timeout}s")
+
+
+def _find_heartbeat_thread(doc) -> threading.Thread:
+    name = f"howl-lease-{doc['id'][:8]}"
+    matches = [thread for thread in threading.enumerate() if thread.name == name]
+    assert len(matches) == 1
+    assert matches[0].daemon is True
+    return matches[0]
+
+
+def _persisted_verify_session(tmp_path, monkeypatch, commands, clock):
+    repo = repository(tmp_path)
+    install_all(tmp_path, monkeypatch, models=("m1",))
+    doc = module.setup(
+        arguments(repo, orchestrator="codex", policy="PLAN + EXECUTE", verify=commands, **only("codex")),
+        repo,
+    )
+    doc.update({"status": "IMPLEMENTATION", "stage": "implementation"})
+    path = persist(doc)
+    doc["lease"].update({"pid": _other_live_pid(), "renewed_at": clock()})
+    _write_disk_lease(path, token=doc["lease"]["token"], renewed_at=clock())
+    return repo, doc, path, doc["lease"]["token"]
+
+
+def _run_stubbed_verification(tmp_path, monkeypatch, commands, on_cmd, *, patch_time: bool = False):
+    clock = _FakeClock(1000.0)
+    repo, doc, path, token = _persisted_verify_session(tmp_path, monkeypatch, commands, clock)
+    if patch_time:
+        monkeypatch.setattr(module.time, "time", clock)
+    real_run = subprocess.run
+
+    def stub_run(cmd, *args, **kwargs):
+        if cmd and cmd[0] == "git":
+            return real_run(cmd, *args, **kwargs)
+        return on_cmd(cmd, kwargs, repo, doc, path, clock)
+
+    monkeypatch.setattr(module.subprocess, "run", stub_run)
+    record = module.run_verification(
+        doc, repo, lease_path=path, lease_token=token, lease_renew_interval=0.01,
+        clock=None if patch_time else clock,
+    )
+    return record, doc, path, token, clock
+
+
+def test_single_long_verification_keeps_lease_live_and_rejects_resume(tmp_path, monkeypatch):
+    assert module.LEASE_TTL_SECONDS == 330
+    assert module.LEASE_RENEW_INTERVAL_SECONDS == 60.0
+
+    def on_cmd(cmd, kwargs, repo, doc, path, clock):
+        for step in (1100.0, 1200.0, 1300.0, 1400.0):
+            clock.now = step
+            _wait_for_renewal(path, step)
+        assert module.live_lease(module.safe_load_json(path)) is True
+        with pytest.raises(module.OrchestrateRequestError, match="live coordinator lease"):
+            module.command(arguments(repo, input="resume"))
+        return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+
+    record, doc, _, _, _ = _run_stubbed_verification(
+        tmp_path, monkeypatch, [["verify-long"]], on_cmd, patch_time=True,
+    )
+    assert record["exit_code"] == 0
+    assert doc["lease"]["renewed_at"] >= 1400.0
+
+
+def test_sequential_verifications_spanning_ttl_stay_renewed(tmp_path, monkeypatch):
+    commands = [[f"step-{index}"] for index in range(1, 5)]
+    ran = []
+
+    def on_cmd(cmd, kwargs, repo, doc, path, clock):
+        ran.append(cmd[0])
+        _wait_for_renewal(path, clock.advance(100.0))
+        if len(ran) == len(commands):
+            assert clock() >= 1000.0 + module.LEASE_TTL_SECONDS
+            assert module.live_lease(module.safe_load_json(path)) is True
+        return subprocess.CompletedProcess(cmd, 0, f"{cmd[0]} ok\n", "")
+
+    last, doc, _, _, _ = _run_stubbed_verification(tmp_path, monkeypatch, commands, on_cmd, patch_time=True)
+    assert ran == ["step-1", "step-2", "step-3", "step-4"]
+    assert last["exit_code"] == 0
+    assert [item["command"] for item in doc["tests"]] == commands
+    assert all(item["exit_code"] == 0 for item in doc["tests"])
+    assert doc["lease"]["renewed_at"] >= 1400.0
+
+
+def _write_disk_lease(path, *, token: str, renewed_at: float) -> None:
+    with module.locked(path.parent):
+        disk = module.safe_load_json(path)
+        disk["lease"] = {"token": token, "pid": _other_live_pid(), "renewed_at": renewed_at}
+        module.secure_write(path, disk)
+
+
+def _assert_heartbeat_stopped(thread: threading.Thread, path, clock: _FakeClock, min_renewed: float) -> float:
+    assert thread.is_alive() is False
+    settled = module.safe_load_json(path)["lease"]["renewed_at"]
+    assert settled >= min_renewed
+    clock.advance(500.0)
+    time.sleep(0.04)
+    assert module.safe_load_json(path)["lease"]["renewed_at"] == settled
+    return settled
+
+
+@pytest.mark.parametrize("outcome, expected_exit", [
+    ("success", 0),
+    ("failure", 1),
+    ("timeout", 124),
+])
+def test_lease_heartbeat_stops_cleanly_on_verification_outcome(tmp_path, monkeypatch, outcome, expected_exit):
+    captured = {}
+
+    def on_cmd(cmd, kwargs, repo, doc, path, clock):
+        captured["thread"] = _find_heartbeat_thread(doc)
+        assert captured["thread"].is_alive() is True
+        _wait_for_renewal(path, clock.advance(100.0))
+        if outcome == "timeout":
+            raise subprocess.TimeoutExpired(cmd, timeout=kwargs["timeout"], output="partial", stderr="")
+        return subprocess.CompletedProcess(cmd, expected_exit, "out\n", "" if expected_exit == 0 else "err\n")
+
+    record, _, path, _, clock = _run_stubbed_verification(tmp_path, monkeypatch, [["check"]], on_cmd)
+    assert record["exit_code"] == expected_exit
+    _assert_heartbeat_stopped(captured["thread"], path, clock, 1100.0)
+
+
+def test_lease_heartbeat_stops_cleanly_on_exception_and_validates_interval(tmp_path, monkeypatch):
+    clock = _FakeClock(1000.0)
+    _, doc, path, token = _persisted_verify_session(tmp_path, monkeypatch, [["check"]], clock)
+    captured = {}
+    with pytest.raises(RuntimeError, match="boom"):
+        with module.lease_heartbeat(doc, path, token, interval=0.01, clock=clock) as thread:
+            captured["thread"] = thread
+            assert thread.daemon is True and thread.is_alive() is True
+            _wait_for_renewal(path, clock.advance(100.0))
+            raise RuntimeError("boom")
+
+    assert _assert_heartbeat_stopped(captured["thread"], path, clock, 1100.0) == 1100.0
+    assert doc["lease"]["renewed_at"] == 1100.0
+    with pytest.raises(ValueError, match="positive"):
+        with module.lease_heartbeat(doc, path, token, interval=0.0, clock=clock):
+            pass
+
+
+def test_lease_heartbeat_never_overwrites_changed_token(tmp_path, monkeypatch):
+    def on_cmd(cmd, kwargs, repo, doc, path, clock):
+        thread = _find_heartbeat_thread(doc)
+        _wait_for_renewal(path, clock.advance(100.0))
+        _write_disk_lease(path, token="takeover-token", renewed_at=1500.0)
+        clock.now = 1600.0
+        thread.join(timeout=2.0)
+        assert thread.is_alive() is False
+        return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+
+    record, doc, path, token, clock = _run_stubbed_verification(tmp_path, monkeypatch, [["check"]], on_cmd)
+    assert record["exit_code"] == 0
+    on_disk = module.safe_load_json(path)
+    assert on_disk["lease"]["token"] == "takeover-token"
+    assert on_disk["lease"]["renewed_at"] == 1500.0
+    assert doc["lease"]["token"] == token
+    assert doc["lease"]["renewed_at"] < 1500.0
+
+    # Even if in-memory doc["lease"]["token"] changes while disk still holds the old token, exit will not clobber it.
+    _write_disk_lease(path, token=token, renewed_at=1000.0)
+    clock.now = 1200.0
+    with module.lease_heartbeat(doc, path, token, interval=0.01, clock=clock):
+        _wait_for_renewal(path, 1200.0)
+        doc["lease"] = {"token": "in-memory-other", "pid": _other_live_pid(), "renewed_at": 900.0}
+    assert doc["lease"] == {"token": "in-memory-other", "pid": _other_live_pid(), "renewed_at": 900.0}
+
+
+def test_run_wires_lease_path_and_token_to_run_verification(tmp_path, monkeypatch):
+    repo = repository(tmp_path)
+    install_all(tmp_path, monkeypatch, models=("m1",))
+    seen = []
+    real_run_verification = module.run_verification
+
+    def spy_run_verification(doc, cwd, **kwargs):
+        seen.append((doc["id"], kwargs.get("lease_path"), kwargs.get("lease_token")))
+        return real_run_verification(doc, cwd, **kwargs)
+
+    monkeypatch.setattr(module, "run_verification", spy_run_verification)
+    monkeypatch.setattr(module, "execute_assignment", _implement_readme)
+    verify_cmd = [sys.executable, "-c", "pass"]
+    assert module.command(arguments(
+        repo, input="Standard run", orchestrator="codex", policy="PLAN + EXECUTE",
+        verify=[verify_cmd], **only("codex"),
+    )) == 0
+    first_id, first_path, first_token = seen[-1]
+    assert len(seen) == 1
+    assert first_path == module.path_for(module.state_root(), first_id) and first_token
+
+    resumed = _persisted_acceptance_handoff(repo)
+    assert module.command(arguments(
+        repo, input="resume", verification_only=True, orchestrator="codex",
+        verify=[verify_cmd], **only("codex"),
+    )) == 0
+    second_id, second_path, second_token = seen[-1]
+    assert len(seen) == 2 and second_id == resumed["id"]
+    assert second_path == module.path_for(module.state_root(), second_id)
+    assert second_token and second_token != resumed["lease"]["token"]

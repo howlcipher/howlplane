@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Sequence, TextIO
 
@@ -184,6 +184,8 @@ VERDICT_EXCERPT_CHARS = 4000
 TEST_OUTPUT_CHARS = 3000
 VERIFY_TIMEOUT_SECONDS = 300
 MAX_VERIFY_TIMEOUT_SECONDS = 3600
+LEASE_TTL_SECONDS = 330
+LEASE_RENEW_INTERVAL_SECONDS = 60.0
 _FAILURE_LINE = re.compile(r"^\s*not ok\b|\bFAIL(?:ED|URE|S)?\b|\b\w*(?:Error|Exception)\b|\bTraceback\b|\bpanic(?:ked)?\b"
                            r"|\berror\b|\bfailed\b", re.IGNORECASE)
 # The plan is the Howl workflow's design decision; implementers follow it and reviewers judge against it (DOG-025).
@@ -617,7 +619,7 @@ def commands_text(commands: Sequence[Sequence[str]], *, backticks: bool = False,
 def live_lease(doc: dict[str, Any]) -> bool:
     """True while another process still holds this session's coordinator lease."""
     lease = doc.get("lease") or {}
-    if time.time() - lease.get("renewed_at", 0) >= 330 or lease.get("pid", 0) == os.getpid():
+    if time.time() - lease.get("renewed_at", 0) >= LEASE_TTL_SECONDS or lease.get("pid", 0) == os.getpid():
         return False
     try:
         os.kill(lease["pid"], 0)
@@ -626,6 +628,75 @@ def live_lease(doc: dict[str, Any]) -> bool:
     except PermissionError:
         return True
     return True
+
+
+@contextmanager
+def lease_heartbeat(
+    doc: dict[str, Any],
+    path: Path,
+    token: str,
+    *,
+    interval: float | None = None,
+    clock: Callable[[], float] | None = None,
+):
+    """Periodically renew ONLY lease.renewed_at on disk while verification runs.
+
+    Loads and saves the persisted manifest under locked(path.parent) so
+    in-memory doc mutations (such as appending to doc['tests']) never race with
+    disk writes and a superseded lease token is never overwritten.
+    """
+    wait_interval = LEASE_RENEW_INTERVAL_SECONDS if interval is None else float(interval)
+    if wait_interval <= 0:
+        raise ValueError("Lease heartbeat interval must be positive")
+    read_clock = clock if clock is not None else (lambda: time.time())
+    lease_path = Path(path)
+    stop = threading.Event()
+    last_renewed: float | None = None
+    token_lost = False
+
+    def renew_once() -> bool:
+        nonlocal last_renewed, token_lost
+        try:
+            with locked(lease_path.parent):
+                if stop.is_set():
+                    return False
+                current = safe_load_json(lease_path) if lease_path.exists() else None
+                if not isinstance(current, dict):
+                    token_lost = True
+                    return False
+                current_lease = current.get("lease")
+                if not isinstance(current_lease, dict) or current_lease.get("token") != token:
+                    token_lost = True
+                    return False
+                renewed_at = read_clock()
+                current_lease["renewed_at"] = renewed_at
+                save(lease_path, current, token)
+                last_renewed = renewed_at
+                return True
+        except ValueError:
+            token_lost = True
+            return False
+        except OSError:
+            return True
+
+    def loop() -> None:
+        while not stop.wait(wait_interval):
+            if not renew_once():
+                return
+
+    session_tag = str(doc.get("id", "session"))[:8]
+    thread = threading.Thread(target=loop, name=f"howl-lease-{session_tag}", daemon=True)
+    thread.start()
+    try:
+        yield thread
+    finally:
+        stop.set()
+        if thread is not threading.current_thread():
+            thread.join(timeout=5.0)
+        if last_renewed is not None and not token_lost:
+            doc_lease = doc.get("lease")
+            if isinstance(doc_lease, dict) and doc_lease.get("token") == token:
+                doc_lease["renewed_at"] = last_renewed
 
 
 def supersede(root: Path, session_id: str, reason: str, replaced_by: str) -> dict[str, Any]:
@@ -1573,7 +1644,16 @@ def test_output_excerpt(text: str, limit: int = TEST_OUTPUT_CHARS) -> str:
     return "\n[...]\n".join(parts) + "\n[... output trimmed by HowlPlane; tail follows ...]\n" + tail
 
 
-def run_verification(doc: dict[str, Any], repo: Path, *, record_tests: bool = True) -> dict[str, Any]:
+def run_verification(
+    doc: dict[str, Any],
+    repo: Path,
+    *,
+    record_tests: bool = True,
+    lease_path: Path | None = None,
+    lease_token: str | None = None,
+    lease_renew_interval: float | None = None,
+    clock: Callable[[], float] | None = None,
+) -> dict[str, Any]:
     """Run the session's verification commands in order, recording each in doc['tests'].
 
     Stops at the first non-zero exit and returns that failing record, or the
@@ -1581,6 +1661,8 @@ def run_verification(doc: dict[str, Any], repo: Path, *, record_tests: bool = Tr
     is a verification result, not a crash: the record says so in place of the
     runner's output. `record_tests=False` runs a pre-check whose result is
     not test evidence because the regular verification runs again afterwards.
+    When `lease_path` and `lease_token` are given, renews the persisted
+    coordinator lease on a background heartbeat for the duration of the run.
     """
     commands = verify_commands(doc)
     if not commands:
@@ -1591,39 +1673,45 @@ def run_verification(doc: dict[str, Any], repo: Path, *, record_tests: bool = Tr
     timeout = doc.get("verify_timeout_seconds") or VERIFY_TIMEOUT_SECONDS
     tests = doc.setdefault("tests", [])
     record: dict[str, Any] = {}
-    for command in commands:
-        record = {"command": command, "rework_round": doc.get("rework_rounds", 0)}
-        with observe_operation("verification", doc.get("id")) as observation:
-            try:
-                verified = subprocess.run(command, cwd=repo, capture_output=True, text=True, timeout=timeout)
-            except subprocess.TimeoutExpired as exc:
-                partial = "".join(part.decode(errors="replace") if isinstance(part, bytes) else part
-                                  for part in (exc.stdout, exc.stderr) if part)
-                record.update(exit_code=124, timed_out=True, output=test_output_excerpt(
-                    f"{partial}\nHowlPlane stopped the command after {timeout}s (raise it with --verify-timeout)."))
-            except OSError as exc:
-                record.update(exit_code=127, not_runnable=True, output=redact(f"HowlPlane could not run the command: {exc}"))
-            else:
-                record.update(exit_code=verified.returncode, output=test_output_excerpt(verified.stdout + verified.stderr))
-            if observation is not None:
-                if record.get("timed_out"):
-                    observation.result = "timeout"
-                    observation.validation = "unavailable"
-                elif record.get("not_runnable"):
-                    observation.result = "unavailable"
-                    observation.detail = "dependency"
-                    observation.validation = "unavailable"
-                elif record["exit_code"] < 0:
-                    observation.result = "interrupted"
-                    observation.validation = "unavailable"
+    heartbeat = (
+        lease_heartbeat(doc, lease_path, lease_token, interval=lease_renew_interval, clock=clock)
+        if lease_path is not None and lease_token
+        else nullcontext()
+    )
+    with heartbeat:
+        for command in commands:
+            record = {"command": command, "rework_round": doc.get("rework_rounds", 0)}
+            with observe_operation("verification", doc.get("id")) as observation:
+                try:
+                    verified = subprocess.run(command, cwd=repo, capture_output=True, text=True, timeout=timeout)
+                except subprocess.TimeoutExpired as exc:
+                    partial = "".join(part.decode(errors="replace") if isinstance(part, bytes) else part
+                                      for part in (exc.stdout, exc.stderr) if part)
+                    record.update(exit_code=124, timed_out=True, output=test_output_excerpt(
+                        f"{partial}\nHowlPlane stopped the command after {timeout}s (raise it with --verify-timeout)."))
+                except OSError as exc:
+                    record.update(exit_code=127, not_runnable=True, output=redact(f"HowlPlane could not run the command: {exc}"))
                 else:
-                    passed = record["exit_code"] == 0
-                    observation.result = "ok" if passed else "failed"
-                    observation.validation = "passed" if passed else "failed"
-        if record_tests:
-            tests.append(record)
-        if record["exit_code"]:
-            return record
+                    record.update(exit_code=verified.returncode, output=test_output_excerpt(verified.stdout + verified.stderr))
+                if observation is not None:
+                    if record.get("timed_out"):
+                        observation.result = "timeout"
+                        observation.validation = "unavailable"
+                    elif record.get("not_runnable"):
+                        observation.result = "unavailable"
+                        observation.detail = "dependency"
+                        observation.validation = "unavailable"
+                    elif record["exit_code"] < 0:
+                        observation.result = "interrupted"
+                        observation.validation = "unavailable"
+                    else:
+                        passed = record["exit_code"] == 0
+                        observation.result = "ok" if passed else "failed"
+                        observation.validation = "passed" if passed else "failed"
+            if record_tests:
+                tests.append(record)
+            if record["exit_code"]:
+                return record
     return record
 
 
@@ -1726,7 +1814,7 @@ def run(doc: dict[str, Any], path: Path, repo: Path, progress: SessionProgress |
             raise OrchestrateRequestError("Verification-only resume requires an explicit verification command")
         record_ci_coverage_gaps(doc, repo, configured, progress)
         before = evidence(repo)
-        verified = run_verification(doc, repo)
+        verified = run_verification(doc, repo, lease_path=path, lease_token=token)
         changed = before != evidence(repo)
         if changed or verified["exit_code"]:
             doc["status"] = "HANDOFF REQUIRED"
@@ -1779,7 +1867,7 @@ def run(doc: dict[str, Any], path: Path, repo: Path, progress: SessionProgress |
             elif doc.get("reconciliation", {}).get("needs_validation") and verify_commands(doc):
                 check = subprocess.run(["git", "-C", str(repo), *guarded_git_args(["diff", "--check"])], capture_output=True, text=True, timeout=30)
                 if check.returncode == 0:
-                    verified = run_verification(doc, repo)
+                    verified = run_verification(doc, repo, lease_path=path, lease_token=token)
                     if verified["exit_code"] == 0:
                         doc["implementer"] = "external"
                         doc["tests"].append({"command": "git diff --check", "exit_code": check.returncode, "output": redact(check.stderr[:500])})
@@ -1848,7 +1936,9 @@ def run(doc: dict[str, Any], path: Path, repo: Path, progress: SessionProgress |
                     verified_ok = True
                     if verify_commands(doc):
                         # The regular verification below runs again and records the evidence once.
-                        verified_ok = run_verification(doc, repo, record_tests=False)["exit_code"] == 0
+                        verified_ok = run_verification(
+                            doc, repo, record_tests=False, lease_path=path, lease_token=token
+                        )["exit_code"] == 0
                     if check.returncode == 0 and verified_ok:
                         accepted_no_change = True
                         assignment["state"] = "SUCCEEDED"
@@ -2065,9 +2155,9 @@ def run(doc: dict[str, Any], path: Path, repo: Path, progress: SessionProgress |
                 if progress:
                     progress.validation(True, f"Running configured validation: {commands_text(configured)}")
                     with progress.waiting():
-                        verified = run_verification(doc, repo)
+                        verified = run_verification(doc, repo, lease_path=path, lease_token=token)
                 else:
-                    verified = run_verification(doc, repo)
+                    verified = run_verification(doc, repo, lease_path=path, lease_token=token)
                 if progress:
                     failed_cmd = verified["command"] if isinstance(verified["command"], str) else shlex.join(verified["command"])
                     progress.validation(False, "Configured validation passed" if verified["exit_code"] == 0 else
