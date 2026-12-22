@@ -21,6 +21,10 @@ All notable changes to this project will be documented in this file.
 - Resuming an unchanged `howlplane orchestrate` session at a `review` or `acceptance` checkpoint with new `--verify` commands now runs those commands before continuing, routing failures to bounded rework or `HANDOFF REQUIRED` (and keeping unchanged retries fail-closed until fixed), while identical `--verify` commands and `--verification-only` keep their existing behavior.
 - A resumed verifier that changes the repository invalidates the prior audit and hands off before reviewer or acceptor dispatch. The next resume verifies and reviews the changed tree.
 
+### Changed
+
+- `howlplane orchestrate` expands configured `VERIFY` progress output to `Running configured validation (<N> commands):` followed by one `[<i>/<N>] <command>` line per command when multiple `--verify` commands would exceed `SessionProgress`'s 160-character limit, keeping single-line output for single commands and multi-command lists that fit within 160 characters.
+
 ## [0.2.0] - 2026-12-22
 
 ### Security
