@@ -2,10 +2,11 @@
 """Dispatcher adapter that hands selected factory work to the governed lifecycle."""
 
 import inspect
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
 from howlplane.control_plane.factory.work_item import WorkItem, WorkItemState
+from howlplane.control_plane.synthesis.campaign_state import normalize_provider_failure_reasons
 from howlplane.control_plane.synthesis.marathon import MarathonDogfoodEngine
 
 
@@ -34,6 +35,12 @@ class DispatchOutcome:
     task_id: Optional[str] = None
     dispatch_id: Optional[str] = None
     attempt: int = 1
+    provider_failure_reasons: Dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.provider_failure_reasons = normalize_provider_failure_reasons(
+            self.provider_failure_reasons
+        )
 
 
 class MarathonDispatcherAdapter:
@@ -117,6 +124,9 @@ class MarathonDispatcherAdapter:
         failure_reason = record.get("failure_reason", "unknown")
         failure_class = record.get("failure_class")
         failure_code = record.get("failure_code")
+        provider_failure_reasons = normalize_provider_failure_reasons(
+            record.get("provider_failure_reasons")
+        )
         if failure_class in {"PROVIDER_EXHAUSTED", "PROVIDER_UNAVAILABLE"}:
             return DispatchOutcome(
                 success=False,
@@ -131,6 +141,7 @@ class MarathonDispatcherAdapter:
                 retry_after=record.get("retry_after"),
                 task_id=task_id,
                 dispatch_id=dispatch_id,
+                provider_failure_reasons=provider_failure_reasons,
             )
         if failure_class == "AUTHORITY_BLOCKED":
             return DispatchOutcome(

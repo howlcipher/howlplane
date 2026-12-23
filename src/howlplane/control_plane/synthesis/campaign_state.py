@@ -31,6 +31,17 @@ ATTEMPT_ERROR_DIGEST_LIMIT = 400
 DEFAULT_LOCAL_ONLY_ITERATION_LIMIT = 10
 
 
+def normalize_provider_failure_reasons(raw: Any) -> Dict[str, str]:
+    """Return a clean string-to-string copy of per-provider failure/skip reasons."""
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        str(k): str(v)
+        for k, v in raw.items()
+        if k is not None and v is not None
+    }
+
+
 def default_local_model_state() -> Dict[str, Any]:
     return {
         "provider": "local_ollama",
@@ -91,7 +102,13 @@ class GitIntegrationRecord(DataClassSerializationMixin):
     local_main_synced: bool = False
     provider: Optional[str] = None
     failure_reason: Optional[str] = None
+    provider_failure_reasons: Dict[str, str] = field(default_factory=dict)
     schema: str = "howlplane.git_record/v2"
+
+    def __post_init__(self) -> None:
+        self.provider_failure_reasons = normalize_provider_failure_reasons(
+            self.provider_failure_reasons
+        )
 
     def is_fully_integrated(self) -> bool:
         """

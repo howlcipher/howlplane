@@ -15,6 +15,15 @@ All notable changes to this project will be documented in this file.
 - Honor explicitly selected models advertised by agent readiness while retaining the CLI default for automatic Codex and Cursor routing.
 - `tests/_opencode_fixtures.py::process_running` could fail OpenCode descendant cleanup assertions with `ProcessLookupError: [Errno 3] No such process` when a reaped child exited between opening and reading `/proc/<pid>/stat`. It now reads `/proc/<pid>/stat` inside a `with` context manager and treats both `FileNotFoundError` and `ProcessLookupError` as not running (`False`).
 
+### Added
+
+- Factory work items now retain sanitized per-provider skip and failure reasons
+  (`provider_failure_reasons`) when `NO_ELIGIBLE_PROVIDER_REMAINING` triggers.
+  The mapping is persisted on the `WorkItem` outside the managed worktree,
+  cleared on retry or success, included in `parked_items` JSON output, and
+  rendered under each parked item by `howlplane factory status --verbose` and
+  `howlplane status --verbose`.
+
 ## [0.2.0] - 2026-12-22
 
 ### Security
