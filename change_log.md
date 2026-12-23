@@ -21,6 +21,10 @@ All notable changes to this project will be documented in this file.
 - Resuming an unchanged `howlplane orchestrate` session at a `review` or `acceptance` checkpoint with new `--verify` commands now runs those commands before continuing, routing failures to bounded rework or `HANDOFF REQUIRED` (and keeping unchanged retries fail-closed until fixed), while identical `--verify` commands and `--verification-only` keep their existing behavior.
 - A resumed verifier that changes the repository invalidates the prior audit and hands off before reviewer or acceptor dispatch. The next resume verifies and reviews the changed tree.
 
+### Added
+
+- `howlplane orchestrate` now accepts an explicit `--goal` option for starting a new session (safe after repeatable `--verify` and allowing literal goal text such as `resume`, `inspect`, or `discard`). Combining `--goal` with positional input/operations or passing a blank `--goal` is rejected with `OrchestrateRequestError` before session access or interactive prompts. Non-interactive invocations with `--verify` and no goal now include an actionable hint explaining that `--verify` may have consumed a trailing positional goal and suggesting placing the goal first, passing `--goal`, or separating with `--`.
+
 ## [0.2.0] - 2026-12-22
 
 ### Security
