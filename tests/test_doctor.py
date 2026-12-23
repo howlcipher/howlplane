@@ -4,8 +4,10 @@ test_doctor.py
 Unit tests for src/infrastructure/doctor.py diagnostics.
 """
 
-from howlplane.control_plane.evidence_ledger import EvidenceEntry, EvidenceLedger
 from pathlib import Path
+import pytest
+
+from howlplane.control_plane.evidence_ledger import EvidenceEntry, EvidenceLedger
 from howlplane.control_plane.doctor import (
     check_python_environment,
     check_dependencies,
@@ -125,6 +127,112 @@ def test_check_git_hooks(tmp_path):
 
     check_ok = check_git_hooks(tmp_path)
     assert check_ok.status == "ok"
+
+
+@pytest.mark.parametrize(
+    "create_hooks_dir,hook_modes,installers,expected_action,absent_tokens,present_tokens",
+    [
+        (
+            True,
+            {},
+            ("install_pre_commit_hook.py", "install_pre_push_hook.py"),
+            "python3 scripts/install_pre_commit_hook.py && python3 scripts/install_pre_push_hook.py",
+            (),
+            (),
+        ),
+        (
+            False,
+            {},
+            ("install_pre_commit_hook.py", "install_pre_push_hook.py"),
+            "python3 scripts/install_pre_commit_hook.py && python3 scripts/install_pre_push_hook.py",
+            (),
+            (),
+        ),
+        (
+            True,
+            {},
+            ("install_pre_commit_hook.py",),
+            "python3 scripts/install_pre_commit_hook.py",
+            ("install_pre_push_hook.py",),
+            (),
+        ),
+        (
+            True,
+            {"pre-commit": 0o644, "pre-push": 0o755},
+            ("install_pre_commit_hook.py",),
+            "python3 scripts/install_pre_commit_hook.py",
+            ("install_pre_push_hook.py",),
+            (),
+        ),
+        (
+            True,
+            {"pre-commit": 0o755},
+            ("install_pre_commit_hook.py",),
+            None,
+            ("install_pre_commit_hook.py", "install_pre_push_hook.py"),
+            ("pre-push", "executable"),
+        ),
+        (
+            True,
+            {"pre-commit": 0o755, "pre-push": 0o644},
+            ("install_pre_push_hook.py",),
+            "python3 scripts/install_pre_push_hook.py",
+            ("install_pre_commit_hook.py",),
+            (),
+        ),
+        (
+            True,
+            {"pre-push": 0o755},
+            ("install_pre_push_hook.py",),
+            None,
+            ("install_pre_commit_hook.py", "install_pre_push_hook.py"),
+            ("pre-commit", "executable"),
+        ),
+        (
+            False,
+            {},
+            (),
+            None,
+            ("install_pre_commit_hook.py", "install_pre_push_hook.py"),
+            ("pre-commit", "pre-push", "executable"),
+        ),
+        (
+            True,
+            {"pre-commit": 0o644, "pre-push": 0o755},
+            (),
+            None,
+            ("install_pre_commit_hook.py", "install_pre_push_hook.py", "pre-push"),
+            ("pre-commit", "executable"),
+        ),
+    ],
+)
+def test_check_git_hooks_action_matches_repo_installers(
+    tmp_path, create_hooks_dir, hook_modes, installers, expected_action, absent_tokens, present_tokens
+):
+    if create_hooks_dir:
+        hooks_dir = tmp_path / ".git" / "hooks"
+        hooks_dir.mkdir(parents=True)
+        for name, mode in hook_modes.items():
+            hook = hooks_dir / name
+            hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            hook.chmod(mode)
+    if installers:
+        scripts_dir = tmp_path / "scripts"
+        scripts_dir.mkdir(parents=True)
+        for script in installers:
+            (scripts_dir / script).write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+
+    check = check_git_hooks(tmp_path)
+    action = (check.details or {}).get("action", "")
+
+    assert check.status == "warning"
+    assert "missing" in check.message
+    if expected_action is not None:
+        assert action == expected_action
+    for token in absent_tokens:
+        assert token not in action
+    for token in present_tokens:
+        assert token in action.lower()
 
 
 def test_check_slopslint():

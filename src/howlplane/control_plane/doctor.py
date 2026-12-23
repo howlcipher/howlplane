@@ -131,34 +131,55 @@ def _hooks_dir(repo_root: Path) -> Path:
     return default
 
 
+_GIT_HOOK_INSTALLERS = (
+    ("pre-commit", "scripts/install_pre_commit_hook.py"),
+    ("pre-push", "scripts/install_pre_push_hook.py"),
+)
+
+
+def _git_hooks_action(repo_root: Path, affected: List[str]) -> str:
+    present = {
+        hook: f"python3 {script}"
+        for hook, script in _GIT_HOOK_INSTALLERS
+        if (repo_root / script).is_file()
+    }
+    if len(present) == len(_GIT_HOOK_INSTALLERS):
+        return " && ".join(present[hook] for hook, _ in _GIT_HOOK_INSTALLERS)
+    matching = [present[hook] for hook in affected if hook in present]
+    if matching:
+        return " && ".join(matching)
+    if len(affected) == 1:
+        hook = affected[0]
+        return f"Executable {hook} hook is not installed in this repository; install an executable {hook} hook."
+    hooks = " and ".join(affected)
+    return f"Executable {hooks} hooks are not installed in this repository; install executable {hooks} hooks."
+
+
 def check_git_hooks(repo_root: Path) -> DiagnosticCheck:
     hooks_dir = _hooks_dir(repo_root)
-    if not hooks_dir.is_dir():
-        return DiagnosticCheck(
-            name="Git Hooks",
-            status="warning",
-            message=f"Git hooks directory {hooks_dir} not found.",
-            details={"action": "python3 scripts/install_pre_commit_hook.py && python3 scripts/install_pre_push_hook.py"},
+    has_hooks_dir = hooks_dir.is_dir()
+    missing: List[str] = []
+    affected: List[str] = []
+    for hook, _ in _GIT_HOOK_INSTALLERS:
+        hook_path = hooks_dir / hook
+        if not has_hooks_dir or not hook_path.exists():
+            missing.append(hook)
+            affected.append(hook)
+        elif not os.access(hook_path, os.X_OK):
+            missing.append(f"{hook} (not executable)")
+            affected.append(hook)
+
+    if affected:
+        message = (
+            f"Git hooks directory {hooks_dir} is missing ({', '.join(missing)})."
+            if not has_hooks_dir
+            else f"Git hooks missing or not executable: {', '.join(missing)}."
         )
-    pre_commit = hooks_dir / "pre-commit"
-    pre_push = hooks_dir / "pre-push"
-    missing = []
-    if not pre_commit.exists():
-        missing.append("pre-commit")
-    elif not os.access(pre_commit, os.X_OK):
-        missing.append("pre-commit (not executable)")
-
-    if not pre_push.exists():
-        missing.append("pre-push")
-    elif not os.access(pre_push, os.X_OK):
-        missing.append("pre-push (not executable)")
-
-    if missing:
         return DiagnosticCheck(
             name="Git Hooks",
             status="warning",
-            message=f"Git hooks missing or not executable: {', '.join(missing)}.",
-            details={"action": "python3 scripts/install_pre_commit_hook.py && python3 scripts/install_pre_push_hook.py"},
+            message=message,
+            details={"action": _git_hooks_action(repo_root, affected)},
         )
     return DiagnosticCheck(
         name="Git Hooks",

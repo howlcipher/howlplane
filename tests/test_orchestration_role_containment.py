@@ -107,10 +107,60 @@ def test_agy_can_still_audit_nothing_but_implement(tmp_path, monkeypatch, capsys
 
 def test_explicitly_chosen_agy_orchestrator_plans_and_accepts_but_never_reviews(tmp_path, monkeypatch, capsys):
     code, assigned = run(tmp_path, monkeypatch, orchestrator="agy", **only("codex", "agy", "cursor"))
+    err = capsys.readouterr().err
+    warnings = [line for line in err.splitlines() if "] WARNING " in line]
 
     assert code == 0
     assert ("planning", "agy") in assigned and ("acceptance", "agy") in assigned
     assert ("review", "agy") not in assigned
+    assert len(warnings) == 1
+    assert f"{SKIP}; explicit selection overrides AUTO exclusion" in warnings[0]
+    assert "previously required interactive permission" not in err
+
+
+def test_explicit_override_warning_keeps_distinct_reasons_separate(tmp_path, monkeypatch, capsys):
+    from io import StringIO
+
+    stream = StringIO()
+    progress = module.SessionProgress({"id": "sess-001", "agents": {}}, stream=stream)
+    progress.explicit_override_warning("claude_code")
+    progress.explicit_override_warning("agy", SKIP)
+    direct = stream.getvalue().splitlines()
+    assert direct[0].endswith(
+        "Claude previously required interactive permission; explicit selection overrides AUTO exclusion"
+    )
+    assert direct[1].endswith(f"AGY: {SKIP}; explicit selection overrides AUTO exclusion")
+
+    repo, doc = opened(
+        tmp_path, monkeypatch, orchestrator="agy", policy="PLAN + EXECUTE + INDEPENDENT AUDIT",
+        verify=["true"], **only("codex", "agy", "cursor"),
+    )
+    module.record_capability_failure(doc, "agy", "EXECUTION_PERMISSION_REQUIRED")
+    persist(doc)
+    assigned = []
+
+    def execute(document, role, agent, model, cwd):
+        if role == "planning" and agent == "agy":
+            failed = accepted(agent, role)
+            failed.success = False
+            failed.exit_code = 1
+            failed.stderr = "planning failed"
+            return failed
+        return note(assigned, role, agent, cwd)
+
+    bind(monkeypatch, execute)
+
+    code = module.command(arguments(repo, input="resume", orchestrator=None, verify=["true"]))
+    warnings = [line for line in capsys.readouterr().err.splitlines() if "] WARNING " in line]
+
+    assert code == 0
+    assert ("review", "agy") not in assigned
+    assert len(warnings) == 2
+    assert sum(f"{SKIP}; explicit selection overrides AUTO exclusion" in line for line in warnings) == 1
+    assert sum(
+        "AGY previously required interactive permission; explicit selection overrides AUTO exclusion" in line
+        for line in warnings
+    ) == 1
 
 
 @pytest.mark.parametrize("orchestrator,role,eligible", [
