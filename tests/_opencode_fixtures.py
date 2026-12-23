@@ -110,8 +110,9 @@ def refused_backend(monkeypatch, **overrides):
 
 def process_running(pid):
     try:
-        stat = open(f"/proc/{pid}/stat", encoding="utf-8").read()
-    except FileNotFoundError:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as handle:
+            stat = handle.read()
+    except (FileNotFoundError, ProcessLookupError):
         return False
     return stat.rsplit(")", 1)[-1].strip().split()[0] != "Z"
 
