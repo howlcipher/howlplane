@@ -209,6 +209,13 @@ def test_model_listing_failure_is_reported_not_guessed(tmp_path, monkeypatch, ag
     assert (models["status"], models["items"]) == ("FAILED", [])
 
 
+def test_codex_explicit_routing_reads_advertised_models_without_pinning_auto(tmp_path, monkeypatch):
+    install(tmp_path, monkeypatch, agents=("codex",))
+    assert readiness.routing_models("codex") == []
+    assert readiness.routing_models("codex", explicit=True) == EXPECTED_MODELS["codex"]
+    assert readiness.routing_models("codex") == []
+
+
 def test_codex_default_model_comes_from_its_config(tmp_path, monkeypatch):
     install(tmp_path, monkeypatch, agents=["codex"])
     assert by_agent(readiness.evaluate(["codex"]))["codex"]["models"]["default"] is None
