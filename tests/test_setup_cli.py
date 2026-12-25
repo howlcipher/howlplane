@@ -45,6 +45,26 @@ def test_healthy_repository_points_to_factory_start(repo, monkeypatch, capsys):
     assert "You're ready." in out and "howlplane start" in out and "factory" not in out
 
 
+@pytest.mark.parametrize("authenticated,unattended,detail", [
+    (None, None, "sign-in and unattended use unverified"),
+    (None, True, "sign-in unverified"),
+    (True, None, "unattended use unverified"),
+    (True, True, "ready"),
+])
+def test_setup_worker_details_preserve_readiness(repo, monkeypatch, capsys, authenticated, unattended, detail):
+    _fake(monkeypatch, [_summary("codex", "Codex", authenticated=authenticated, unattended=unattended),
+                        _summary("claude", "Claude Code")])
+    code, out = _run(capsys, repo)
+    assert code == 0
+    assert any(line.split()[1:] == ["Codex", *detail.capitalize().split()] for line in out.splitlines())
+
+    code, out = _run(capsys, repo, "--json")
+    document = json.loads(out)
+    worker = next(check for check in document["checks"] if check["id"] == "agent.codex")
+    assert code == 0 and document["ready"] is True
+    assert (worker["status"], worker["detail"]) == (setup_cli.READY, detail)
+
+
 def test_missing_provider_and_session_limit_are_named(repo, monkeypatch, capsys):
     _fake(monkeypatch, [_summary("codex", "Codex"), _summary("claude", "Claude Code", capacity="SESSION_EXHAUSTED"),
                         _summary("cursor", "Cursor", installed=False)])

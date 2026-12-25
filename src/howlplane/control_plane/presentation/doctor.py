@@ -15,6 +15,19 @@ _LIMIT_WORDS = {"SESSION_EXHAUSTED": "session limit", "QUOTA_EXHAUSTED": "quota 
                 "RATE_LIMITED": "rate limited"}
 
 
+def worker_verification_detail(summary: Mapping[str, Any]) -> str:
+    """Describe missing verification for an otherwise ready worker."""
+    sign_in_unknown = summary.get("authenticated") is None
+    unattended_unknown = summary.get("unattended_execution") is None
+    if sign_in_unknown and unattended_unknown:
+        return "sign-in and unattended use unverified"
+    if sign_in_unknown:
+        return "sign-in unverified"
+    if unattended_unknown:
+        return "unattended use unverified"
+    return ""
+
+
 def worker_state(summary: Mapping[str, Any], workspace_state: Optional[str] = None) -> Tuple[str, str]:
     """(display status, short detail) for one agent summary."""
     if not summary.get("installed"):
@@ -28,9 +41,7 @@ def worker_state(summary: Mapping[str, Any], workspace_state: Optional[str] = No
         return NEEDS_ACTION, "workspace trust required"
     if summary.get("unattended_execution") is False:
         return NEEDS_ACTION, "interactive only"
-    if summary.get("unattended_execution") is None:
-        return READY, "unattended use unverified"
-    return READY, ""
+    return READY, worker_verification_detail(summary)
 
 
 def worker_rows(summaries: Sequence[Mapping[str, Any]], workspace: Optional[Mapping[str, Any]] = None

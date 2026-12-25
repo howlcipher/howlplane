@@ -26,6 +26,9 @@ def _agent(name, **kw):
     (_agent("AGY", installed=False), (UNAVAILABLE, "not installed")),
     (_agent("Cursor", unattended_execution=False), (NEEDS_ACTION, "interactive only")),
     (_agent("Gem", unattended_execution=None), (READY, "unattended use unverified")),
+    (_agent("Codex", authenticated=None), (READY, "sign-in unverified")),
+    (_agent("Codex", authenticated=None, unattended_execution=None),
+     (READY, "sign-in and unattended use unverified")),
 ])
 def test_worker_state_vocabulary(summary, expected):
     assert worker_state(summary) == expected

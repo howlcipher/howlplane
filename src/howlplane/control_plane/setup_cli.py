@@ -13,6 +13,8 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List
 
+from howlplane.control_plane.presentation.doctor import worker_verification_detail
+
 SETUP_SCHEMA = "howlplane.setup/v1"
 
 READY = "ready"
@@ -54,7 +56,7 @@ def _agent_check(summary: Dict[str, Any], trust: Dict[str, Any]) -> Dict[str, st
         return _check(cid, name, ATTENTION, "interactive only")
     if trust.get("effective_state") == "TRUST_REQUIRED":
         return _check(cid, name, ATTENTION, "workspace trust needed")
-    return _check(cid, name, READY, "ready")
+    return _check(cid, name, READY, worker_verification_detail(summary) or "ready")
 
 
 def gather(repo: Path, live: bool = False) -> Dict[str, Any]:
