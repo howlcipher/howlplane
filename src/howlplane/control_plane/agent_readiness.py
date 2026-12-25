@@ -505,7 +505,7 @@ def limit_entry(state: str, scope: str, model: str | None, source: str, at: date
 
 
 def record_session_outcome(agent: str, model: str, failure: str | None, at: datetime | None = None,
-                           detail: str = "") -> None:
+                           detail: str = "", reset_at: str | None = None) -> None:
     """Feed a real orchestrate outcome back as readiness evidence, at the scope it proves."""
     if agent not in SPECS or failure == "WORKSPACE_TRUST_REQUIRED" or (
             failure == "EXECUTION_PERMISSION_REQUIRED" and is_workspace_trust_refusal(detail, agent)):
@@ -523,10 +523,17 @@ def record_session_outcome(agent: str, model: str, failure: str | None, at: date
                               "detail": "a real invocation required authentication"}
         elif failure in FAILURE_TO_CAPACITY:
             scoped_model = None if model in ("", "UNKNOWN") else model
-            limits = [item for item in record.get("limits", []) if item.get("model") != scoped_model]
-            limits.append(limit_entry(FAILURE_TO_CAPACITY[failure], "model" if scoped_model else "agent", scoped_model,
-                                      "orchestrate session", moment, reason=failure))
-            record["limits"] = limits
+            limit = limit_entry(FAILURE_TO_CAPACITY[failure], "model" if scoped_model else "agent", scoped_model,
+                                "orchestrate session", moment, reset_at=reset_at, reason=failure)
+            limits = []
+            for item in active_limits(record, moment):
+                if item.get("model") == scoped_model and item.get("reason") == failure:
+                    # An observed shorter window cannot invalidate another active limit.
+                    if parse_time(item["expires_at"]) > parse_time(limit["expires_at"]):
+                        limit = item
+                else:
+                    limits.append(item)
+            record["limits"] = limits + [limit]
         # EXECUTION_BUDGET_EXCEEDED and every other failure prove nothing about capacity.
 
     _update_cache(agent, mutate)

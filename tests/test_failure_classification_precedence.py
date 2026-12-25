@@ -71,8 +71,10 @@ def test_permission_denial_only_requires_execution_permission():
     assert _classify(result) == ProviderFailureClass.EXECUTION_PERMISSION_REQUIRED
 
 
-def test_terminal_session_limit_outranks_earlier_permission_denial(tmp_path):
-    terminal_error = "You've hit your session limit · resets 10pm (America/Detroit)"
+def _run_claude_envelope_with_denial(
+    tmp_path,
+    terminal_error: str,
+) -> AgentExecutionResult:
     envelope = json.dumps(
         {
             "type": "result",
@@ -96,7 +98,12 @@ def test_terminal_session_limit_outranks_earlier_permission_denial(tmp_path):
                 stdout=envelope,
                 stderr="",
             )
-            result = backend.execute(task, cwd=tmp_path)
+            return backend.execute(task, cwd=tmp_path)
+
+
+def test_terminal_session_limit_outranks_earlier_permission_denial(tmp_path):
+    terminal_error = "You've hit your session limit · resets 10pm (America/Detroit)"
+    result = _run_claude_envelope_with_denial(tmp_path, terminal_error)
 
     assert result.success is False
     assert result.metadata[TOOL_PERMISSION_KEY] == TOOL_PERMISSION_DENIED
@@ -205,3 +212,156 @@ def test_trailing_session_prose_cannot_override_structured_permission_denial():
     )
 
     assert _classify(result) == ProviderFailureClass.EXECUTION_PERMISSION_REQUIRED
+
+
+@pytest.mark.parametrize(
+    ("stdout", "expected"),
+    [
+        (
+            "You've hit your 5-hour limit · resets 4:10pm (America/Detroit)",
+            ProviderFailureClass.SESSION_LIMIT,
+        ),
+        (
+            "You’ve hit your 12-hour limit · resets 9am (UTC)",
+            ProviderFailureClass.SESSION_LIMIT,
+        ),
+        (
+            "Error: 5-hour limit reached.",
+            ProviderFailureClass.SESSION_LIMIT,
+        ),
+        (
+            "You've hit your weekly limit · resets Sep 16, 2pm (America/Detroit)",
+            ProviderFailureClass.SESSION_LIMIT,
+        ),
+        (
+            "You've hit your weekly limit · resets Sep 16 at 2pm (America/Detroit)",
+            ProviderFailureClass.SESSION_LIMIT,
+        ),
+        (
+            "You've hit your daily limit · resets Sep 16, 2026 at 2pm (America/Detroit)",
+            ProviderFailureClass.SESSION_LIMIT,
+        ),
+        (
+            "You've hit your weekly limit · resets Sep 16 at 2pm (America/Detroit) as an example",
+            ProviderFailureClass.ENGINEERING_FAILURE,
+        ),
+        (
+            "You've hit your Opus weekly limit",
+            ProviderFailureClass.SESSION_LIMIT,
+        ),
+        (
+            "Opus weekly limit reached · resets Mon 10am (America/Detroit)",
+            ProviderFailureClass.SESSION_LIMIT,
+        ),
+        (
+            "You've hit your daily limit",
+            ProviderFailureClass.SESSION_LIMIT,
+        ),
+        (
+            "Daily limit reached!",
+            ProviderFailureClass.SESSION_LIMIT,
+        ),
+        # Documented wordings (code.claude.com/docs/en/errors) carry no "weekly" for model limits.
+        (
+            "You've hit your Opus limit · resets 3:45pm",
+            ProviderFailureClass.SESSION_LIMIT,
+        ),
+        (
+            "You've hit your Sonnet limit",
+            ProviderFailureClass.SESSION_LIMIT,
+        ),
+        (
+            "Error during compaction: You've hit your weekly limit · resets 1pm (Europe/London)",
+            ProviderFailureClass.SESSION_LIMIT,
+        ),
+        (
+            "You've hit your Opus limit · resets 3:45pm is an example.",
+            ProviderFailureClass.ENGINEERING_FAILURE,
+        ),
+        # A sentence that quotes the control line and keeps going is prose.
+        (
+            "You've hit your 5-hour limit · resets 4:10pm (America/Detroit) is the example in the runbook.",
+            ProviderFailureClass.ENGINEERING_FAILURE,
+        ),
+        (
+            "The worker noted the 5-hour limit in its summary of provider tiers.",
+            ProviderFailureClass.ENGINEERING_FAILURE,
+        ),
+        (
+            "The documentation quotes 'you've hit your weekly limit' as an example.",
+            ProviderFailureClass.ENGINEERING_FAILURE,
+        ),
+        (
+            "The runbook explains how you've hit your daily limit appears in logs.",
+            ProviderFailureClass.ENGINEERING_FAILURE,
+        ),
+        (
+            "5-hour limit",
+            ProviderFailureClass.ENGINEERING_FAILURE,
+        ),
+        (
+            "5-hour limit resets every afternoon",
+            ProviderFailureClass.ENGINEERING_FAILURE,
+        ),
+    ],
+)
+def test_claude_window_limit_lines_are_session_limits_but_prose_is_not(
+    stdout,
+    expected,
+):
+    result = _failed_result(stdout=stdout)
+
+    assert _classify(result) == expected
+
+
+@pytest.mark.parametrize(
+    ("terminal_error", "expected"),
+    [
+        (
+            "You've hit your 5-hour limit · resets 4:10pm (America/Detroit)",
+            ProviderFailureClass.SESSION_LIMIT,
+        ),
+        (
+            "You've hit your weekly limit · resets Sep 16, 2pm (America/Detroit)",
+            ProviderFailureClass.SESSION_LIMIT,
+        ),
+    ],
+)
+def test_claude_envelope_limit_outranks_earlier_permission_denial(
+    tmp_path,
+    terminal_error,
+    expected,
+):
+    result = _run_claude_envelope_with_denial(tmp_path, terminal_error)
+
+    assert result.success is False
+    assert result.metadata[TOOL_PERMISSION_KEY] == TOOL_PERMISSION_DENIED
+    assert result.metadata[TERMINAL_PROVIDER_ERROR_KEY] == terminal_error
+    assert _classify(result) == expected
+
+
+def test_redrawn_limit_line_on_stderr_is_a_session_limit():
+    # A redrawn terminal line keeps its escape codes; the pool strips them before the anchored match.
+    result = _failed_result(stderr="\r\x1b[2KYou've hit your weekly limit · resets Sep 16, 2pm (America/Detroit)")
+
+    assert _classify(result) == ProviderFailureClass.SESSION_LIMIT
+
+
+@pytest.mark.parametrize("line,finished,expected", [
+    ("You've hit your 5-hour limit · resets 9:10pm (America/Detroit)", "2026-12-24T23:37:15+00:00", "2026-12-25T02:10:00+00:00"),
+    ("You've hit your 5-hour limit · resets 9:10pm (America/Detroit)", "2026-12-25T02:10:05+00:00", "2026-12-25T02:11:00+00:00"),
+    ("You've hit your 5-hour limit · resets 9:10pm (America/Detroit)", "2026-12-25T02:11:00+00:00", None),
+    ("Error: You've hit your  5-hour limit · resets 9:10pm (America/Detroit).", "2026-12-24T23:37:15+00:00", "2026-12-25T02:10:00+00:00"),
+    ("5-hour limit reached · resets 9:10pm (America/Detroit)!", "2026-12-24T23:37:15+00:00", "2026-12-25T02:10:00+00:00"),
+    ("You've hit your 5-hour limit · resets 9:10pm (America)", "2026-12-24T23:37:15+00:00", None),
+    ("You've hit your 5-hour limit · resets 1:10am (UTC)", "2026-12-24T23:37:15+00:00", "2026-12-25T01:10:00+00:00"),
+    ("You've hit your 5-hour limit · resets 9:10pm (Invalid/Zone)", "2026-12-24T23:37:15+00:00", None),
+    ("You've hit your 5-hour limit · resets 9:99pm (America/Detroit)", "2026-12-24T23:37:15+00:00", None),
+    ("You've hit your 5-hour limit · resets 9:10pm (America/Detroit) is prose", "2026-12-24T23:37:15+00:00", None),
+    ("You've hit your 5-hour limit · resets 1:30am (America/Detroit)", "2026-11-01T04:00:00+00:00", None),
+    ("You've hit your 5-hour limit · resets 9:10pm", "2026-12-24T23:37:15+00:00", None),
+    ("You've hit your 5-hour limit · resets 4:10pm (America/Detroit)", "2026-12-24T23:37:15+00:00", None),
+])
+def test_claude_reset_time_is_bounded_to_real_window(line, finished, expected):
+    from howlplane.control_plane.agent_execution import claude_window_reset_at
+    assert claude_window_reset_at(line, finished) == expected

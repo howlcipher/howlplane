@@ -10,12 +10,13 @@ and deterministic mock/fake backends for testing and CI.
 from abc import ABC, abstractmethod
 from collections import deque
 from dataclasses import dataclass, field, asdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib, inspect, json, math, os, re, selectors, shlex, shutil, signal, subprocess, tempfile, time
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Union
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from howlplane.control_plane import workspace_trust
 from howlplane.control_plane.config_loader import provider_configuration_error
@@ -93,6 +94,89 @@ PROVIDER_RETRY_AFTER_SECONDS_KEY = "provider_retry_after_seconds"
 # These expressions intentionally match a complete provider control line, not
 # arbitrary model prose.  The streamed watchdog only reads CLI stdout/stderr,
 # never task files or a provider's generated answer as a semantic signal.
+# Claude's window limits: "You've hit your 5-hour limit · resets 4:10pm (America/Detroit)" (session 4f49248e),
+# and the weekly, Opus-weekly and daily forms. All are SESSION_LIMIT, as the factory incident regression pins for
+# the weekly form: the provider resets on its own, so the agent is paused, never excluded as an engineering failure.
+_RESET_WORD = (
+    r"(?:\d{1,2}(?::\d{2})?(?:am|pm)?,?|\d{4},?|<elapsed>(?:am|pm)?|am|pm|at|tomorrow|in|days?|"
+    r"(?:mon|tue|wed|thu|fri|sat|sun|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*,?)"
+)
+TRUSTED_SESSION_WINDOW_LIMIT_PATTERN = re.compile(
+    # Kinds: the 5-hour window seen in 4f49248e, and the documented "weekly", "Opus" and "Sonnet" limits
+    # (code.claude.com/docs/en/errors), plus "daily". The reset value may only use date and time words and an
+    # optional "(Zone)", so a sentence that quotes the line and keeps going is not a control line. `<elapsed>` is
+    # how normalize_terminal_text renders a clock time such as 4:10. A short "Error during compaction:" style
+    # prefix is the provider's own framing of the same stop.
+    r"(?:error(?: during [a-z ]{1,30})?:\s*)?"
+    r"(?:you(?:'|’)ve hit your (?:\d{1,3}-hour|(?:(?:opus|sonnet) )?weekly|opus|sonnet|daily) limit|"
+    r"(?:\d{1,3}-hour|(?:(?:opus|sonnet) )?weekly|opus|sonnet|daily) limit reached)"
+    rf"(?:\s*·\s*resets?(?:\s+{_RESET_WORD}){{1,7}}(?:\s*\([A-Za-z_/+\-0-9 ]{{1,40}}\))?)?[.!]?",
+    re.I,
+)
+
+
+def strip_ansi(text: str) -> str:
+    """Remove terminal escape sequences, so a redrawn control line still reads as the line itself."""
+    return _ANSI.sub("", text or "")
+
+
+_LEGACY_CLAUDE_FIVE_HOUR_RESET = re.compile(
+    r"you(?:'|’)ve hit your 5-hour limit\s*·\s*resets\s+"
+    r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<period>am|pm)"
+    r"\s*\((?P<zone>[A-Za-z_/+\-0-9]{1,40})\)",
+    re.I,
+)
+
+
+_CLAUDE_FIVE_HOUR_RESET = re.compile(
+    r"(?:error(?: during [a-z ]{1,30})?:\s*)?"
+    r"(?:you(?:'|’)ve hit your 5-hour limit|5-hour limit reached)\s*·\s*resets?\s+"
+    r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<period>am|pm)"
+    r"\s*\((?P<zone>[A-Za-z_/+\-0-9]{1,40})\)[.!]?",
+    re.I,
+)
+
+
+def claude_window_reset_at(line: str, finished_at: str, *, legacy: bool = False) -> Optional[str]:
+    """Resolve a five-hour clock, allowing an in-minute retry to expire at the next minute."""
+    if not isinstance(line, str):
+        return None
+    raw = strip_ansi(line).strip()
+    normalized = raw if legacy else " ".join(raw.split())
+    if not TRUSTED_SESSION_WINDOW_LIMIT_PATTERN.fullmatch(normalized):
+        return None
+    pattern = _LEGACY_CLAUDE_FIVE_HOUR_RESET if legacy else _CLAUDE_FIVE_HOUR_RESET
+    match = pattern.fullmatch(normalized)
+    if not match:
+        return None
+    try:
+        observed = datetime.fromisoformat(finished_at)
+        if observed.tzinfo is None:
+            return None
+        zone = ZoneInfo(match["zone"])
+        hour = int(match["hour"])
+        minute = int(match["minute"] or "0")
+        if not 1 <= hour <= 12 or not 0 <= minute <= 59:
+            return None
+        hour = hour % 12 + (12 if match["period"].lower() == "pm" else 0)
+        local = observed.astimezone(zone)
+        wall = local.replace(hour=hour, minute=minute, second=0, microsecond=0, tzinfo=None)
+        for day in (wall, wall + timedelta(days=1)):
+            first = day.replace(tzinfo=zone, fold=0).astimezone(timezone.utc)
+            second = day.replace(tzinfo=zone, fold=1).astimezone(timezone.utc)
+            if first != second:
+                continue
+            if timedelta(0) < first - observed <= timedelta(hours=5):
+                return first.isoformat()
+            # The printed clock has minute precision. If a fresh invocation is
+            # refused during that minute, wait through its remaining seconds.
+            if not legacy and first <= observed < first + timedelta(minutes=1):
+                return (first + timedelta(minutes=1)).isoformat()
+    except (ValueError, TypeError, OverflowError, OSError, ZoneInfoNotFoundError):
+        return None
+    return None
+
+
 _TRUSTED_TERMINAL_CONTROL_LINES = (
     re.compile(r"(?:error:\s*)?(?:you(?:'|’)ve hit your )?session limit(?: reached)?(?:\s*(?:[·.]\s*)?(?:resets?|retry\s+(?:in|after))\s+(?:.+|<elapsed>))?[.!]?", re.I),
     re.compile(r"(?:error:\s*)?(?:usage limit reached|quota (?:exceeded|exhausted)|credits exhausted|resource exhausted|capacity unavailable|provider unavailable|account limit reached|rate limit(?: exceeded)?|rate limited)[.!?]?", re.I),
@@ -116,7 +200,8 @@ _TIMEOUT_MARKERS = (
 )
 
 
-def trusted_terminal_provider_signal(stdout: str, stderr: str) -> Optional[Dict[str, Any]]:
+def trusted_terminal_provider_signal(stdout: str, stderr: str,
+                                     provider_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """Return only deterministic terminal provider-control evidence.
 
     Complete stderr lines and machine error envelopes are provider control
@@ -127,7 +212,8 @@ def trusted_terminal_provider_signal(stdout: str, stderr: str) -> Optional[Dict[
     # PTY applications redraw a control screen with cursor escapes and a
     # changing timer.  Collapse only terminal presentation noise before the
     # narrow control-line match; raw output remains retained by the caller.
-    combined = normalize_terminal_text("\n".join((stderr or "", stdout or "")))
+    raw = "\n".join((stderr or "", stdout or ""))
+    combined = normalize_terminal_text(raw)
     retry = _RETRY_AFTER_SECONDS.search(combined)
     retry_payload = (
         {PROVIDER_RETRY_AFTER_SECONDS_KEY: int(retry.group(1))}
@@ -135,6 +221,11 @@ def trusted_terminal_provider_signal(stdout: str, stderr: str) -> Optional[Dict[
     )
     if _TRUSTED_ERROR_KIND.search(combined):
         return {"reason": WATCHDOG_TERMINATION_EXHAUSTION, **retry_payload}
+    # Match the original clock before elapsed timers are normalized.
+    if provider_id == "claude_code":
+        for line in strip_ansi(raw).splitlines():
+            if TRUSTED_SESSION_WINDOW_LIMIT_PATTERN.fullmatch(" ".join(line.split())):
+                return {"reason": WATCHDOG_TERMINATION_EXHAUSTION, **retry_payload}
     for line in combined.splitlines():
         normalized = " ".join(line.strip().split())
         if normalized and any(pattern.fullmatch(normalized) for pattern in _TRUSTED_TERMINAL_CONTROL_LINES):
@@ -201,6 +292,16 @@ class ProviderStreamObserver:
             normalized = normalize_terminal_text(new_text)
             self._terminal_buffer.extend(normalized.splitlines())
             terminal = trusted_terminal_provider_signal("\n".join(self._terminal_buffer), "")
+            if terminal is None and self.provider_id == "claude_code":
+                # The observer receives complete cumulative streams. Process only
+                # newline-terminated lines so a split suffix cannot gain authority.
+                complete_stdout = stdout.rsplit("\n", 33)[-33:-1]
+                complete_stderr = stderr.rsplit("\n", 33)[-33:-1]
+                terminal = trusted_terminal_provider_signal(
+                    "\n".join(complete_stdout),
+                    "\n".join(complete_stderr),
+                    provider_id=self.provider_id,
+                )
             if terminal is not None:
                 terminal["diagnostics"] = self._diagnostics(now); return terminal
             semantic = next((f"{self.provider_id}_semantic_output:{line[:160]}" for line in normalized.splitlines() if _TOOL_EVENT.search(line)), None)

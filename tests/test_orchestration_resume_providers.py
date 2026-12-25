@@ -152,3 +152,177 @@ def test_resume_auto_cannot_shop_recorded_acceptance_rejection(tmp_path, monkeyp
     monkeypatch.setattr(module, "execute_assignment", lambda *_args: pytest.fail("rejection must not be shopped"))
     assert module.command(resume_args(repo, "--orchestrator", "AUTO", "--codex", "AUTO",
                                      "--claude-code", "AUTO")) == 2
+
+
+@pytest.mark.parametrize("moment,eligible", [
+    ("2026-12-25T02:09:59+00:00", False),
+    ("2026-12-25T02:10:00+00:00", True),
+    ("2026-12-25T02:10:01+00:00", True),
+])
+@pytest.mark.parametrize("failure,model", [
+    ("ENGINEERING_FAILURE", "UNKNOWN"),
+    ("SESSION_LIMIT", "UNKNOWN"),
+    ("SESSION_LIMIT", "m1"),
+])
+def test_explicit_claude_resume_window(tmp_path, monkeypatch, moment, eligible, failure, model):
+    repo, doc, _ = session(tmp_path, monkeypatch)
+    finish = "2026-12-24T23:37:15.752288+00:00"
+    attempt = {"agent": "claude_code", "stage": "planning", "model": model,
+               "state": "REVOKED", "exit_code": 1, "failure": failure,
+               "finished_at": finish, "repo_before": "same", "repo_after": "same",
+               "error": "You've hit your 5-hour limit · resets 9:10pm (America/Detroit)"}
+    doc["attempts"].append(attempt)
+    entry = module.record_failure(doc, "claude_code", "planning", model, failure,
+                                  "2026-12-24T23:37:15.752747+00:00")
+    if failure == "SESSION_LIMIT":
+        attempt["reset_at"] = entry["reset_at"] = "2026-12-25T02:10:00+00:00"
+    monkeypatch.setattr(module, "now", lambda: moment)
+    before = attempt.copy()
+    options = arguments(repo, claude_code="AUTO")
+    module.resume_provider_options(doc, options, repo)
+    assert any(agent == "claude_code" for agent, _ in module.candidates(doc, "planning")) is eligible
+    if failure == "SESSION_LIMIT":
+        assert (doc["model_states"].get(f"claude_code:{model}") != "EXHAUSTED") is eligible
+    assert attempt == before
+    module.resume_provider_options(doc, options, repo)
+    assert any(agent == "claude_code" for agent, _ in module.candidates(doc, "planning")) is eligible
+
+
+@pytest.mark.parametrize("override", [
+    {"exit_code": 0}, {"repo_after": "changed"}, {"error": "ordinary failure"},
+    {"error": "You've hit your 5-hour limit · resets 9:10pm (America/Detroit) in prose"},
+    {"state": "SUCCEEDED"}, {"finished_at": "2026-12-23T23:37:15+00:00"},
+])
+def test_legacy_claude_resume_keeps_unattributed_failure(tmp_path, monkeypatch, override):
+    repo, doc, _ = session(tmp_path, monkeypatch)
+    finish = "2026-12-24T23:37:15+00:00"
+    attempt = {"agent": "claude_code", "stage": "planning", "model": "UNKNOWN",
+               "state": "REVOKED", "exit_code": 1, "failure": "ENGINEERING_FAILURE",
+               "finished_at": finish, "repo_before": "same", "repo_after": "same",
+               "error": "You've hit your 5-hour limit · resets 9:10pm (America/Detroit)"}
+    attempt.update(override)
+    doc["attempts"].append(attempt)
+    module.record_failure(doc, "claude_code", "planning", "UNKNOWN", "ENGINEERING_FAILURE", finish)
+    monkeypatch.setattr(module, "now", lambda: "2026-12-25T03:00:00+00:00")
+    module.resume_provider_options(doc, arguments(repo, claude_code="AUTO"), repo)
+    assert not any(agent == "claude_code" for agent, _ in module.candidates(doc, "planning"))
+
+
+def test_actual_resume_dispatches_elapsed_legacy_claude(tmp_path, monkeypatch):
+    repo, doc, _ = session(tmp_path, monkeypatch)
+    finish = "2026-12-24T23:37:15+00:00"
+    doc["attempts"].append({"agent": "claude_code", "stage": "planning", "model": "UNKNOWN",
+                            "state": "REVOKED", "exit_code": 1, "failure": "ENGINEERING_FAILURE",
+                            "finished_at": finish, "repo_before": "same", "repo_after": "same",
+                            "error": "You've hit your 5-hour limit · resets 9:10pm (America/Detroit)"})
+    module.record_failure(doc, "claude_code", "planning", "UNKNOWN", "ENGINEERING_FAILURE", finish)
+    persist(doc)
+    monkeypatch.setattr(module, "now", lambda: "2026-12-25T03:00:00+00:00")
+    calls = []
+    def dispatch(document, role, agent, model, _repo):
+        calls.append((role, agent))
+        assert document["attempts"][0]["failure"] == "ENGINEERING_FAILURE"
+        raise KeyboardInterrupt
+    monkeypatch.setattr(module, "execute_assignment", dispatch)
+    assert module.command(resume_args(repo, "--claude-code", "AUTO", "--orchestrator", "claude_code")) == 130
+    assert calls == [("planning", "claude_code")]
+
+
+def test_claude_new_window_records_reset_in_session_and_readiness(tmp_path, monkeypatch, capsys):
+    from tests.test_orchestration import result
+    repo = repository(tmp_path)
+    install_all(tmp_path, monkeypatch)
+    monkeypatch.setattr(module.agent_readiness, "cached_summaries", lambda: {})
+    monkeypatch.setattr(module, "now", lambda: "2026-12-24T23:37:15+00:00")
+    monkeypatch.setattr(module.agent_readiness, "now",
+                        lambda: module.agent_readiness.parse_time(module.now()))
+    monkeypatch.setattr(module, "discover_models", lambda agent: [])
+    monkeypatch.setattr(module, "execute_assignment", lambda document, role, agent, model, cwd:
+                        result(agent, role, False, "You've hit your 5-hour limit · resets 9:10pm (America/Detroit)"))
+    args = arguments(repo, orchestrator="claude_code", claude_code="AUTO", failover="OFF",
+                     codex="RESERVED", agy="RESERVED", cursor="RESERVED", devin_cli="RESERVED")
+    assert module.command(args) == 2
+    matching = [doc for doc in module.active_sessions(module.state_root(), repo, include_terminal=True)
+                if doc["attempts"]]
+    doc = matching[0]
+    reset = "2026-12-25T02:10:00+00:00"
+    assert doc["attempts"][0]["failure"] == "SESSION_LIMIT"
+    assert doc["attempts"][0]["reset_at"] == reset
+    assert doc["agents"]["claude_code"]["capacity"]["planning"]["reset_at"] == reset
+    assert module.agent_readiness.load_cache()["claude_code"]["limits"][0]["expires_at"] == reset
+    assert reset in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("block", ["omitted_auto", "newer_attempt", "competing_quota", "fresh_model_limit"])
+def test_legacy_resume_preserves_competing_evidence(tmp_path, monkeypatch, block):
+    repo, doc, _ = session(tmp_path, monkeypatch)
+    finish = "2026-12-24T23:37:15+00:00"
+    attempt = {"agent": "claude_code", "stage": "planning", "model": "m1",
+               "state": "REVOKED", "exit_code": 1, "failure": "ENGINEERING_FAILURE",
+               "finished_at": finish, "repo_before": "same", "repo_after": "same",
+               "error": "You've hit your 5-hour limit · resets 9:10pm (America/Detroit)"}
+    doc["attempts"].append(attempt)
+    module.record_failure(doc, "claude_code", "planning", "m1", "ENGINEERING_FAILURE", finish)
+    if block == "newer_attempt":
+        doc["attempts"].append({**attempt, "failure": "ENGINEERING_FAILURE", "error": "newer failure"})
+    elif block == "competing_quota":
+        module.record_failure(doc, "claude_code", "review", "m1", "QUOTA_EXHAUSTED", finish)
+    elif block == "fresh_model_limit":
+        monkeypatch.setattr(module.agent_readiness, "cached_summaries", lambda: {"claude_code": {
+            "unattended_execution": True, "unattended_source": "test", "last_verified_at": finish,
+            "authenticated": True, "capacity": {"state": "UNKNOWN", "limits": [
+                {"model": "m1", "state": "QUOTA_EXHAUSTED"}]},
+            "live_smoke": {"status": "PASS", "verified_at": finish},
+        }})
+    monkeypatch.setattr(module, "now", lambda: "2026-12-25T03:00:00+00:00")
+    module.resume_provider_options(doc, arguments(repo, claude_code=None if block == "omitted_auto" else "AUTO"), repo)
+    assert doc["agents"]["claude_code"]["capacity"]["planning"]["reason"] == "ENGINEERING_FAILURE"
+    assert not any(agent == "claude_code" for agent, _ in module.candidates(doc, "planning"))
+
+
+def test_repeated_claude_limit_at_reset_can_resume_on_next_minute(tmp_path, monkeypatch):
+    from tests.test_orchestration import result
+    repo = repository(tmp_path)
+    install_all(tmp_path, monkeypatch, models=())
+    clock = ["2026-12-24T23:37:15+00:00"]
+    monkeypatch.setattr(module, "now", lambda: clock[0])
+    monkeypatch.setattr(module.agent_readiness, "now", lambda: module.agent_readiness.parse_time(clock[0]))
+    calls = []
+    line = "You've hit your 5-hour limit · resets 9:10pm (America/Detroit)"
+    def dispatch(document, role, agent, model, cwd):
+        calls.append((role, agent))
+        if len(calls) == 3:
+            raise KeyboardInterrupt
+        return result(agent, role, False, line)
+    monkeypatch.setattr(module, "execute_assignment", dispatch)
+    args = arguments(repo, orchestrator="claude_code", claude_code="AUTO", failover="OFF",
+                     codex="RESERVED", agy="RESERVED", cursor="RESERVED", devin_cli="RESERVED")
+    assert module.command(args) == 2
+    clock[0] = "2026-12-25T02:10:05+00:00"
+    assert module.command(resume_args(repo, "--claude-code", "AUTO")) == 2
+    doc = module.active_sessions(module.state_root(), repo, include_terminal=True)[0]
+    assert doc["attempts"][-1]["reset_at"] == "2026-12-25T02:11:00+00:00"
+    assert len(calls) == 2
+    clock[0] = "2026-12-25T02:10:59+00:00"
+    assert module.command(resume_args(repo, "--claude-code", "AUTO")) == 2
+    assert len(calls) == 2
+    clock[0] = "2026-12-25T02:11:00+00:00"
+    assert module.command(resume_args(repo, "--claude-code", "AUTO")) == 130
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize("line", [
+    "You've hit your weekly limit · resets Sep 16 at 2pm (America/Detroit)",
+    "You've hit your daily limit · resets Sep 16, 2026 at 2pm (America/Detroit)",
+])
+def test_window_without_concrete_five_hour_reset_remains_excluded(tmp_path, monkeypatch, line):
+    repo, doc, _ = session(tmp_path, monkeypatch)
+    finish = "2026-12-24T23:37:15+00:00"
+    doc["attempts"].append({"agent": "claude_code", "stage": "planning", "model": "m1",
+                            "state": "REVOKED", "exit_code": 1, "failure": "SESSION_LIMIT",
+                            "finished_at": finish, "repo_before": "same", "repo_after": "same", "error": line})
+    module.record_failure(doc, "claude_code", "planning", "m1", "SESSION_LIMIT", finish)
+    monkeypatch.setattr(module, "now", lambda: "2026-12-25T03:00:00+00:00")
+    module.resume_provider_options(doc, arguments(repo, claude_code="AUTO"), repo)
+    assert doc["agents"]["claude_code"]["capacity"]["planning"]["reason"] == "SESSION_LIMIT"
+    assert doc["model_states"]["claude_code:m1"] == "EXHAUSTED"

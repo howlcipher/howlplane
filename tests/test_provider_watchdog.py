@@ -4,6 +4,8 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 from howlplane.control_plane.agent_execution import (
     PROVIDER_RETRY_AFTER_SECONDS_KEY,
     STALL_DETECTION_SILENT_OUTPUT_MODE,
@@ -191,3 +193,93 @@ def test_control_plane_only_activity_does_not_reset_semantic_timer():
     result = observer("", "", 120)
     assert result is not None
     assert result["reason"] == WATCHDOG_TERMINATION_STALL
+
+
+@pytest.mark.parametrize(
+    ("output", "expected_reason"),
+    [
+        (
+            "You've hit your 5-hour limit · resets 4:10pm (America/Detroit)",
+            WATCHDOG_TERMINATION_EXHAUSTION,
+        ),
+        (
+            "You've hit your weekly limit · resets Sep 16, 2pm (America/Detroit)",
+            WATCHDOG_TERMINATION_EXHAUSTION,
+        ),
+        (
+            "You've hit your Opus weekly limit",
+            WATCHDOG_TERMINATION_EXHAUSTION,
+        ),
+        (
+            "Daily limit reached!",
+            WATCHDOG_TERMINATION_EXHAUSTION,
+        ),
+        (
+            "You've hit your Opus limit · resets 3:45pm",
+            WATCHDOG_TERMINATION_EXHAUSTION,
+        ),
+        # "4:10 PM" is rewritten to "<elapsed> PM" by normalize_terminal_text before matching.
+        (
+            "You've hit your 5-hour limit · resets 4:10 PM (America/Detroit)",
+            WATCHDOG_TERMINATION_EXHAUSTION,
+        ),
+        (
+            "You've hit your Opus limit · resets 3:45pm is an example.",
+            None,
+        ),
+        (
+            "You've hit your 5-hour limit · resets 4:10pm (America/Detroit) is the example in the runbook.",
+            None,
+        ),
+        (
+            "The worker mentioned a 5-hour limit while explaining provider windows.",
+            None,
+        ),
+        (
+            "5-hour limit resets every afternoon",
+            None,
+        ),
+    ],
+)
+def test_trusted_terminal_provider_signal_matches_window_limit_control_lines(
+    output,
+    expected_reason,
+):
+    signal = trusted_terminal_provider_signal(output, "", provider_id="claude_code")
+    if expected_reason is None:
+        assert signal is None
+    else:
+        assert signal is not None
+        assert signal["reason"] == expected_reason
+
+
+
+@pytest.mark.parametrize("tail,stops", [
+    (" · resets 9:10pm (America/Detroit)\n", True),
+    (" is an example.\n", False),
+])
+def test_claude_watchdog_waits_for_complete_window_line(tail, stops):
+    observer = ProviderStreamObserver("claude_code", 120, lambda: "clean", streams_progress_events=False)
+    prefix = "You've hit your 5-hour limit"
+    assert observer(prefix, "", 0) is None
+    assert (observer(prefix + tail, "", 1) is not None) is stops
+
+
+def test_other_provider_does_not_stop_on_claude_window_line():
+    observer = ProviderStreamObserver("codex", 120, lambda: "clean")
+    assert observer("You've hit your 5-hour limit · resets 9:10pm (America/Detroit)\n", "", 0) is None
+
+
+def test_watchdog_stopped_claude_keeps_concrete_reset(tmp_path):
+    from howlplane.control_plane.synthesis.provider_pool import claude_result_reset_at
+    line = "You've hit your 5-hour limit · resets 9:10pm (America/Detroit)"
+    program = f"import time; print({line!r}, flush=True); time.sleep(10)"
+    backend = SubprocessAgentBackend(
+        "claude_code", sys.executable,
+        lambda *_args, **_kwargs: [sys.executable, "-u", "-c", program],
+    )
+    observer = ProviderStreamObserver("claude_code", 120, lambda: "clean", streams_progress_events=False)
+    result = backend.execute(_task(), tmp_path, watchdog_callback=observer)
+    assert result.metadata[WATCHDOG_TERMINATION_KEY] == WATCHDOG_TERMINATION_EXHAUSTION
+    assert ProviderPoolManager.classify_result("claude_code", result) == ProviderFailureClass.SESSION_LIMIT
+    assert claude_result_reset_at(result, "2026-12-24T23:37:15+00:00") == "2026-12-25T02:10:00+00:00"

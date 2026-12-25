@@ -640,3 +640,15 @@ def test_opt_in_auth_probe_never_runs_without_the_minimal_environment(tmp_path, 
 
     assert section["authenticated"] is None and section["detail"] == readiness.OPT_IN_DETAIL
     assert invocations(log) == []
+
+
+
+def test_precise_claude_session_limit_keeps_competing_quota():
+    moment = datetime(2026, 12, 24, 23, 37, tzinfo=timezone.utc)
+    readiness.record_session_outcome("claude_code", "UNKNOWN", "QUOTA_EXHAUSTED", at=moment,
+                                     reset_at="2026-12-26T00:00:00+00:00")
+    readiness.record_session_outcome("claude_code", "UNKNOWN", "SESSION_LIMIT", at=moment,
+                                     reset_at="2026-12-25T02:10:00+00:00")
+    record = readiness.load_cache()["claude_code"]
+    limits = readiness.active_limits(record, datetime(2026, 12, 25, 3, tzinfo=timezone.utc))
+    assert [item["reason"] for item in limits] == ["QUOTA_EXHAUSTED"]
