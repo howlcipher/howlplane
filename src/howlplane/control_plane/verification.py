@@ -10,13 +10,14 @@ from dataclasses import dataclass, field, asdict, fields
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 import yaml
 
 from howlplane.control_plane.hygiene_policy import (
@@ -44,6 +45,18 @@ VALID_OVERALL_STATUSES = {"unverified", "passed", "failed", "partial"}
 # this value (issues.md #28).
 DEFAULT_STEP_TIMEOUT_SECONDS = 300
 FAILURE_CLASS_TIMEOUT = "timeout"
+_ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def split_leading_env_assignments(cmd_args: List[str]) -> Tuple[Dict[str, str], List[str]]:
+    """Splits leading POSIX KEY=VALUE assignments from argv, stopping at the first non-assignment."""
+    env: Dict[str, str] = {}
+    for index, token in enumerate(cmd_args):
+        if not _ENV_ASSIGNMENT.match(token):
+            return env, list(cmd_args[index:])
+        key, _, value = token.partition("=")
+        env[key] = value
+    return env, []
 
 
 def valid_timeout_seconds(value: Any) -> bool:
@@ -273,12 +286,24 @@ class VerificationPlan(DataClassSerializationMixin):
         else:
             cmd_args = list(step.command)
 
+        leading_env, exec_args = split_leading_env_assignments(cmd_args)
+
         start_time = time.time()
+        if not exec_args:
+            step.duration_seconds = round(time.time() - start_time, 3)
+            step.exit_code = 127
+            step.stderr = (
+                "Verification command has no executable: it is empty or "
+                "contains only environment assignments."
+            )
+            step.status = "failed"
+            return
+
         env = os.environ.copy()
         target_root = Path(cwd).resolve() if cwd else Path.cwd()
 
         # Hygiene provider integrity check
-        if step.category == "repository_hygiene" or (cmd_args and "slopslint" in cmd_args[0]):
+        if step.category == "repository_hygiene" or "slopslint" in exec_args[0]:
             ok, msg, prov_meta = HygienePolicyClassifier.verify_provider_integrity(
                 executable_name="slopslint",
                 pinned_version=PINNED_SLOPSLINT_VERSION,
@@ -291,8 +316,8 @@ class VerificationPlan(DataClassSerializationMixin):
                 step.status = "failed"
                 return
             # Use resolved absolute binary path to avoid PATH hijacking
-            if cmd_args and cmd_args[0] == "slopslint" and prov_meta.get("path"):
-                cmd_args[0] = prov_meta["path"]
+            if exec_args[0] == "slopslint" and prov_meta.get("path"):
+                exec_args[0] = prov_meta["path"]
 
         # Resolve Python interpreter deterministically for python-based commands
         try:
@@ -305,19 +330,17 @@ class VerificationPlan(DataClassSerializationMixin):
         except Exception:
             step.interpreter = sys.executable
 
-        # If command starts with python/pytest/flake8/bandit and we resolved a specific venv python
-        if cmd_args and cmd_args[0] in ("python", "python3") and step.interpreter:
-            cmd_args[0] = step.interpreter
-        elif cmd_args and cmd_args[0] in ("pytest", "flake8", "bandit", "mypy", "black", "pdoc") and step.interpreter:
-            candidate_bin = Path(step.interpreter).parent / cmd_args[0]
-            if candidate_bin.is_file() and os.access(candidate_bin, os.X_OK):
-                cmd_args[0] = str(candidate_bin)
+        env.update(leading_env)
 
-        cmd_display = (
-            " ".join(shlex.quote(c) for c in cmd_args)
-            if isinstance(cmd_args, list)
-            else str(cmd_args)
-        )
+        # If command starts with python/pytest/flake8/bandit and we resolved a specific venv python
+        if exec_args[0] in ("python", "python3") and step.interpreter:
+            exec_args[0] = step.interpreter
+        elif exec_args[0] in ("pytest", "flake8", "bandit", "mypy", "black", "pdoc") and step.interpreter:
+            candidate_bin = Path(step.interpreter).parent / exec_args[0]
+            if candidate_bin.is_file() and os.access(candidate_bin, os.X_OK):
+                exec_args[0] = str(candidate_bin)
+
+        cmd_display = " ".join(shlex.quote(c) for c in exec_args)
 
         from howlplane.control_plane.progress import track_operation
         try:
@@ -328,7 +351,7 @@ class VerificationPlan(DataClassSerializationMixin):
                 details=cmd_display,
                 role="verification",
             ):
-                res = _run_bounded(cmd_args, cwd, slopslint_env(env) if is_slopslint(cmd_args) else env,
+                res = _run_bounded(exec_args, cwd, slopslint_env(env) if is_slopslint(exec_args) else env,
                                    step.effective_timeout_seconds)
 
             step.duration_seconds = round(time.time() - start_time, 3)
