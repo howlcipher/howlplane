@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `ProjectAdapter.discover()` no longer crashes on a malformed, unreadable or wrong-typed `.ai-project.toml` or `project_manifest.yaml`. A manifest that cannot be used keeps `has_manifest` true, records `metadata["manifest_error"]` (error type and position, never file content) and falls back to stack heuristics; a broken `.ai-project.toml` does not fall through to `project_manifest.yaml`. An invalid field or command is ignored and listed in `metadata["manifest_warnings"]`, and valid fields beside it still apply. **Behavior change:** a manifest that is a symlink or not a regular file is refused, so a repository that symlinks its manifest must commit a regular file. Unusable `[tool.howlplane.verification.timeouts]` tables in `pyproject.toml` no longer crash discovery either.
 - Renew and validate coordinator lease ownership synchronously on verification entry, avoiding an expiry window before the first heartbeat.
 
 - A Claude CLI window limit ("You've hit your 5-hour limit · resets 4:10pm", and the weekly, Opus-weekly and daily forms) now classifies as `SESSION_LIMIT` in failure classification and the streamed watchdog, instead of `ENGINEERING_FAILURE`, which had excluded Claude for the rest of an orchestrate session. Complete control lines match. Concrete five-hour resets with a valid timezone are stored in session and readiness evidence, shown in reports, and permit explicit AUTO resume after the reset, including narrowly attributable historical misclassifications.
