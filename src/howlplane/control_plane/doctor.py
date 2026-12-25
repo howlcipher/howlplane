@@ -9,6 +9,7 @@ Checks:
 - Go toolchain availability (go binary and version)
 - Git repository status and hooks
 - Control plane evidence ledger integrity
+- Project manifest (.ai-project.toml) validity
 """
 
 from dataclasses import dataclass
@@ -17,9 +18,13 @@ import importlib
 import json
 import os
 from pathlib import Path
+import posixpath
+import re
 import shutil
+import stat
 import subprocess
 import sys
+import tomllib
 from typing import Any, Dict, List, Optional
 
 
@@ -364,6 +369,294 @@ def check_disk_space() -> DiagnosticCheck:
     return DiagnosticCheck(name="Disk Space", status="ok", message=f"{gb:.1f} GB free at {anchor}.")
 
 
+_MANIFEST_CHECK_NAME = "Project Manifest"
+_MANIFEST_FILENAME = ".ai-project.toml"
+_MANIFEST_VALIDATE_ACTION = "howlplane project validate .ai-project.toml"
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_DISALLOWED_CMD_METACHARS = ("&&", "||", ";", "|", "`", "$(")
+_MANIFEST_CAPABILITIES = frozenset({
+    "filesystem:none",
+    "filesystem:repository",
+    "filesystem:explicit_paths",
+    "filesystem:user_approved",
+    "network:none",
+    "network:public",
+    "network:allowlist",
+    "network:user_approved",
+    "process:none",
+    "process:test_only",
+    "process:project_commands",
+    "process:user_approved",
+    "browser:none",
+    "browser:read_only",
+    "browser:project",
+    "browser:user_approved",
+    "git:read",
+    "git:edit",
+    "git:commit",
+    "git:push",
+    "database:none",
+    "database:project",
+    "database:user_approved",
+    "secrets:none",
+    "secrets:named_reference",
+})
+
+
+def _str_list_error(field: str, value: Any) -> Optional[str]:
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        return f"field '{field}' must be a list of strings"
+    return None
+
+
+def _closed_table_error(section: str, value: Any, allowed: frozenset) -> Optional[str]:
+    if not isinstance(value, dict):
+        return f"section '{section}' must be a table"
+    unknown = sorted(set(value) - allowed)
+    if unknown:
+        return f"section '{section}' has unknown key {unknown[0]!r}"
+    return None
+
+
+def _context_error(context: Any) -> Optional[str]:
+    err = _closed_table_error("context", context, frozenset({"include", "exclude"}))
+    if err:
+        return err
+    for key in ("include", "exclude"):
+        if key not in context:
+            continue
+        field = f"context.{key}"
+        err = _str_list_error(field, context[key])
+        if err:
+            return err
+        for raw_path in context[key]:
+            if raw_path.startswith(("/", "\\", "~")) or _WINDOWS_DRIVE_RE.match(raw_path):
+                return f"field '{field}' must contain repository-relative paths only"
+            cleaned = posixpath.normpath(raw_path.replace("\\", "/"))
+            if cleaned == ".." or cleaned.startswith("../"):
+                return f"field '{field}' contains a path escaping the repository root"
+    return None
+
+
+def _commands_error(commands: Any) -> Optional[str]:
+    if not isinstance(commands, dict):
+        return "section 'commands' must be a table"
+    for cmd_name in sorted(commands):
+        argv = commands[cmd_name]
+        if not isinstance(argv, list) or not argv:
+            return f"field 'commands' entry {cmd_name!r} must be a non-empty list of strings"
+        for arg in argv:
+            if not isinstance(arg, str) or not arg:
+                return f"field 'commands' entry {cmd_name!r} must contain non-empty strings"
+            for token in _DISALLOWED_CMD_METACHARS:
+                if token in arg:
+                    return (
+                        f"field 'commands' entry {cmd_name!r} contains disallowed "
+                        f"shell metacharacter {token!r}"
+                    )
+    return None
+
+
+def _security_error(security: Any) -> Optional[str]:
+    err = _closed_table_error("security", security, frozenset({"capabilities"}))
+    if err:
+        return err
+    if "capabilities" in security:
+        err = _str_list_error("security.capabilities", security["capabilities"])
+        if err:
+            return err
+        for cap in security["capabilities"]:
+            if cap not in _MANIFEST_CAPABILITIES:
+                return f"field 'security.capabilities' contains unknown capability {cap!r}"
+    return None
+
+
+def _routing_error(routing: Any) -> Optional[str]:
+    if not isinstance(routing, dict):
+        return "section 'routing' must be a table"
+    for task_type in sorted(routing):
+        if _str_list_error(f"routing.{task_type}", routing[task_type]):
+            return f"field 'routing' entry {task_type!r} must be a list of strings"
+    return None
+
+
+def _verification_error(verification: Any) -> Optional[str]:
+    err = _closed_table_error("verification", verification, frozenset({"timeouts"}))
+    if err:
+        return err
+    if "timeouts" not in verification:
+        return None
+    timeouts = verification["timeouts"]
+    if not isinstance(timeouts, dict):
+        return "field 'verification.timeouts' must be a table"
+    from howlplane.control_plane.verification import VALID_STEP_CATEGORIES, valid_timeout_seconds
+
+    for category in sorted(timeouts):
+        if category not in VALID_STEP_CATEGORIES:
+            return f"field 'verification.timeouts' has unknown category {category!r}"
+        if not valid_timeout_seconds(timeouts[category]):
+            return f"field 'verification.timeouts' category {category!r} must be a finite positive number"
+    return None
+
+
+def _manifest_error(data: Any) -> Optional[str]:
+    if not isinstance(data, dict):
+        return "manifest root must be a table"
+    if "schema_version" not in data:
+        return "missing required field 'schema_version' (expected integer 1)"
+    version = data["schema_version"]
+    if type(version) is not int or version != 1:
+        return "field 'schema_version' must be integer 1"
+    if "name" not in data:
+        return "missing required field 'name' (expected non-empty string)"
+    name = data["name"]
+    if not isinstance(name, str) or not name.strip():
+        return "field 'name' must be a non-empty string"
+    for list_field in ("project_type", "skills"):
+        if list_field in data:
+            err = _str_list_error(list_field, data[list_field])
+            if err:
+                return err
+    section_checks = (
+        ("context", _context_error),
+        ("commands", _commands_error),
+        ("security", _security_error),
+        ("routing", _routing_error),
+        ("verification", _verification_error),
+    )
+    for section, checker in section_checks:
+        if section in data:
+            err = checker(data[section])
+            if err:
+                return err
+    return None
+
+
+def _first_schema_error(validator: Any, instance: Any, prefix: str = "") -> Optional[str]:
+    errors = sorted(
+        validator.iter_errors(instance),
+        key=lambda e: ([str(p) for p in e.absolute_path], e.message),
+    )
+    if not errors:
+        return None
+    err = errors[0]
+    parts = [str(p) for p in err.absolute_path]
+    if prefix:
+        parts = [prefix, *parts]
+    loc = ".".join(parts)
+    msg = err.message
+    if len(msg) > 200:
+        msg = msg[:197] + "..."
+    return f"{loc}: {msg}" if loc else msg
+
+
+def _load_manifest_schema(filename: str) -> Optional[Dict[str, Any]]:
+    try:
+        from howlplane.control_plane.resources import data_file
+
+        schema = json.loads(data_file("schemas", filename).read_text(encoding="utf-8"))
+    except (ImportError, OSError, ValueError):
+        return None
+    return schema if isinstance(schema, dict) else None
+
+
+def _manifest_schema_error(data: Dict[str, Any]) -> Optional[str]:
+    try:
+        from jsonschema import Draft202012Validator
+        from jsonschema.exceptions import SchemaError
+    except ImportError:
+        return None
+    manifest_schema = _load_manifest_schema("ai-project.schema.json")
+    capability_schema = _load_manifest_schema("capability.schema.json")
+    try:
+        if manifest_schema is not None:
+            err = _first_schema_error(Draft202012Validator(manifest_schema), data)
+            if err:
+                return err
+        if capability_schema is not None:
+            security = data.get("security")
+            caps = security.get("capabilities") if isinstance(security, dict) else None
+            if isinstance(caps, list):
+                cap_validator = Draft202012Validator(capability_schema)
+                for idx, cap in enumerate(caps):
+                    err = _first_schema_error(cap_validator, cap, f"security.capabilities[{idx}]")
+                    if err:
+                        return err
+    except SchemaError:
+        return None
+    return None
+
+
+def _manifest_warning(message: str, action: str) -> DiagnosticCheck:
+    return DiagnosticCheck(
+        name=_MANIFEST_CHECK_NAME,
+        status="warning",
+        message=message,
+        details={"action": action},
+    )
+
+
+def check_project_manifest(repo_root: Path) -> DiagnosticCheck:
+    """Read-only: validate an optional .ai-project.toml manifest without following symlinks."""
+    manifest_path = Path(repo_root) / _MANIFEST_FILENAME
+    try:
+        st = os.lstat(manifest_path)
+    except FileNotFoundError:
+        return DiagnosticCheck(
+            name=_MANIFEST_CHECK_NAME,
+            status="ok",
+            message="No .ai-project.toml manifest found (optional).",
+        )
+    except OSError as exc:
+        return _manifest_warning(
+            f"Could not inspect .ai-project.toml: {exc}.",
+            "Check permissions on .ai-project.toml and re-run 'howlplane doctor'.",
+        )
+
+    if stat.S_ISLNK(st.st_mode):
+        return _manifest_warning(
+            ".ai-project.toml is a symlink; refusing to follow it.",
+            "Replace .ai-project.toml with a regular file.",
+        )
+    if not stat.S_ISREG(st.st_mode):
+        return _manifest_warning(
+            ".ai-project.toml is not a regular file.",
+            "Replace .ai-project.toml with a regular file.",
+        )
+
+    try:
+        raw = manifest_path.read_bytes()
+    except OSError as exc:
+        return _manifest_warning(
+            f"Could not read .ai-project.toml: {exc}.",
+            "Check read permissions on .ai-project.toml and re-run 'howlplane doctor'.",
+        )
+
+    try:
+        data = tomllib.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        return _manifest_warning(
+            f"Invalid TOML in .ai-project.toml: {exc}.",
+            "Fix the TOML syntax in .ai-project.toml and run 'howlplane project validate .ai-project.toml'.",
+        )
+
+    error = _manifest_error(data) or _manifest_schema_error(data)
+    if error is not None:
+        return _manifest_warning(
+            f"Invalid .ai-project.toml manifest: {error}.",
+            _MANIFEST_VALIDATE_ACTION,
+        )
+
+    return DiagnosticCheck(
+        name=_MANIFEST_CHECK_NAME,
+        status="ok",
+        message=(
+            f"Valid .ai-project.toml manifest "
+            f"(project={data['name']}, schema_version={data['schema_version']})."
+        ),
+    )
+
+
 def check_linger() -> Optional[DiagnosticCheck]:
     """Linux/systemd only: without linger the Factory stops when the user logs out.
 
@@ -413,6 +706,7 @@ def run_diagnostics(
     checks.append(check_context_library())
     checks.append(check_state_dir())
     checks.append(check_disk_space())
+    checks.append(check_project_manifest(root))
     linger = check_linger()
     if linger is not None:
         checks.append(linger)

@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- `howlplane doctor` now includes a read-only `Project Manifest` check (`check_project_manifest`) that treats a missing `.ai-project.toml` as optional (`ok`), refuses symlinks and non-regular files, and validates present manifests against `schemas/ai-project.schema.json` and `schemas/capability.schema.json` plus Python `ai.project_manifest/v1` and `ai.capability/v1` invariants (for wheel installs without top-level `schemas/`). Problems report as non-blocking warnings with actionable fixes.
+
 ### Fixed
 
 - A Claude CLI window limit ("You've hit your 5-hour limit · resets 4:10pm", and the weekly, Opus-weekly and daily forms) now classifies as `SESSION_LIMIT` in failure classification and the streamed watchdog, instead of `ENGINEERING_FAILURE`, which had excluded Claude for the rest of an orchestrate session. Complete control lines match. Concrete five-hour resets with a valid timezone are stored in session and readiness evidence, shown in reports, and permit explicit AUTO resume after the reset, including narrowly attributable historical misclassifications.
