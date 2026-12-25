@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Sequence, TextIO
 
 from howlplane.control_plane import agent_readiness, workspace_trust
@@ -26,6 +26,7 @@ from howlplane.control_plane.ci_coverage import uncovered_ci_checks
 from howlplane.control_plane.context_library import apply_to_prompt as apply_context_library
 from howlplane.control_plane.agent_execution import (
     AgentBackendRegistry,
+    claude_window_reset_at,
     BUDGET_DERIVED_KEY,
     LAUNCH_OUTCOME_KEY,
     LAUNCH_OUTCOME_NOT_INSTALLED,
@@ -39,7 +40,7 @@ from howlplane.control_plane.git_env import guarded_git_args
 from howlplane.control_plane.presentation.errors import OperatorError, OperatorFailure
 from howlplane.control_plane.presentation.redact import redact_operator_text
 from howlplane.control_plane.provider_execution_profile import command_to_bash_specifier, is_mutating_role
-from howlplane.control_plane.synthesis.provider_pool import ProviderPoolManager
+from howlplane.control_plane.synthesis.provider_pool import ProviderPoolManager, claude_result_reset_at
 from howlplane.control_plane.stage_observation import observe_operation
 from howlplane.control_plane.task_spec import TaskSpec
 
@@ -311,9 +312,10 @@ class SessionProgress:
         self.last_change_at = self.clock()
         self._write("SELECT", f"{AGENT_NAMES.get(agent, agent)} selected as orchestrator")
 
-    def limit(self, agent: str, model: str, reason: str) -> None:
+    def limit(self, agent: str, model: str, reason: str, reset_at: str | None = None) -> None:
         self.last_change_at = self.clock()
-        self._write("LIMIT", f"{agent}/{model} reached {reason.lower().replace('_', ' ')}")
+        suffix = f"; resets {reset_at}" if reset_at else ""
+        self._write("LIMIT", f"{agent}/{model} reached {reason.lower().replace('_', ' ')}{suffix}")
 
     def checkpoint(self, task_id: str) -> None:
         self._write("CHECKPOINT", f"Preserved task {task_id} state")
@@ -905,7 +907,7 @@ def permission_grant_gap(result: Any, stage: str) -> list[str]:
 
 
 def record_failure(doc: dict[str, Any], agent: str, role: str, model: str, failure: str, at: str | None = None,
-                   grant_gap: bool = False) -> dict[str, Any] | None:
+                   grant_gap: bool = False, reset_at: str | None = None) -> dict[str, Any] | None:
     """Apply one failed attempt to session evidence. Returns the role exclusion it created, if any."""
     state = agent_record(doc, agent)
     if failure in ATTEMPT_TIMEOUT_FAILURES:
@@ -936,12 +938,15 @@ def record_failure(doc: dict[str, Any], agent: str, role: str, model: str, failu
         state["state"] = "DEGRADED"
     entry = {"state": "EXHAUSTED" if failure in CAPACITY_FAILURES else "FAILED", "reason": failure,
              "model": model, "evidence_time": at or now(), "scope": "session"}
+    if failure == "SESSION_LIMIT" and reset_at:
+        entry["reset_at"] = reset_at
     state["capacity"][role] = entry
     return entry
 
 
 def capacity_reason(entry: dict[str, Any]) -> str:
-    return {"SESSION_LIMIT": "session limit reached"}.get(entry["reason"], f"failed earlier this session ({entry['reason']})")
+    reason = {"SESSION_LIMIT": "session limit reached"}.get(entry["reason"], f"failed earlier this session ({entry['reason']})")
+    return f"{reason}; resets {entry['reset_at']}" if entry.get("reset_at") else reason
 
 
 def default_execution_budget() -> dict[str, int]:
@@ -1877,6 +1882,10 @@ def run(doc: dict[str, Any], path: Path, repo: Path, progress: SessionProgress |
             if result.success and stage == "acceptance" and not mutated and not result.stdout.strip().endswith("ACCEPTANCE_STATUS: ACCEPTED"):
                 assignment["state"] = "REVOKED"
                 assignment["failure"] = "ACCEPTANCE_REJECTED_OR_UNCONFIRMED"
+            if agent == "claude_code" and assignment["failure"] == "SESSION_LIMIT":
+                reset = claude_result_reset_at(result, assignment["finished_at"])
+                if reset:
+                    assignment["reset_at"] = reset
             grant_gap = (permission_grant_gap(result, stage)
                          if assignment["failure"] == "EXECUTION_PERMISSION_REQUIRED" else [])
             if grant_gap:
@@ -1902,7 +1911,8 @@ def run(doc: dict[str, Any], path: Path, repo: Path, progress: SessionProgress |
             elif assignment["failure"] is None or assignment["failure"] in UNAVAILABLE_FAILURES | MODEL_LIMIT_FAILURES | (
                     {"EXECUTION_PERMISSION_REQUIRED"} if is_mutating_role(stage) and not grant_gap else set()):
                 agent_readiness.record_session_outcome(agent, model, assignment["failure"],
-                                                       detail=f"{result.error_message or ''}\n{result.stderr}")
+                                                       detail=f"{result.error_message or ''}\n{result.stderr}",
+                                                       reset_at=assignment.get("reset_at"))
             if assignment["state"] == "SUCCEEDED":
                 record_capability_success(doc, agent)
                 if stage == "planning":
@@ -1954,7 +1964,8 @@ def run(doc: dict[str, Any], path: Path, repo: Path, progress: SessionProgress |
                 progress._write("FAIL", f"{AGENT_NAMES.get(agent, agent)} {stage} failed: {assignment['failure']}{no_change_detail}")
             # Record the failure before choosing a replacement: the next
             # candidate list must already exclude what this attempt proved.
-            exclusion = record_failure(doc, agent, stage, model, assignment["failure"], grant_gap=bool(grant_gap))
+            exclusion = record_failure(doc, agent, stage, model, assignment["failure"], assignment["finished_at"],
+                                       grant_gap=bool(grant_gap), reset_at=assignment.get("reset_at"))
             if progress:
                 if assignment["failure"] in WORKSPACE_TRUST_FAILURES:
                     progress._write("TRUST", f"{AGENT_NAMES.get(agent, agent)} requires workspace trust for {repo}; "
@@ -1966,7 +1977,7 @@ def run(doc: dict[str, Any], path: Path, repo: Path, progress: SessionProgress |
                 elif exclusion:
                     progress.role_excluded(agent, stage, exclusion)
                 if assignment["failure"] in MODEL_LIMIT_FAILURES:
-                    progress.limit(agent, model, assignment["failure"])
+                    progress.limit(agent, model, assignment["failure"], assignment.get("reset_at"))
                 progress.checkpoint(doc["id"][:8])
             if before != after:
                 doc["reconciliation"] = {"at": now(), "needs_validation": True, "from": agent, "stage": stage}
@@ -2140,7 +2151,7 @@ def report(doc: dict[str, Any]) -> int:
         print(f"Timeout guidance: {doc['timeout_hint']}")
     if doc.get("exclusions") and (is_final(doc) or doc["status"] == "HANDOFF REQUIRED"):
         print(f"Excluded {doc['exclusions']['stage']} workers: {json.dumps(doc['exclusions']['agents'])}")
-    print(f"Failures: {json.dumps([{'stage': a['stage'], 'agent': a['agent'], 'model': a['model'], 'failure': a.get('failure')} for a in doc['attempts'] if a.get('failure')])}")
+    print(f"Failures: {json.dumps([{'stage': a['stage'], 'agent': a['agent'], 'model': a['model'], 'failure': a.get('failure'), **({'reset_at': a['reset_at']} if a.get('reset_at') else {})} for a in doc['attempts'] if a.get('failure')])}")
     if doc["status"] == "HANDOFF REQUIRED" and doc.get("stage") == "acceptance" and any(
             a.get("failure") == "ACCEPTANCE_REJECTED_OR_UNCONFIRMED" for a in doc["attempts"]):
         print("Next: the orchestrator rejected acceptance (verdict below). Address what it names in the repository, then run\n"
@@ -2174,6 +2185,73 @@ def invalid_session_report(doc: Any, reason: str, repo: Path) -> int:
     return 1
 
 
+def reconcile_claude_windows(doc: dict[str, Any], previous: dict[str, Any], current: dict[str, Any]) -> None:
+    """Release only positively attributed, elapsed five-hour exclusions on AUTO resume."""
+    if current["state"] not in {"AVAILABLE", "DEGRADED"}:
+        return
+    moment = agent_readiness.parse_time(now())
+    attempts = [item for item in doc["attempts"] if item["agent"] == "claude_code"]
+    released = []
+    for role, entry in list(previous["capacity"].items()):
+        attempt = next((item for item in reversed(attempts) if item["stage"] == role), None)
+        if not attempt or attempt.get("state") != "REVOKED" or attempt.get("model") != entry.get("model"):
+            continue
+        failure = attempt.get("failure")
+        if failure != entry.get("reason") or failure not in {"SESSION_LIMIT", "ENGINEERING_FAILURE"}:
+            continue
+        finished = agent_readiness.parse_time(attempt.get("finished_at"))
+        observed = agent_readiness.parse_time(entry.get("evidence_time"))
+        if not finished or not observed or not timedelta(0) <= observed - finished <= timedelta(seconds=1):
+            continue
+        if entry.get("scope") != "session":
+            continue
+        model = attempt["model"]
+        if any(limit.rsplit(":", 1)[0] == model for limit in current["readiness"]["model_limits"]):
+            continue
+        if failure == "ENGINEERING_FAILURE":
+            if (entry.get("state") != "FAILED" or type(attempt.get("exit_code")) is not int
+                    or attempt["exit_code"] <= 0 or not attempt.get("repo_before")
+                    or attempt["repo_before"] != attempt.get("repo_after")
+                    or doc["model_states"].get(f"claude_code:{model}") == "EXHAUSTED"):
+                continue
+            reset_at = claude_window_reset_at(attempt.get("error"), attempt.get("finished_at"), legacy=True)
+        else:
+            if entry.get("state") != "EXHAUSTED" or entry.get("reset_at") != attempt.get("reset_at"):
+                continue
+            reset_at = attempt.get("reset_at")
+        reset = agent_readiness.parse_time(reset_at)
+        if not reset or not finished < reset <= finished + timedelta(hours=5) or reset > moment:
+            continue
+        del previous["capacity"][role]
+        doc.setdefault("capacity_recoveries", []).append({
+            "agent": "claude_code", "stage": role, "model": model,
+            "reason": failure, "reset_at": reset_at, "released_at": now(),
+        })
+        released.append(attempt)
+    for attempt in released:
+        if attempt["failure"] != "SESSION_LIMIT":
+            continue
+        model = attempt["model"]
+        key = f"claude_code:{model}"
+        if doc["model_states"].get(key) != "EXHAUSTED":
+            continue
+        if any(entry.get("model") == model and entry.get("reason") in MODEL_LIMIT_FAILURES
+               for entry in previous["capacity"].values()):
+            continue
+        # Each model exhaustion must be accounted for by a released attempt.
+        # A quota or rate stop, or a newer session stop with no matching release,
+        # keeps the model excluded.
+        latest = next((item for item in reversed(attempts) if item["model"] == model), None)
+        if latest not in released:
+            continue
+        if any(item["model"] == model and item.get("failure") in {"QUOTA_EXHAUSTED", "RATE_LIMITED"}
+               for item in attempts):
+            continue
+        if any(limit.rsplit(":", 1)[0] == model for limit in current["readiness"]["model_limits"]):
+            continue
+        del doc["model_states"][key]
+
+
 def resume_provider_options(doc: dict[str, Any], args: argparse.Namespace, repo: Path) -> None:
     """Apply explicit resume choices without erasing session failure evidence."""
     options = {agent: getattr(args, agent, None) for agent in AGENTS}
@@ -2192,6 +2270,8 @@ def resume_provider_options(doc: dict[str, Any], args: argparse.Namespace, repo:
             previous["state"] = option
             continue
         current = refreshed[agent]
+        if agent == "claude_code":
+            reconcile_claude_windows(doc, previous, current)
         current["capacity"] = previous["capacity"]
         if previous["capabilities"].get("scope") == "session":
             if previous["capabilities"]["unattended_execution"] is False:

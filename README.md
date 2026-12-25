@@ -85,7 +85,10 @@ howlplane orchestrate resume --repo /path/to/project \
 `UNAVAILABLE` excludes a provider and `RESERVED` holds it out. Explicit `AUTO`
 refreshes that provider's installed CLI, cached readiness and workspace trust
 without invoking it. Fresh negative readiness and session capability, capacity,
-model and timeout exclusions remain binding. Omitted provider options preserve
+model and timeout exclusions remain binding. A Claude five-hour CLI limit with a
+valid timezone and clock records its UTC reset time. A repeated stop within the displayed reset minute waits until the next minute. Once that time has passed,
+explicit `--claude-code AUTO` can release the matching session capacity and model
+exclusions, including narrowly identified historical misclassifications. Omitted provider options preserve
 the recorded availability. An unavailable explicitly selected orchestrator fails
 actionably before dispatch; `--orchestrator AUTO` returns selection to routing
 while retaining the selected lead until an actual takeover. A recorded rejection

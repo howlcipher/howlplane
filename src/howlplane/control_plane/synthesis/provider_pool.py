@@ -27,6 +27,9 @@ from howlplane.control_plane.agent_execution import (
     TERMINAL_PROVIDER_ERROR_KEY,
     TOOL_PERMISSION_DENIED,
     TOOL_PERMISSION_KEY,
+    TRUSTED_SESSION_WINDOW_LIMIT_PATTERN,
+    strip_ansi,
+    claude_window_reset_at,
     WATCHDOG_TERMINATION_KEY,
     WATCHDOG_TERMINATION_STALL,
     PROVIDER_RETRY_AFTER_SECONDS_KEY,
@@ -112,8 +115,8 @@ TASK_SUITABILITY_PREFERENCES: Dict[str, List[str]] = {
 EXHAUSTION_PATTERNS: Dict[str, List[str]] = {
     "claude_code": [
         "usage limit reached",
-        "you've hit your weekly limit",
-        "you've hit your daily limit",
+        # Weekly and daily limits are matched as complete control lines by TRUSTED_SESSION_WINDOW_LIMIT_PATTERN;
+        # as substrings they also matched prose that only quoted them.
         "you've hit your limit",
         "rate limit exceeded",
         "quota exceeded",
@@ -208,10 +211,11 @@ _TERMINAL_HARD_FAILURE_PATTERNS = (
         ProviderFailureClass.SESSION_LIMIT,
         (
             re.compile(
-                r"(?:error:\s*)?you(?:\'|’)ve hit your (?:session |daily |weekly |monthly )?limit"
+                r"(?:error:\s*)?you(?:\'|’)ve hit your (?:session |monthly )?limit"
                 r"(?:\s*·\s*resets? .+)?[.!]?",
                 re.IGNORECASE,
             ),
+            TRUSTED_SESSION_WINDOW_LIMIT_PATTERN,
             # Codex: "ERROR: You've hit your usage limit. Upgrade to Pro (...) or try again
             # at 8:01 PM." The line carries a vendor upsell and reset time after the stop
             # sentence; read as auth because the transcript said "unauthorized" (DOG-039).
@@ -302,6 +306,26 @@ def _terminal_text_candidates(result: AgentExecutionResult) -> List[str]:
     return candidates
 
 
+def claude_result_reset_at(result: AgentExecutionResult, finished_at: str) -> Optional[str]:
+    """Read the same bounded terminal evidence used by failure classification."""
+    if result.success:
+        return None
+    if (result.metadata or {}).get(TOOL_PERMISSION_KEY) == TOOL_PERMISSION_DENIED:
+        structured = (result.metadata or {}).get(TERMINAL_PROVIDER_ERROR_KEY)
+        candidates = [structured] if isinstance(structured, str) else []
+        if result.exit_code != 0:
+            candidates.extend(_last_nonempty_line(text) for text in (result.error_message, result.stderr))
+    else:
+        candidates = _terminal_text_candidates(result)
+    for line in candidates:
+        if line:
+            normalized = " ".join(strip_ansi(line).split())
+            if any(pattern.fullmatch(normalized) for _, patterns in _TERMINAL_HARD_FAILURE_PATTERNS
+                   for pattern in patterns):
+                return claude_window_reset_at(line, finished_at)
+    return None
+
+
 def _classify_structured_terminal_hard_failure(
     result: AgentExecutionResult,
 ) -> Optional[ProviderFailureClass]:
@@ -313,7 +337,7 @@ def _classify_structured_terminal_hard_failure(
         return envelope
     structured = (result.metadata or {}).get(TERMINAL_PROVIDER_ERROR_KEY)
     if isinstance(structured, str) and structured.strip():
-        normalized = " ".join(structured.strip().split())
+        normalized = " ".join(strip_ansi(structured).split())
         for failure_class, patterns in _TERMINAL_HARD_FAILURE_PATTERNS:
             if any(pattern.fullmatch(normalized) for pattern in patterns):
                 return failure_class
@@ -321,7 +345,7 @@ def _classify_structured_terminal_hard_failure(
         for text in (result.error_message, result.stderr):
             line = _last_nonempty_line(text)
             if line:
-                normalized = " ".join(line.split())
+                normalized = " ".join(strip_ansi(line).split())
                 for failure_class, patterns in _TERMINAL_HARD_FAILURE_PATTERNS:
                     if any(pattern.fullmatch(normalized) for pattern in patterns):
                         return failure_class
@@ -333,7 +357,7 @@ def _classify_terminal_hard_failure(
 ) -> Optional[ProviderFailureClass]:
     """Classifies only anchored provider stop signals, never transcript prose."""
     for text in _terminal_text_candidates(result):
-        normalized = " ".join(text.split())
+        normalized = " ".join(strip_ansi(text).split())
         for failure_class, patterns in _TERMINAL_HARD_FAILURE_PATTERNS:
             if any(pattern.fullmatch(normalized) for pattern in patterns):
                 return failure_class
