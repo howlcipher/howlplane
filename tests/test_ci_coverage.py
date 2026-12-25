@@ -238,3 +238,81 @@ def test_node_tool_setup_steps_are_not_checks(tmp_path):
         "npx playwright install --with-deps\nnode --version\nnpm run build\nnpx tsc --noEmit\nnpm run lint",
     ])
     assert uncovered_ci_checks(tmp_path, []) == ["npm run lint", "npx tsc"]
+
+
+@pytest.mark.parametrize(
+    ("run_line", "expected"),
+    [
+        ("env PYTHONNOUSERSITE=1 pytest -q", ["pytest"]),
+        ("env -u FOO python3 scripts/test_seo.py", ["python3 scripts/test_seo.py"]),
+        ("/usr/bin/env python3 -m mypy src/", ["mypy"]),
+        ("/bin/env python3.13 -m ruff check .", ["ruff"]),
+        ("env -i --chdir sub -- A=1 timeout 60 ruff check .", ["ruff"]),
+        ("env --unset=FOO python3.14 -m flake8 src/", ["flake8"]),
+        ("python3.12 -m pytest", ["pytest"]),
+        ("/opt/venv/bin/python3.12 scripts/test_seo.py", ["python3.12 scripts/test_seo.py"]),
+        ("python3 -u scripts/test_seo.py", ["python3 scripts/test_seo.py"]),
+        ("python3 -W ignore scripts/test_seo.py", ["python3 scripts/test_seo.py"]),
+        ("python3 -X dev scripts/test_seo.py", ["python3 scripts/test_seo.py"]),
+        ("python3 -Wignore scripts/test_seo.py", ["python3 scripts/test_seo.py"]),
+        ("python3 --check-hash-based-pycs default scripts/test_seo.py", ["python3 scripts/test_seo.py"]),
+        ("python3 -- scripts/test_seo.py", ["python3 scripts/test_seo.py"]),
+        ("python3 -W ignore -m pytest", ["pytest"]),
+        ("python3 -Im pytest", ["pytest"]),
+        ("python3 -mblack .", ["black"]),
+        ("env", []),
+        ("env FOO=1", []),
+        ("env -u FOO", []),
+        ("./env pytest", []),
+        ("python3 - scripts/test_seo.py", []),
+        ("python3 -c pass scripts/test_seo.py", []),
+        ("python3 -m http.server scripts/test_seo.py", []),
+        ("sh -c true scripts/verify.sh", []),
+        ("python3-config scripts/test_seo.py", []),
+    ],
+)
+def test_ci_env_versioned_python_and_launcher_flags(
+    tmp_path: Path, run_line: str, expected: list[str],
+):
+    _workflow(tmp_path, "ci.yml", [run_line])
+    assert uncovered_ci_checks(tmp_path, []) == expected
+
+
+@pytest.mark.parametrize(
+    ("ci_line", "label", "verify_cmd", "covered"),
+    [
+        ("python3 scripts/test_seo.py", "python3 scripts/test_seo.py",
+         ["env", "-u", "FOO", "python3", "scripts/test_seo.py"], True),
+        ("python3 scripts/test_seo.py", "python3 scripts/test_seo.py",
+         ["/usr/bin/env", "python3.12", "scripts/test_seo.py"], True),
+        ("python3 scripts/test_seo.py", "python3 scripts/test_seo.py",
+         ["/opt/venv/bin/python3.12", "scripts/test_seo.py"], True),
+        ("python3 scripts/test_seo.py", "python3 scripts/test_seo.py",
+         ["python3", "-u", "scripts/test_seo.py"], True),
+        ("python3 scripts/test_seo.py", "python3 scripts/test_seo.py",
+         ["python3", "-W", "ignore", "scripts/test_seo.py"], True),
+        ("python3 scripts/test_seo.py", "python3 scripts/test_seo.py",
+         ["python3", "-X", "dev", "scripts/test_seo.py"], True),
+        ("python3 scripts/test_seo.py", "python3 scripts/test_seo.py",
+         ["env"], False),
+        ("python3 scripts/test_seo.py", "python3 scripts/test_seo.py",
+         ["python3", "-c", "pass", "scripts/test_seo.py"], False),
+        ("python3 scripts/test_seo.py", "python3 scripts/test_seo.py",
+         ["python3", "-m", "http.server", "scripts/test_seo.py"], False),
+        ("bash scripts/verify.sh", "bash scripts/verify.sh",
+         ["sh", "-euo", "pipefail", "scripts/verify.sh"], True),
+        ("bash scripts/verify.sh", "bash scripts/verify.sh",
+         ["env", "A=1", "bash", "scripts/verify.sh"], True),
+        ("bash scripts/verify.sh", "bash scripts/verify.sh",
+         ["sh", "-c", "true", "scripts/verify.sh"], False),
+        ("pytest -q", "pytest",
+         ["env", "PYTHONNOUSERSITE=1", "python3.12", "-m", "pytest", "-q"], True),
+    ],
+)
+def test_verify_env_versioned_python_and_launcher_flags(
+    tmp_path: Path, ci_line: str, label: str, verify_cmd: list[str], covered: bool,
+):
+    _workflow(tmp_path, "ci.yml", [ci_line])
+    assert uncovered_ci_checks(tmp_path, []) == [label]
+    expected = [] if covered else [label]
+    assert uncovered_ci_checks(tmp_path, [verify_cmd]) == expected

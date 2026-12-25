@@ -15,8 +15,6 @@ _SIMPLE_TOOLS = frozenset({
 })
 # Binaries `npx` runs that are checks in their own right; `playwright` only as `playwright test`.
 _NPX_CHECKS = frozenset({"eslint", "jest", "vitest", "mocha", "tsc", "prettier", "playwright"})
-# Commands that run a script given as their first non-flag argument.
-_LAUNCHERS = frozenset({"bash", "sh", "python", "python3", "node"})
 # Marks a key that names a script path, matched by position (run directly or by a launcher), not as any word.
 SCRIPT = "@script"
 _SUBCOMMAND_TOOLS: dict[str, frozenset[str]] = {
@@ -25,6 +23,10 @@ _SUBCOMMAND_TOOLS: dict[str, frozenset[str]] = {
 }
 _NODE_PKG_MANAGERS = frozenset({"npm", "pnpm", "yarn"})
 _SCRIPT_KEYWORDS = ("test", "check", "lint", "verify")
+_ENV_COMMANDS = frozenset({"env", "/usr/bin/env", "/bin/env"})
+_ENV_VALUE_FLAGS = frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"})
+_PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?")
+_PYTHON_VALUE_FLAGS = frozenset({"-W", "-X", "--check-hash-based-pycs"})
 _TIMEOUT_VALUE_FLAGS = frozenset({"-k", "--kill-after", "-s", "--signal"})
 _NICE_VALUE_FLAGS = frozenset({"-n", "--adjustment"})
 _MAKE_VALUE_FLAGS = frozenset({
@@ -133,6 +135,8 @@ def _strip_prefixes(tokens: list[str]) -> list[str]:
             if tok.count("$(") > tok.count(")") or tok.count("`") % 2 == 1:
                 return []
             index += 1
+        elif tok in _ENV_COMMANDS:
+            index = _skip_wrapper(tokens, index, _ENV_VALUE_FLAGS)
         elif tok == "timeout":
             index = _skip_wrapper(tokens, index, _TIMEOUT_VALUE_FLAGS, consume_arg=True)
         elif tok == "nice":
@@ -142,16 +146,30 @@ def _strip_prefixes(tokens: list[str]) -> list[str]:
     return tokens[index:]
 
 
-def _python_module(args: list[str]) -> str | None:
+def _is_python(tool: str) -> bool:
+    return _PYTHON.fullmatch(tool) is not None
+
+
+def _python_target(args: list[str]) -> tuple[str | None, str | None]:
     it = iter(args)
     for tok in it:
-        if tok == "-m":
-            return next(it, None)
-        if tok == "-c" or not tok.startswith("-"):
-            return None
-        if tok in {"-W", "-X"}:
+        if tok == "--":
+            return (None, next(it, None) or None)
+        if tok == "-":
+            return (None, None)
+        if not tok.startswith("-"):
+            return (None, tok)
+        if tok in _PYTHON_VALUE_FLAGS:
             next(it, None)
-    return None
+        elif tok.startswith(("--", "-W", "-X")):
+            continue
+        else:
+            before_m, sep, attached = tok.partition("m")
+            if "c" in before_m:
+                return (None, None)
+            if sep:
+                return (attached or next(it, None), None)
+    return (None, None)
 
 
 def _make_target(args: list[str]) -> str | None:
@@ -168,24 +186,29 @@ def _make_target(args: list[str]) -> str | None:
     return None
 
 
-def _parse_shell(tool: str, args: list[str]) -> tuple[str, tuple[str, ...]] | None:
-    script: str | None = None
+def _shell_script(args: list[str]) -> str | None:
     it = iter(args)
     for tok in it:
         if tok == "--":
-            script = next(it, None)
-            break
+            return next(it, None) or None
         if tok.startswith(("-", "+")):
             if not tok.startswith("--") and "c" in tok:
                 return None
             if not tok.startswith("--") and tok.endswith("o"):
                 next(it, None)
             continue
-        script = tok
-        break
-    if not script:
-        return None
-    return _keyword_script(f"{tool} {script}", script)
+        return tok
+    return None
+
+
+def _launched_script(tool: str, args: list[str]) -> str | None:
+    if _is_python(tool):
+        return _python_target(args)[1]
+    if tool in {"bash", "sh"}:
+        return _shell_script(args)
+    if tool == "node":
+        return next((tok for tok in args if not tok.startswith("-")), None)
+    return None
 
 
 def _keyword_script(label: str, script: str) -> tuple[str, tuple[str, ...]] | None:
@@ -230,11 +253,11 @@ def _parse_check(tokens: list[str]) -> tuple[str, tuple[str, ...]] | None:
         return None
     tool = Path(tokens[0]).name
     args = tokens[1:]
-    if tool in {"python", "python3"}:
-        if args and not args[0].startswith("-") and args[0].endswith(".py"):
+    if _is_python(tool):
+        mod, script = _python_target(args)
+        if script and script.endswith(".py"):
             # `python3 tests/browser_test.py`: the HowlNotes browser layer that session fd23fc16 missed.
-            return _keyword_script(f"{tool} {args[0]}", args[0])
-        mod = _python_module(args)
+            return _keyword_script(f"{tool} {script}", script)
         return (mod, (mod,)) if mod in _SIMPLE_TOOLS else None
     if tool in _SIMPLE_TOOLS:
         return (tool, (tool,))
@@ -246,14 +269,12 @@ def _parse_check(tokens: list[str]) -> tuple[str, tuple[str, ...]] | None:
         return _parse_node_manager(tool, args)
     if tool == "npx":
         return _parse_npx(args)
-    if tool == "node":
-        script = next((tok for tok in args if not tok.startswith("-")), None)
-        return _keyword_script(f"node {script}", script) if script else None
     if tool == "make":
         target = _make_target(args)
         return (f"make {target}", ("make", target)) if target else ("make", ("make",))
-    if tool in {"bash", "sh"}:
-        return _parse_shell(tool, args)
+    script = _launched_script(tool, args)
+    if script:
+        return _keyword_script(f"{tool} {script}", script)
     if "/" in tokens[0]:
         # A script run directly, for example `./scripts/test.sh`.
         return _keyword_script(tokens[0], tokens[0])
@@ -343,10 +364,8 @@ def _runs_script(segment: list[str], path: str) -> bool:
         return False
     if _normalize_path(words[0]) == path:
         return True
-    if Path(words[0]).name in _LAUNCHERS:
-        script = next((word for word in words[1:] if not word.startswith("-")), None)
-        return script is not None and _normalize_path(script) == path
-    return False
+    script = _launched_script(Path(words[0]).name, words[1:])
+    return script is not None and _normalize_path(script) == path
 
 
 def _has_in_order(words: list[str], keys: tuple[str, ...]) -> bool:
