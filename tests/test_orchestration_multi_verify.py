@@ -318,3 +318,165 @@ def test_every_verification_run_refreshes_the_gaps(tmp_path):
     doc = {"id": "pre", "verify_commands": [[sys.executable, "-c", "pass"]], "ci_coverage_gaps": ["stale"]}
     module.run_verification(doc, tmp_path, record_tests=False)  # a pre-check path that skips the main hook
     assert doc["ci_coverage_gaps"] == ["make lint"]
+
+
+def _checkpoint_session(tmp_path, monkeypatch, stage, verify, *, rework_rounds=0):
+    """Persist an unfinished session stopped at an unchanged review or acceptance checkpoint."""
+    repo = repository(tmp_path)
+    install_all(tmp_path, monkeypatch, models=("m1",))
+    (repo / "README").write_text("IMPL\n")
+    doc = module.setup(arguments(
+        repo, orchestrator="codex", policy="PLAN + EXECUTE + INDEPENDENT AUDIT",
+        verify=[verify] if verify else None, **only("codex", "claude_code"),
+    ), repo)
+    attempts = [
+        {"stage": "planning", "state": "SUCCEEDED", "agent": "codex", "model": "m1"},
+        {"stage": "implementation", "state": "SUCCEEDED", "agent": "codex", "model": "m1"},
+    ]
+    if stage == "acceptance":
+        attempts.append({"stage": "review", "state": "SUCCEEDED", "agent": "claude_code", "model": "m1"})
+        doc["audit"] = "CLEAN"
+    doc.update({
+        "stage": stage,
+        "status": "INTERRUPTED",
+        "implementer": "codex",
+        "attempts": attempts,
+        "rework_rounds": rework_rounds,
+    })
+    persist(doc)
+    return repo
+
+
+@pytest.mark.parametrize("stage", ["review", "acceptance"])
+@pytest.mark.parametrize("changed", [True, False])
+def test_resume_at_checkpoint_runs_only_changed_passing_verify(tmp_path, monkeypatch, stage, changed):
+    marker = tmp_path / "events.log"
+    old_cmd = _marker_cmd(marker, "old", 0)
+    resume_cmd = _marker_cmd(marker, "new", 0) if changed else old_cmd
+    repo = _checkpoint_session(tmp_path, monkeypatch, stage, old_cmd)
+
+    def execute(doc, role, agent, model, cwd):
+        assert "pending_resume_verification" not in doc
+        with marker.open("a") as handle:
+            handle.write(f"role:{role}\n")
+        return accepted(agent, role)
+
+    monkeypatch.setattr(module, "execute_assignment", execute)
+    assert module.command(arguments(repo, input="resume", orchestrator=None, verify=[resume_cmd])) == 0
+    roles = ["role:review", "role:acceptance"] if stage == "review" else ["role:acceptance"]
+    assert marker.read_text().splitlines() == (["new", *roles] if changed else roles)
+    saved = module.active_sessions(module.state_root(), repo, include_terminal=True)[0]
+    assert saved["status"] == "COMPLETE"
+    assert "pending_resume_verification" not in saved
+    assert any(t["command"] == resume_cmd and t["exit_code"] == 0 for t in saved["tests"]) is changed
+    assert all(t["command"] != old_cmd for t in saved["tests"])
+
+
+def _capture_dispatched_roles(monkeypatch):
+    dispatched = []
+    monkeypatch.setattr(
+        module, "execute_assignment",
+        lambda d, role, agent, model, cwd: dispatched.append(role) or accepted(agent, role),
+    )
+    return dispatched
+
+
+@pytest.mark.parametrize("stage", ["review", "acceptance"])
+@pytest.mark.parametrize("first_exit", [0, 1, "interrupted"])
+def test_resume_verification_mutation_requires_fresh_review(tmp_path, monkeypatch, stage, first_exit):
+    repo = _checkpoint_session(
+        tmp_path, monkeypatch, stage, [sys.executable, "-c", "pass"], rework_rounds=1,
+    )
+    exit_code = 1 if first_exit == 1 else 0
+    new_cmd = [
+        sys.executable, "-c",
+        "from pathlib import Path; p=Path('README'); same=p.read_text()=='UPDATED\\n'; "
+        f"p.write_text('UPDATED\\n'); raise SystemExit(0 if same else {exit_code})",
+    ]
+    dispatched = _capture_dispatched_roles(monkeypatch)
+    run_verify = module.run_verification
+
+    def interrupted(doc, cwd):
+        run_verify(doc, cwd)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as scoped:
+        if first_exit == "interrupted":
+            scoped.setattr(module, "run_verification", interrupted)
+        result = module.command(arguments(repo, input="resume", orchestrator=None, verify=[new_cmd]))
+
+    assert result == (130 if first_exit == "interrupted" else 2)
+    assert dispatched == []
+    saved = module.active_sessions(module.state_root(), repo, include_terminal=True)[0]
+    assert saved["status"] == ("INTERRUPTED" if first_exit == "interrupted" else "HANDOFF REQUIRED")
+    assert saved["stage"] == "implementation"
+    assert saved["reconciliation"]["needs_validation"] is True
+    if first_exit != "interrupted":
+        assert saved["reconciliation"]["verification"]["exit_code"] == first_exit
+    assert "audit" not in saved
+    assert saved["rework_rounds"] == 1
+
+    assert module.command(arguments(repo, input="resume", orchestrator=None)) == 0
+    assert dispatched == ["review", "acceptance"]
+
+
+@pytest.mark.parametrize("stage", ["review", "acceptance"])
+def test_resume_at_checkpoint_failing_new_verify_triggers_rework(tmp_path, monkeypatch, stage):
+    old_cmd = [sys.executable, "-c", "pass"]
+    new_cmd = [
+        sys.executable, "-c",
+        "import pathlib; raise SystemExit(0 if 'FIXED' in pathlib.Path('README').read_text() else 1)",
+    ]
+    repo = _checkpoint_session(tmp_path, monkeypatch, stage, old_cmd)
+    dispatched, rework_seen = [], []
+
+    def execute(doc, role, agent, model, cwd):
+        dispatched.append(role)
+        if role == "implementation":
+            rework_seen.append(dict(doc.get("rework") or {}))
+            (cwd / "README").write_text("FIXED\n")
+        return accepted(agent, role)
+
+    monkeypatch.setattr(module, "execute_assignment", execute)
+    assert module.command(arguments(repo, input="resume", orchestrator=None, verify=[new_cmd])) == 0
+    assert dispatched == ["implementation", "review", "acceptance"]
+    assert len(rework_seen) == 1 and rework_seen[0]["source"] == "verification"
+    saved = module.active_sessions(module.state_root(), repo, include_terminal=True)[0]
+    assert saved["status"] == "COMPLETE"
+    assert saved["rework_rounds"] == 1
+    assert "pending_resume_verification" not in saved
+
+
+@pytest.mark.parametrize("stage", ["review", "acceptance"])
+@pytest.mark.parametrize("rework_rounds, bad_kind", [
+    (module.MAX_REWORK_ROUNDS, "failing"),
+    (0, "not_runnable"),
+])
+def test_resume_at_checkpoint_failing_new_verify_hands_off_when_rework_unavailable(
+        tmp_path, monkeypatch, capsys, stage, rework_rounds, bad_kind):
+    old_cmd = [sys.executable, "-c", "pass"]
+    repo = _checkpoint_session(tmp_path, monkeypatch, stage, old_cmd, rework_rounds=rework_rounds)
+    bad_cmd = (
+        [sys.executable, "-c", "raise SystemExit(1)"]
+        if bad_kind == "failing"
+        else [str(repo / "no-such-runner")]
+    )
+    dispatched = _capture_dispatched_roles(monkeypatch)
+
+    assert module.command(arguments(repo, input="resume", orchestrator=None, verify=[bad_cmd])) == 2
+    assert "Status: HANDOFF REQUIRED" in capsys.readouterr().out
+    assert dispatched == []
+    saved = module.active_sessions(module.state_root(), repo, include_terminal=True)[0]
+    assert saved["status"] == "HANDOFF REQUIRED"
+    assert saved["stage"] == stage
+    assert saved.get("pending_resume_verification") is True
+    failure = saved["validation_failure"]
+    assert failure["command"] == bad_cmd
+    assert failure["rework_rounds"] == rework_rounds
+    assert failure["not_runnable"] is (bad_kind == "not_runnable")
+    assert failure["exit_code"] == (127 if bad_kind == "not_runnable" else 1)
+
+    # A subsequent unchanged resume without a fix still fails closed rather than skipping ahead.
+    assert module.command(arguments(repo, input="resume", orchestrator=None)) == 2
+    assert "Status: HANDOFF REQUIRED" in capsys.readouterr().out
+    assert dispatched == []
