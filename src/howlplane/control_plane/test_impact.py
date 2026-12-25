@@ -11,20 +11,20 @@ checks that the decision is complete and internally consistent.
 """
 
 import json
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from jsonschema import Draft202012Validator
 
 from howlplane.control_plane.evidence_ledger import EvidenceEntry, EvidenceLedger
+from howlplane.control_plane.resources import data_file
 
 TIA_SCHEMA_VERSION = "howlplane.test_impact_assessment/v1"
 TIA_ACTION = "test_impact_assessed"
-_SCHEMA_PATH = Path(__file__).resolve().parents[3] / "schemas" / "test-impact-assessment.schema.json"
 
 
 def _validator() -> Draft202012Validator:
-    return Draft202012Validator(json.loads(_SCHEMA_PATH.read_text(encoding="utf-8")))
+    schema_path = data_file("schemas", "test-impact-assessment.schema.json")
+    return Draft202012Validator(json.loads(schema_path.read_text(encoding="utf-8")))
 
 
 def validate_assessment(document: Any) -> List[str]:

@@ -1,10 +1,13 @@
 """Test Impact Assessment: a structured, validated evidence record that ship checks can require."""
 
 import json
+import os
+import stat
+from pathlib import Path
 
 import pytest
 
-from howlplane.control_plane import test_impact as tia
+from howlplane.control_plane import resources, test_impact as tia
 from howlplane.control_plane.cli import main
 from howlplane.control_plane.evidence_ledger import EvidenceLedger
 
@@ -89,7 +92,24 @@ def test_latest_assessment_wins_and_a_corrupted_one_fails_closed(tmp_path):
     assert document is None and "invalid" in reason
 
 
-def test_cli_record_then_check(tmp_path, capsys):
+@pytest.fixture(params=["source", "installed"])
+def schema_location(request, tmp_path, monkeypatch):
+    if request.param == "installed":
+        canonical_schema = resources.CHECKOUT_ROOT / "schemas" / "test-impact-assessment.schema.json"
+        read_text = Path.read_text
+
+        def read_installed_file(path, *args, **kwargs):
+            if path == canonical_schema:
+                raise FileNotFoundError(path)
+            return read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", read_installed_file)
+        monkeypatch.setattr(resources, "CHECKOUT_ROOT", tmp_path / "not-a-checkout")
+        monkeypatch.chdir(tmp_path)
+        assert not resources.is_checkout()
+
+
+def test_cli_record_then_check(tmp_path, capsys, schema_location):
     ledger = str(tmp_path / "l.jsonl")
     file = tmp_path / "tia.json"
     file.write_text(json.dumps(_doc()), encoding="utf-8")
@@ -98,16 +118,19 @@ def test_cli_record_then_check(tmp_path, capsys):
     assert "TIA_MISSING" in err and "howlplane tia record --task-id T-9" in err
     assert main(["tia", "record", "--task-id", "T-9", "--file", str(file), "--ledger-file", ledger, "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["recorded"] is True
+    if os.name == "posix":
+        assert stat.S_IMODE((tmp_path / "l.jsonl").stat().st_mode) == 0o600
     assert main(["tia", "check", "T-9", "--ledger-file", ledger, "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["ok"] is True
 
 
-def test_cli_record_rejects_an_incomplete_assessment(tmp_path, capsys):
+def test_cli_record_rejects_an_incomplete_assessment(tmp_path, capsys, schema_location):
     ledger = tmp_path / "l.jsonl"
     file = tmp_path / "tia.json"
     file.write_text(json.dumps(_doc(rationale="")), encoding="utf-8")
     assert main(["tia", "record", "--task-id", "T-9", "--file", str(file), "--ledger-file", str(ledger)]) == 1
-    assert "TIA_INVALID" in capsys.readouterr().err
+    error = capsys.readouterr().err
+    assert "TIA_INVALID" in error and "rationale" in error
     assert not ledger.exists() or ledger.read_text() == ""
 
 

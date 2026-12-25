@@ -177,6 +177,7 @@ def test_descriptor_matches_the_parser(capsys):
 
 
 def test_packaged_data_matches_the_repository_files():
+    assert ("schemas", "test-impact-assessment.schema.json") in resources.PACKAGED_FILES
     for parts in resources.PACKAGED_FILES:
         canonical = resources.CHECKOUT_ROOT.joinpath(*parts)
         packaged = resources.PACKAGED_ROOT.joinpath(*parts)
@@ -186,6 +187,9 @@ def test_packaged_data_matches_the_repository_files():
 def test_wheel_installs_find_packaged_data_and_keep_the_ledger_out_of_the_package(tmp_path, monkeypatch):
     monkeypatch.setattr(resources, "CHECKOUT_ROOT", tmp_path / "not-a-checkout")
     assert resources.data_file("integrations", "howlframe", "candidate_evaluator.hfbc").is_file()
+    parts = ("schemas", "test-impact-assessment.schema.json")
+    assert resources.data_file(*parts) == resources.PACKAGED_ROOT.joinpath(*parts)
+    assert resources.data_file(*parts).is_file()
     monkeypatch.setattr(evidence_ledger, "is_checkout", lambda: False)
     monkeypatch.setenv("HOWLPLANE_HOME", str(tmp_path / "home"))
     assert evidence_ledger.default_ledger_path() == tmp_path / "home" / "logs" / "control_plane" / "evidence_ledger.jsonl"
