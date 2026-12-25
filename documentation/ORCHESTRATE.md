@@ -121,6 +121,10 @@ If the commands modify the repository, the session hands off at implementation
 with previous review and acceptance evidence invalidated. An explicit resume
 validates the changed tree and obtains a fresh review before acceptance.
 
+Verification renews the persisted coordinator lease before starting any command
+and periodically during long commands. If the initial renewal cannot establish
+lease ownership, no verification command runs.
+
 The verification command gets 300 seconds by default. A longer required gate,
 such as a full regression suite, needs `--verify-timeout SECONDS` (1 to 3600,
 refused rather than clamped outside that range), on a new session or on

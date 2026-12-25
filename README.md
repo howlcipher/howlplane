@@ -93,6 +93,9 @@ the recorded availability. An unavailable explicitly selected orchestrator fails
 actionably before dispatch; `--orchestrator AUTO` returns selection to routing
 while retaining the selected lead until an actual takeover. A recorded rejection
 still prevents shopping for another acceptance verdict.
+Verification renews the coordinator lease before running commands and during
+long checks. A superseded or unwritable lease prevents verification from starting.
+
 Changed verification commands on resume run before review or acceptance. A
 repository change during that verification requires fresh validation and review.
 AGY's explicit print-timeout diagnostic is treated as incomplete work even
