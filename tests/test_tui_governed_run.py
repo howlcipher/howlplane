@@ -13,6 +13,7 @@ import re
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -77,6 +78,16 @@ def task_entries(root, task_id):
     return [json.loads(line) for line in ledger.read_text().splitlines() if task_id in line]
 
 
+def _wait_for_path(path: Path, timeout: float = 30.0, interval: float = 0.05) -> None:
+    """Polls until ``path`` exists or raises AssertionError after ``timeout`` seconds."""
+    deadline = time.monotonic() + timeout
+    while not path.exists():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError(f"timed out after {timeout}s waiting for {path}")
+        time.sleep(min(interval, remaining))
+
+
 def test_run_reaches_the_owner_boundary_and_shows_the_commands(tmp_path):
     box = fake_agent_sandbox(tmp_path, agent_body="echo hello > hello.txt\nexit 0")
     before = checkout_ledger_lines()
@@ -108,6 +119,7 @@ def test_cancel_stops_the_run_and_records_it(tmp_path):
         confirm_run(fd)
         assert b"running (/cancel)" in read_until(fd, b"running (/cancel)")
         assert b"Progress:" in read_until(fd, b"Progress:", timeout=60)
+        _wait_for_path(box["marker"], timeout=30, interval=0.05)
         os.write(fd, b"/cancel\r")
         screen = unwrap(read_until(fd, b"Code:      RUN_CANCELLED", timeout=120).decode(errors="replace"))
     finally:
