@@ -724,6 +724,9 @@ class HumanLifecycleManager:
         if decision == "rejected" and task_spec.current_state in ("failed", "cancelled"):
             raise TaskAlreadyClosedError(task_id, task_spec.current_state, existing)
 
+        if decision == "rejected" and task_spec.current_state == "complete":
+            raise InvalidTaskStateError(f"Task '{task_id}' is already COMPLETE and cannot be rejected.")
+
         if existing and (not reason or reason == existing.reason):
             return run_dir, task_spec, None, None, None, None
 
@@ -855,7 +858,8 @@ class HumanLifecycleManager:
         Records an explicit human rejection for a task.
         Enforces fail-closed behavior, transitions task to FAILED, and records evidence.
         A prior approval raises ContradictoryDecisionError. Otherwise, failed or
-        cancelled tasks raise TaskAlreadyClosedError before any writes.
+        cancelled tasks raise TaskAlreadyClosedError and complete tasks raise
+        InvalidTaskStateError before any writes.
         """
         run_dir, task_spec, current_fp, dp_sha, triggers, changeops_dec_id = cls._prepare_decision(
             target_repo, task_id, "rejected", reason=reason
