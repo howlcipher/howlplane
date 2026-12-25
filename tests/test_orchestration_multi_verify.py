@@ -739,3 +739,115 @@ def test_resume_at_checkpoint_failing_new_verify_hands_off_when_rework_unavailab
     assert module.command(arguments(repo, input="resume", orchestrator=None)) == 2
     assert "Status: HANDOFF REQUIRED" in capsys.readouterr().out
     assert dispatched == []
+
+
+@pytest.mark.parametrize("cli_args, expected_goal, expected_verify, tty", [
+    (["Build the feature", "--verify", "pytest"], "Build the feature", [["pytest"]], False),
+    (["--verify", "pytest", "--goal", "Build the feature"], "Build the feature", [["pytest"]], True),
+    (["--verify", "pytest", "--verify", "flake8 src", "--goal", "Build the feature"],
+     "Build the feature", [["pytest"], ["flake8", "src"]], False),
+    (["--goal", "resume"], "resume", [], False),
+    (["--goal", "inspect"], "inspect", [], False),
+    (["--goal", "discard"], "discard", [], False),
+    (["--verify", "pytest", "--", "Build the feature"], "Build the feature", [["pytest"]], False),
+])
+def test_explicit_goal_and_double_dash_start_sessions(
+        tmp_path, monkeypatch, cli_args, expected_goal, expected_verify, tty):
+    repo = repository(tmp_path)
+    install_all(tmp_path, monkeypatch, models=("m1",))
+    if tty:
+        monkeypatch.setattr(module.sys, "stdin", type("TTY", (), {"isatty": lambda self: True})())
+        monkeypatch.setattr("builtins.input", lambda *a: pytest.fail("explicit --goal must not prompt"))
+    captured = []
+    monkeypatch.setattr(module, "run", lambda doc, path, cwd, progress: captured.append(doc) or 0)
+
+    args = build_parser().parse_args(["orchestrate", "--repo", str(repo), *cli_args])
+    assert module.command(args) == 0
+    assert len(captured) == 1
+    assert captured[0]["goal"] == expected_goal
+    assert captured[0]["verify_command"] == (expected_verify[0] if expected_verify else None)
+    assert captured[0]["verify_commands"] == expected_verify
+
+
+@pytest.mark.parametrize("cli_args, tty, match", [
+    (["Other goal", "--goal", "Build the feature"], False, "cannot be combined"),
+    (["", "--goal", "Build the feature"], False, "cannot be combined"),
+    (["resume", "--goal", "Build the feature"], False, "cannot be combined"),
+    (["inspect", "--goal", "Build the feature"], False, "cannot be combined"),
+    (["discard", "--goal", "Build the feature"], False, "cannot be combined"),
+    (["--goal", ""], True, "must not be blank"),
+    (["--goal", "   "], True, "must not be blank"),
+    (["--goal", "\t\n"], True, "must not be blank"),
+])
+def test_explicit_goal_rejects_invalid_combinations_and_blanks_before_lock(
+        tmp_path, monkeypatch, cli_args, tty, match):
+    repo = repository(tmp_path)
+    if tty:
+        monkeypatch.setattr(module.sys, "stdin", type("TTY", (), {"isatty": lambda self: True})())
+        monkeypatch.setattr("builtins.input", lambda *a: pytest.fail("blank --goal must not prompt"))
+    monkeypatch.setattr(module, "locked", lambda *a: pytest.fail("must reject before acquiring session lock"))
+
+    args = build_parser().parse_args(["orchestrate", "--repo", str(repo), *cli_args])
+    with pytest.raises(module.OrchestrateRequestError, match=match):
+        module.command(args)
+
+
+@pytest.mark.parametrize("cli_args", [
+    ["--verify", "pytest", "Build the feature"],
+    ["--verify", "Build the user's feature"],
+    ["--verify", "pytest", "--verify", "Build the user's feature"],
+    ["--verify", "   "],
+    ["--verify", "pytest", "Build the feature", "--verify-timeout", "0"],
+])
+def test_missing_goal_hint_names_all_remedies_before_verify_normalization(tmp_path, monkeypatch, cli_args):
+    import re
+    from howlplane.control_plane.presentation.errors import explain
+
+    repo = repository(tmp_path)
+    install_all(tmp_path, monkeypatch, models=("m1",))
+    monkeypatch.setattr(module.sys, "stdin", type("NoTTY", (), {"isatty": lambda self: False})())
+
+    parsed = build_parser().parse_args(["orchestrate", "--repo", str(repo), *cli_args])
+    assert parsed.input is None
+    with pytest.raises(module.OrchestrateRequestError, match="A goal is required") as caught:
+        module.command(parsed)
+    hint = caught.value.next_action or ""
+    assert "--verify" in hint
+    assert "goal first before --verify" in hint
+    assert "with --goal" in hint
+    assert re.search(r"(?<!\S)--(?!\S)", hint)
+    assert "place -- before the positional goal" in hint
+    assert explain(caught.value).next_action == hint
+
+
+def test_missing_goal_without_verify_or_interactive_omits_hint_and_malformed_verify_still_fails(
+        tmp_path, monkeypatch):
+    repo = repository(tmp_path)
+    install_all(tmp_path, monkeypatch, models=("m1",))
+    monkeypatch.setattr(module.sys, "stdin", type("NoTTY", (), {"isatty": lambda self: False})())
+
+    plain = build_parser().parse_args(["orchestrate", "--repo", str(repo)])
+    with pytest.raises(module.OrchestrateRequestError, match="A goal is required") as plain_caught:
+        module.command(plain)
+    assert plain_caught.value.next_action is None
+
+    # Direct setup() callers that omit args.goal still get the swallowed-goal hint.
+    with pytest.raises(module.OrchestrateRequestError, match="A goal is required") as direct_caught:
+        module.setup(arguments(repo, input=None, verify=[["Build the user's feature"]]), repo)
+    assert "place -- before the positional goal" in (direct_caught.value.next_action or "")
+
+    # When a goal is explicitly supplied, malformed --verify still raises INVALID_VERIFICATION_COMMAND.
+    malformed = build_parser().parse_args([
+        "orchestrate", "--repo", str(repo), "--goal", "Build the feature",
+        "--verify", "Build the user's feature",
+    ])
+    with pytest.raises(module.OperatorFailure, match="No closing quotation"):
+        module.command(malformed)
+
+    # Interactive missing goal does not emit the non-interactive --verify hint.
+    monkeypatch.setattr(module.sys, "stdin", type("TTY", (), {"isatty": lambda self: True})())
+    monkeypatch.setattr("builtins.input", lambda *a: "")
+    interactive = build_parser().parse_args(["orchestrate", "--repo", str(repo), "--verify", "pytest"])
+    with pytest.raises(module.OrchestrateRequestError, match="A goal is required") as tty_caught:
+        module.command(interactive)
+    assert tty_caught.value.next_action is None

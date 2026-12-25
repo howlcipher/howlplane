@@ -1256,12 +1256,47 @@ def verification_timeout(value: Any) -> int | None:
     return int(value)
 
 
+def _explicit_goal(args: argparse.Namespace) -> str | None:
+    goal = getattr(args, "goal", None)
+    if goal is None:
+        return None
+    if getattr(args, "input", None) is not None:
+        raise OrchestrateRequestError(
+            "--goal cannot be combined with positional input or operations",
+            "Pass either a positional goal/operation or --goal, not both.",
+        )
+    cleaned = str(goal).strip()
+    if not cleaned:
+        raise OrchestrateRequestError(
+            "--goal must not be blank",
+            "Provide a non-empty goal with --goal.",
+        )
+    return cleaned
+
+
+def _missing_goal_error(has_verify: bool) -> OrchestrateRequestError:
+    if has_verify:
+        return OrchestrateRequestError(
+            "A goal is required",
+            next_action=(
+                "--verify accepts multiple tokens and may have consumed a trailing positional goal. "
+                "Put the goal first before --verify, pass it with --goal, or place -- before the positional goal."
+            ),
+        )
+    return OrchestrateRequestError("A goal is required")
+
+
 def setup(args: argparse.Namespace, repo: Path) -> dict[str, Any]:
-    verifies = verification_commands(args.verify, repo, literal=getattr(args, "verify_is_argv", False))
+    explicit_goal = _explicit_goal(args)
+    raw_verify = getattr(args, "verify", None)
+    supplied_goal = explicit_goal if explicit_goal is not None else args.input
+    interactive = sys.stdin.isatty() and not supplied_goal
+    if not supplied_goal and not interactive:
+        raise _missing_goal_error(bool(raw_verify))
+    verifies = verification_commands(raw_verify, repo, literal=getattr(args, "verify_is_argv", False))
     verify = verifies[0] if verifies else None
     verify_timeout = verification_timeout(getattr(args, "verify_timeout", None))
-    interactive = sys.stdin.isatty() and not args.input
-    goal = args.input or (question("1. Goal", "") if interactive else "")
+    goal = supplied_goal or question("1. Goal", "")
     if not goal:
         raise OrchestrateRequestError("A goal is required")
     lead = args.orchestrator or (question("2. Orchestrator (AUTO/agent)", "AUTO") if interactive else "AUTO")
@@ -2471,6 +2506,7 @@ def resume_provider_options(doc: dict[str, Any], args: argparse.Namespace, repo:
 
 
 def command(args: argparse.Namespace) -> int:
+    _explicit_goal(args)
     if getattr(args, "verification_only", False) and args.input != "resume":
         raise OrchestrateRequestError("Verification-only mode only resumes an existing acceptance checkpoint")
     repo = Path(args.repo or os.getcwd()).resolve()
@@ -2636,6 +2672,7 @@ def command(args: argparse.Namespace) -> int:
 def add_parser(subparsers: Any, common_parser: Any) -> None:
     parser = subparsers.add_parser("orchestrate", parents=[common_parser], help="Run a session-scoped agent workflow")
     parser.add_argument("input", nargs="?", help="Goal, resume, inspect, or discard")
+    parser.add_argument("--goal", help="Explicit goal for a new session (cannot be combined with positional input or operations)")
     parser.add_argument("--json", action="store_true", help="Machine-readable session inspection")
     parser.add_argument("--quiet", action="store_true", help="Only print the final report and errors")
     parser.add_argument("--no-progress", action="store_true", help="Disable task-level progress and local heartbeats")
