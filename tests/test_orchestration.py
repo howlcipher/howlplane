@@ -63,6 +63,44 @@ def test_reserved_agent_and_model_fallback(tmp_path, monkeypatch):
     assert all(agent != "claude_code" for agent, _ in module.candidates(doc, "planning"))
 
 
+
+def test_explicit_advertised_models_keep_auto_default(tmp_path, monkeypatch):
+    repo = repository(tmp_path)
+    enable_fake_codex(tmp_path, monkeypatch)
+    monkeypatch.setattr(module.agent_readiness, "cached_summaries", lambda: {})
+    monkeypatch.setattr(module.agent_readiness, "routing_models",
+                        lambda agent, *, explicit=False: ["astra", "sol"] if explicit else [])
+    doc = module.setup(arguments(repo, models="planning:codex:astra,implementation:codex:sol",
+                                 policy="PLAN + EXECUTE"), repo)
+    assert module.candidates(doc, "planning") == [("codex", "astra")]
+    assert module.candidates(doc, "implementation") == [("codex", "sol")]
+    assert module.candidates(doc, "acceptance") == [("codex", "UNKNOWN")]
+    doc["role_models"]["planning"]["codex"] = "unadvertised"
+    assert module.candidates(doc, "planning") == []
+    doc["fallbacks"]["planning"] = ["codex:astra"]
+    assert module.candidates(doc, "planning") == [("codex", "astra")]
+    doc["agents"]["codex"].pop("advertised_models")
+    assert module.candidates(doc, "planning") == []
+    module.resume_provider_options(doc, arguments(repo, codex="AUTO"), repo)
+    assert module.candidates(doc, "planning") == [("codex", "astra")]
+
+
+def test_explicit_model_probe_failure_is_ineligible(tmp_path, monkeypatch):
+    repo = repository(tmp_path)
+    enable_fake_codex(tmp_path, monkeypatch)
+    monkeypatch.setattr(module.agent_readiness, "cached_summaries", lambda: {})
+    def unreadable(agent, *, explicit=False):
+        raise OSError("unreadable model cache")
+    monkeypatch.setattr(module.agent_readiness, "routing_models", unreadable)
+    doc = module.setup(arguments(repo, models="planning:codex:astra"), repo)
+    assert module.candidates(doc, "planning") == []
+    assert module.candidates(doc, "implementation") == [("codex", "UNKNOWN")]
+    assert module.explicit_model_agents(
+        {"planning": {"codex": "AUTO"}},
+        {"acceptance": ["codex:unused"], "review": ["claude_code:UNKNOWN"]},
+    ) == set()
+
+
 def test_interactive_questionnaire_has_eight_questions(tmp_path, monkeypatch):
     repo = repository(tmp_path)
     monkeypatch.setattr(module.sys, "stdin", type("TTY", (), {"isatty": lambda self: True})())

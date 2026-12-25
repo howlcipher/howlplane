@@ -660,8 +660,28 @@ def discover_models(agent: str) -> list[str]:
         return []
 
 
+
+def discover_explicit_models(agent: str) -> list[str]:
+    """Use the advertised list for a named selection, with the same probe failure semantics."""
+    try:
+        return agent_readiness.routing_models(agent, explicit=True)
+    except (OSError, ValueError):
+        return []
+
+
+def explicit_model_agents(role_models: dict[str, dict[str, str]],
+                          fallbacks: dict[str, list[str]]) -> set[str]:
+    selected = {agent for models in role_models.values() for agent, model in models.items()
+                if model not in {"AUTO", "UNKNOWN"}}
+    selected.update(agent for role, items in fallbacks.items() if role != "acceptance"
+                    for agent, model in (item.split(":", 1) for item in items)
+                    if model not in {"AUTO", "UNKNOWN"})
+    return selected
+
+
 def inventory(availability: dict[str, str], repo: Path | None = None,
-              policy: str | None = None) -> dict[str, dict[str, Any]]:
+              policy: str | None = None,
+              explicit_model_agents: set[str] | None = None) -> dict[str, dict[str, Any]]:
     """Session start inventory. Cached readiness evidence informs it; nothing here sends a prompt.
 
     `local_only` forbids hosted egress, and every agent here is a hosted CLI, so
@@ -698,6 +718,11 @@ def inventory(availability: dict[str, str], repo: Path | None = None,
             "callable": installed,
             "state": state,
             "models": discover_models(agent) if installed and hosted and requested != "RESERVED" else [],
+            "advertised_models": (
+                discover_explicit_models(agent)
+                if installed and hosted and requested == "AUTO"
+                and agent in (explicit_model_agents or set()) else []
+            ),
             "capabilities": capabilities,
             "capacity": {},
             "readiness": readiness_digest(evidence),
@@ -753,8 +778,9 @@ def normalize_agent(agent: str, record: Any) -> dict[str, Any]:
     record.setdefault("backend", BINARIES.get(agent, agent))
     record.setdefault("installed", False)
     record.setdefault("callable", record["installed"])
-    if not isinstance(record.get("models"), list):
-        record["models"] = []
+    for field in ("models", "advertised_models"):
+        if not isinstance(record.get(field), list):
+            record[field] = []
     capabilities = record.get("capabilities")
     if not isinstance(capabilities, dict) or capabilities.get("unattended_execution") not in (None, True, False):
         record["capabilities"] = unknown_capabilities()
@@ -1111,7 +1137,8 @@ def candidates(doc: dict[str, Any], role: str) -> list[tuple[str, str]]:
         configured = doc["role_models"].get(role, {}).get(agent, "AUTO")
         discovered = agents[agent]["models"]
         if configured != "AUTO":
-            if configured not in discovered and configured not in doc.get("known_models", {}).get(agent, []):
+            if (configured not in discovered and configured not in agents[agent].get("advertised_models", [])
+                    and configured not in doc.get("known_models", {}).get(agent, [])):
                 continue
             models = [configured]
         else:
@@ -1126,6 +1153,7 @@ def candidates(doc: dict[str, Any], role: str) -> list[tuple[str, str]]:
             skip_reason = capability_skip_reason(doc, agent, role)
             if agents[agent]["state"] == "AVAILABLE" and skip_reason in (None, "explicit override") and (
                 model == "UNKNOWN" or model in agents[agent]["models"]
+                or model in agents[agent].get("advertised_models", [])
                 or model in doc.get("known_models", {}).get(agent, [])
             ) and doc["model_states"].get(item) != "EXHAUSTED" and not timed_out(doc, role, agent, model):
                 selected.append((agent, model))
@@ -1192,7 +1220,8 @@ def setup(args: argparse.Namespace, repo: Path) -> dict[str, Any]:
     snapshot = evidence(repo)
     token = uuid.uuid4().hex
     resolved_policy = workspace_trust.resolve_policy()
-    agents = inventory(availability, Path(snapshot["root"]), resolved_policy["policy"])
+    agents = inventory(availability, Path(snapshot["root"]), resolved_policy["policy"],
+                       explicit_model_agents(role_models, fallbacks))
     model_states = {f"{agent}:{limit.rsplit(':', 1)[0]}": "EXHAUSTED"
                     for agent, record in agents.items() for limit in record["readiness"]["model_limits"]}
     if lead != "AUTO" and agents[lead]["state"] != "AVAILABLE":
@@ -2151,7 +2180,8 @@ def resume_provider_options(doc: dict[str, Any], args: argparse.Namespace, repo:
     if any(option == "AUTO" for option in options.values()):
         refreshed = inventory({agent: "AUTO" if option == "AUTO" else "RESERVED"
                                for agent, option in options.items()},
-                              repo, session_trust_policy(doc))
+                              repo, session_trust_policy(doc),
+                              explicit_model_agents(doc["role_models"], doc["fallbacks"]))
     else:
         refreshed = {}
     for agent, option in options.items():

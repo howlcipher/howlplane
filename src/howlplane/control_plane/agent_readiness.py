@@ -795,10 +795,10 @@ def cached_summaries() -> dict[str, dict[str, Any]]:
     return {agent: summarize(agent, cache[agent]) for agent in AGENT_ORDER if isinstance(cache.get(agent), dict)}
 
 
-def routing_models(agent: str) -> list[str]:
-    """Models AUTO may pin for an agent. Codex and Claude run on the CLI's own default."""
+def routing_models(agent: str, *, explicit: bool = False) -> list[str]:
+    """Discover models for an explicit selection or an AUTO list-pinning agent."""
     spec = SPECS.get(agent)
-    if spec is None or not spec.route_listed_models:
+    if spec is None or (not explicit and not spec.route_listed_models):
         return []
     # `local_only` forbids the hosted model listing here exactly as in the doctor.
     hosted = hosted_probes_allowed()
