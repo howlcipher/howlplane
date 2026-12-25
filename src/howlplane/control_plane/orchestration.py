@@ -1677,10 +1677,11 @@ def expire_verdict_exclusions(doc: dict[str, Any]) -> None:
     doc.pop("exclusions", None)
 
 
-def reconcile(doc: dict[str, Any], repo: Path) -> None:
+def reconcile(doc: dict[str, Any], repo: Path, *, actual: dict[str, Any] | None = None) -> None:
     if doc["attempts"] and doc["attempts"][-1].get("state") == "ASSIGNED":
         doc["attempts"][-1].update({"state": "REVOKED", "failure": "INTERRUPTED_OR_STALE_LEASE", "finished_at": now()})
-    actual = evidence(repo)
+    if actual is None:
+        actual = evidence(repo)
     previous = doc["repository_evidence"]
     if fingerprint(actual) != fingerprint(previous):
         doc["reconciliation"] = {"recorded": fingerprint(previous), "actual": fingerprint(actual), "at": now(), "needs_validation": True}
@@ -1714,6 +1715,22 @@ def run_configured_verification(
         failed_cmd = verified["command"] if isinstance(verified["command"], str) else shlex.join(verified["command"])
         progress.validation(False, "Configured validation passed" if verified["exit_code"] == 0 else
                             f"Configured validation failed: `{failed_cmd}` exited {verified['exit_code']}")
+    after = evidence(repo) if clear_pending_resume else None
+    if after is not None and fingerprint(doc["repository_evidence"]) != fingerprint(after):
+        # This checkpoint's review evidence covers the pre-verification tree.
+        # Reconcile before persisting the changed tree so a later resume cannot
+        # treat that review as current.
+        reconcile(doc, repo, actual=after)
+        doc["reconciliation"]["reason"] = "resumed verification changed repository"
+        doc["reconciliation"]["verification"] = {
+            "command": verified["command"], "exit_code": verified["exit_code"],
+        }
+        doc["status"] = "HANDOFF REQUIRED"
+        checkpoint(doc, path, token, repo)
+        if progress:
+            progress.blocked("HANDOFF REQUIRED", "Verification changed the repository; resume to validate and review",
+                             f"howlplane orchestrate resume --repo {repo}")
+        return "handoff"
     if verified["exit_code"]:
         # A failing test is a finding about the implementation, as actionable as a reviewer's;
         # handing off at once left the user to rediscover what HowlPlane had just seen (DOG-026).
@@ -2512,6 +2529,10 @@ def command(args: argparse.Namespace) -> int:
         return run(doc, path, repo, progress)
     except KeyboardInterrupt:
         progress._write("INTERRUPT", "Stopping new dispatches and checkpointing session...")
+        if doc.get("pending_resume_verification"):
+            # An interrupted verifier may already have written files. Preserve
+            # the audited baseline until reconciliation invalidates it.
+            reconcile(doc, repo)
         doc["status"] = "INTERRUPTED"
         checkpoint(doc, path, doc["lease"]["token"], repo)
         progress._write("CHECKPOINT", f"Session can be resumed with: howlplane orchestrate resume --repo {repo}")

@@ -116,6 +116,10 @@ session status, or triggers rework. To cover a reported gap, add another
 `--verify` on start; on `resume`, explicit `--verify` flags replace the
 previous list, so repeat any existing commands you want to keep alongside the
 new ones.
+Changed commands at a review or acceptance checkpoint run before dispatch.
+If the commands modify the repository, the session hands off at implementation
+with previous review and acceptance evidence invalidated. An explicit resume
+validates the changed tree and obtains a fresh review before acceptance.
 
 The verification command gets 300 seconds by default. A longer required gate,
 such as a full regression suite, needs `--verify-timeout SECONDS` (1 to 3600,
