@@ -45,6 +45,53 @@ def test_json_is_structured_and_unstyled(product):
     assert {e["section"] for e in document["entries"]} >= {"System", "Workers", "Repository", "Factory"}
 
 
+_WORKER_VERIFICATION_CASES = (
+    (None, None, "sign-in and unattended use unverified"),
+    (None, True, "sign-in unverified"),
+    (True, None, "unattended use unverified"),
+    (True, True, "ready"),
+)
+
+
+@pytest.mark.parametrize("authenticated,unattended,detail", _WORKER_VERIFICATION_CASES)
+def test_doctor_reports_unverified_workers_as_ready(product, monkeypatch, authenticated, unattended, detail):
+    workers = [dict(WORKERS[0], authenticated=authenticated, unattended_execution=unattended), WORKERS[1]]
+    monkeypatch.setattr(agent_readiness, "evaluate", lambda *a, **k: workers)
+    code, out, _ = product.run("doctor")
+    assert code == 0
+    assert any(line.split()[1:] == ["Codex", *detail.split()] for line in out.splitlines())
+    if unattended is None:
+        assert "Factory usable, with gaps above" in " ".join(out.split())
+
+    code, out, _ = product.run("doctor", "--json")
+    document = json.loads(out)
+    worker = next(entry for entry in document["entries"]
+                  if entry["section"] == "Workers" and entry["label"] == "Codex")
+    assert code == 0 and document["ready"] is True
+    assert (worker["status"], worker["detail"]) == ("ok", detail)
+    assert document["factory"] == ("degraded" if unattended is None else "ready")
+
+    code, out, _ = product.run("doctor", "--ready")
+    assert (code, out.strip()) == (0, "READY")
+
+
+@pytest.mark.parametrize("authenticated,unattended,detail", _WORKER_VERIFICATION_CASES)
+def test_agents_doctor_reports_worker_verification(product, monkeypatch, authenticated, unattended, detail):
+    worker = agent_readiness.summarize("codex", {"local": {"installed": True}})
+    worker.update(authenticated=authenticated, unattended_execution=unattended)
+    monkeypatch.setattr(agent_readiness, "evaluate", lambda *a, **k: [worker])
+    code, out, _ = product.run("agents", "doctor")
+    assert code == 0
+    expected_detail = [] if (authenticated and unattended) else detail.split()
+    assert any(line.split() == ["Codex", "READY", *expected_detail] for line in out.splitlines())
+
+    code, out, _ = product.run("agents", "doctor", "--json")
+    entry, = json.loads(out)["agents"]
+    assert code == 0
+    assert entry["authenticated"] is authenticated
+    assert entry["unattended_execution"] is unattended
+
+
 def test_outside_a_repository_is_not_ready_with_the_git_fix(product, tmp_path, monkeypatch):
     elsewhere = tmp_path / "plain"
     elsewhere.mkdir()
