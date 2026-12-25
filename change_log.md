@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- Honor explicitly selected models advertised by agent readiness while retaining the CLI default for automatic Codex and Cursor routing.
+
 ## [0.2.0] - 2026-12-22
 
 ### Security
