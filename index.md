@@ -93,6 +93,8 @@ the recorded availability. An unavailable explicitly selected orchestrator fails
 actionably before dispatch; `--orchestrator AUTO` returns selection to routing
 while retaining the selected lead until an actual takeover. A recorded rejection
 still prevents shopping for another acceptance verdict.
+Changed verification commands on resume run before review or acceptance. A
+repository change during that verification requires fresh validation and review.
 AGY's explicit print-timeout diagnostic is treated as incomplete work even
 when its process exits zero. Partial changes must pass the existing timeout
 candidate verification or failover path before they can advance.
