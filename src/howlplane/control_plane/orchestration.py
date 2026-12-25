@@ -60,6 +60,8 @@ READ_ONLY_ROLES = frozenset({"planning", "review", "acceptance"})
 # its read-only sandbox, Claude gets only Read/Grep/Glob, Cursor uses plan/ask, Devin `auto`
 # auto-approves read-only tools only.
 READ_ONLY_UNENFORCED = AgentBackendRegistry.read_only_unenforced()
+READ_ONLY_UNENFORCED_REASON = "its CLI does not enforce read-only operation"
+INTERACTIVE_OVERRIDE_REASON = "previously required interactive permission"
 ROLES = ("planning", "implementation", "review", "acceptance")
 AGENT_STATES = {"AVAILABLE", "DEGRADED", "UNAVAILABLE", "RESERVED"}
 UNAVAILABLE_FAILURES = {"MISSING_EXECUTABLE", "AUTHENTICATION_REQUIRED", "PROVIDER_UNAVAILABLE"}
@@ -307,8 +309,13 @@ class SessionProgress:
     def excluded(self, agent: str, reason: str) -> None:
         self._write("EXCLUDED", f"{AGENT_NAMES.get(agent, agent)}: {reason}")
 
-    def explicit_override_warning(self, agent: str) -> None:
-        self._write("WARNING", f"{AGENT_NAMES.get(agent, agent)} previously required interactive permission; explicit selection overrides AUTO exclusion")
+    def explicit_override_warning(self, agent: str, reason: str | None = None) -> None:
+        name = AGENT_NAMES.get(agent, agent)
+        detail = (reason or "").strip()
+        if not detail or detail == INTERACTIVE_OVERRIDE_REASON:
+            self._write("WARNING", f"{name} {INTERACTIVE_OVERRIDE_REASON}; explicit selection overrides AUTO exclusion")
+        else:
+            self._write("WARNING", f"{name}: {detail}; explicit selection overrides AUTO exclusion")
 
     def selected_orchestrator(self, agent: str) -> None:
         self.last_change_at = self.clock()
@@ -1138,7 +1145,7 @@ def capability_skip_reason(doc: dict[str, Any], agent: str, role: str) -> str | 
     if role in READ_ONLY_ROLES and agent in READ_ONLY_UNENFORCED:
         if role != "review" and doc.get("requested_orchestrator") == agent:
             return "explicit override"
-        return "its CLI does not enforce read-only operation"
+        return READ_ONLY_UNENFORCED_REASON
     if state["capabilities"]["unattended_execution"] is not False:
         return None
     if doc.get("requested_orchestrator") == agent:
@@ -1930,12 +1937,22 @@ def run(doc: dict[str, Any], path: Path, repo: Path, progress: SessionProgress |
             notices = doc.setdefault("capability_notices", [])
             for candidate in AGENTS:
                 reason = capability_skip_reason(doc, candidate, stage)
+                override_reason = (
+                    READ_ONLY_UNENFORCED_REASON
+                    if reason == "explicit override" and stage in READ_ONLY_ROLES and candidate in READ_ONLY_UNENFORCED
+                    else None
+                )
                 # Session-wide reasons are announced once; capacity is per role.
-                notice = f"{candidate}:{reason}" if reason in ("explicit override", "unattended execution unavailable") else f"{candidate}:{stage}:{reason}"
+                if reason == "explicit override":
+                    notice = f"{candidate}:{reason}:{override_reason or INTERACTIVE_OVERRIDE_REASON}"
+                elif reason == "unattended execution unavailable":
+                    notice = f"{candidate}:{reason}"
+                else:
+                    notice = f"{candidate}:{stage}:{reason}"
                 if reason in (None, "reserved") or notice in notices:
                     continue
                 if reason == "explicit override":
-                    progress.explicit_override_warning(candidate)
+                    progress.explicit_override_warning(candidate, override_reason)
                 else:
                     progress.route_skip(candidate, reason)
                 notices.append(notice)
