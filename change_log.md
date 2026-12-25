@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Renew and validate coordinator lease ownership synchronously on verification entry, avoiding an expiry window before the first heartbeat.
+
 - A Claude CLI window limit ("You've hit your 5-hour limit · resets 4:10pm", and the weekly, Opus-weekly and daily forms) now classifies as `SESSION_LIMIT` in failure classification and the streamed watchdog, instead of `ENGINEERING_FAILURE`, which had excluded Claude for the rest of an orchestrate session. Complete control lines match. Concrete five-hour resets with a valid timezone are stored in session and readiness evidence, shown in reports, and permit explicit AUTO resume after the reset, including narrowly attributable historical misclassifications.
 - Fix installed Test Impact Assessment validation by shipping the canonical
   schema through the existing packaged resource mechanism. Source and simulated

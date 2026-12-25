@@ -493,6 +493,34 @@ def test_lease_heartbeat_stops_cleanly_on_exception_and_validates_interval(tmp_p
             pass
 
 
+def test_heartbeat_renews_aged_lease_before_verification(tmp_path, monkeypatch):
+    clock = _FakeClock(1000.0)
+    _, doc, path, token = _persisted_verify_session(tmp_path, monkeypatch, [["check"]], clock)
+    monkeypatch.setattr(module.time, "time", clock)
+    clock.advance(300.0)
+    with module.lease_heartbeat(doc, path, token, interval=60.0, clock=clock):
+        clock.advance(31.0)
+        assert module.live_lease(module.safe_load_json(path))
+    assert doc["lease"]["renewed_at"] == 1300.0
+
+
+@pytest.mark.parametrize("failure", ["stale", "write"])
+def test_heartbeat_refuses_unrenewed_lease_before_verification(tmp_path, monkeypatch, failure):
+    clock = _FakeClock()
+    _, doc, path, token = _persisted_verify_session(tmp_path, monkeypatch, [["check"]], clock)
+    if failure == "stale":
+        _write_disk_lease(path, token="replacement", renewed_at=clock())
+    else:
+        def refuse_write(*args):
+            raise OSError("unwritable lease")
+        monkeypatch.setattr(module, "save", refuse_write)
+    with pytest.raises(ValueError, match="lease changed or could not be renewed"):
+        with module.lease_heartbeat(doc, path, token, interval=60.0, clock=clock):
+            pytest.fail("unrenewed coordinator entered verification")
+    name = f"howl-lease-{doc['id'][:8]}"
+    assert not any(thread.name == name for thread in threading.enumerate())
+
+
 def test_lease_heartbeat_never_overwrites_changed_token(tmp_path, monkeypatch):
     def on_cmd(cmd, kwargs, repo, doc, path, clock):
         thread = _find_heartbeat_thread(doc)

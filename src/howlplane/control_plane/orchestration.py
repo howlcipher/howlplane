@@ -684,6 +684,10 @@ def lease_heartbeat(
             if not renew_once():
                 return
 
+    # Lock and renew before the first verification command. The incoming lease
+    # may be close to expiry after a long worker assignment.
+    if not renew_once() or last_renewed is None:
+        raise OrchestrateRequestError("Coordinator lease changed or could not be renewed; verification refused")
     session_tag = str(doc.get("id", "session"))[:8]
     thread = threading.Thread(target=loop, name=f"howl-lease-{session_tag}", daemon=True)
     thread.start()

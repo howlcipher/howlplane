@@ -117,6 +117,10 @@ session status, or triggers rework. To cover a reported gap, add another
 previous list, so repeat any existing commands you want to keep alongside the
 new ones.
 
+Verification renews the persisted coordinator lease before starting any command
+and periodically during long commands. If the initial renewal cannot establish
+lease ownership, no verification command runs.
+
 The verification command gets 300 seconds by default. A longer required gate,
 such as a full regression suite, needs `--verify-timeout SECONDS` (1 to 3600,
 refused rather than clamped outside that range), on a new session or on
