@@ -4,7 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Fix installed Test Impact Assessment validation by shipping the canonical
+  schema through the existing packaged resource mechanism. Source and simulated
+  installation tests cover recording and checking evidence, rejecting invalid
+  assessments, missing evidence and packaged schema parity.
+
 - Honor explicitly selected models advertised by agent readiness while retaining the CLI default for automatic Codex and Cursor routing.
+- `tests/_opencode_fixtures.py::process_running` could fail OpenCode descendant cleanup assertions with `ProcessLookupError: [Errno 3] No such process` when a reaped child exited between opening and reading `/proc/<pid>/stat`. It now reads `/proc/<pid>/stat` inside a `with` context manager and treats both `FileNotFoundError` and `ProcessLookupError` as not running (`False`).
 
 ## [0.2.0] - 2026-12-22
 
