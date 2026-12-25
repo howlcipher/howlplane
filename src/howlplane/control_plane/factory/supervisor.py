@@ -1033,6 +1033,7 @@ class FactorySupervisor:
         item.transition_to(WorkItemState.IN_PROGRESS, reason="dispatched")
         item.task_ids = sorted(set(item.task_ids) | {task_id})
         item.attempts += 1
+        item.provider_failure_reasons = {}
         self.work_item_store.save_object(item)
         self._state_record.record_dispatch(
             dispatch_id,
@@ -1082,6 +1083,9 @@ class FactorySupervisor:
             self._persist()
         self._log_dispatch_outcome(item, dispatch_result)
         item.transition_to(dispatch_result.next_work_item_state, reason=dispatch_result.reason)
+        item.provider_failure_reasons = (
+            {} if dispatch_result.success else dict(dispatch_result.provider_failure_reasons)
+        )
         item.blocked_by = item.blocked_by or []
         if dispatch_result.blocker:
             item.admission_blocked_reason = dispatch_result.reason
@@ -1204,6 +1208,7 @@ class FactorySupervisor:
             if when <= now and capacity_observed:
                 item.transition_to(WorkItemState.READY, reason="retry_after_due")
                 item.retry_after = None
+                item.provider_failure_reasons = {}
                 self.work_item_store.save_object(item)
 
     def _unblock_resolved_dependencies(self) -> None:

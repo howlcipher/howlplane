@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from howlplane.control_plane import agent_readiness
+from howlplane.control_plane.presentation.redact import redact_operator_text
 from howlplane.control_plane.task_spec import TaskSpec
 
 
@@ -137,7 +138,13 @@ def collect_factory_status(args: argparse.Namespace):
             unreadable.append(diagnostic)
 
     parked = [
-        {"work_item_id": i.work_item_id, "state": i.state, "blocker": i.admission_blocked_reason, "title": i.title}
+        {
+            "work_item_id": i.work_item_id,
+            "state": i.state,
+            "blocker": i.admission_blocked_reason,
+            "title": i.title,
+            "provider_failure_reasons": dict(i.provider_failure_reasons),
+        }
         for i in work_store.list_all(
             on_corrupt=lambda path, moved, error: report_corrupt("work_items", path, moved, error)
         )
@@ -283,6 +290,9 @@ def cmd_factory_status(args: argparse.Namespace) -> int:
             print("Parked items:")
             for p in parked:
                 print(f"  - {p['work_item_id']}: {p['state']} ({p['blocker'] or 'no blocker'})")
+                reasons = p.get("provider_failure_reasons") or {}
+                for provider, reason in sorted(reasons.items()):
+                    print(f"      {provider}: {redact_operator_text(str(reason))}")
         if proposals:
             print("Proposals awaiting authority:")
             for p in proposals:
