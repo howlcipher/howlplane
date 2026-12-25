@@ -1769,17 +1769,92 @@ def expire_verdict_exclusions(doc: dict[str, Any]) -> None:
     doc.pop("exclusions", None)
 
 
-def reconcile(doc: dict[str, Any], repo: Path) -> None:
+def reconcile(doc: dict[str, Any], repo: Path, *, actual: dict[str, Any] | None = None) -> None:
     if doc["attempts"] and doc["attempts"][-1].get("state") == "ASSIGNED":
         doc["attempts"][-1].update({"state": "REVOKED", "failure": "INTERRUPTED_OR_STALE_LEASE", "finished_at": now()})
-    actual = evidence(repo)
+    if actual is None:
+        actual = evidence(repo)
     previous = doc["repository_evidence"]
     if fingerprint(actual) != fingerprint(previous):
         doc["reconciliation"] = {"recorded": fingerprint(previous), "actual": fingerprint(actual), "at": now(), "needs_validation": True}
         doc["tests"] = []
         doc["stage"] = "implementation" if doc["policy"] != "PLAN ONLY" else "planning"
+        doc.pop("pending_resume_verification", None)
         expire_verdict_exclusions(doc)
     doc["repository_evidence"] = actual
+
+
+def run_configured_verification(
+    doc: dict[str, Any],
+    path: Path,
+    token: str,
+    repo: Path,
+    stages: list[str],
+    progress: SessionProgress | None = None,
+    *,
+    clear_pending_resume: bool = False,
+) -> str:
+    """Run configured verification commands and handle pass, bounded rework, or handoff."""
+    configured = verify_commands(doc)
+    record_ci_coverage_gaps(doc, repo, configured, progress)
+    if progress:
+        progress.validation(True, f"Running configured validation: {commands_text(configured)}")
+        with progress.waiting():
+            verified = run_verification(doc, repo, lease_path=path, lease_token=token)
+    else:
+        verified = run_verification(doc, repo, lease_path=path, lease_token=token)
+    if progress:
+        failed_cmd = verified["command"] if isinstance(verified["command"], str) else shlex.join(verified["command"])
+        progress.validation(False, "Configured validation passed" if verified["exit_code"] == 0 else
+                            f"Configured validation failed: `{failed_cmd}` exited {verified['exit_code']}")
+    after = evidence(repo) if clear_pending_resume else None
+    if after is not None and fingerprint(doc["repository_evidence"]) != fingerprint(after):
+        # This checkpoint's review evidence covers the pre-verification tree.
+        # Reconcile before persisting the changed tree so a later resume cannot
+        # treat that review as current.
+        reconcile(doc, repo, actual=after)
+        doc["reconciliation"]["reason"] = "resumed verification changed repository"
+        doc["reconciliation"]["verification"] = {
+            "command": verified["command"], "exit_code": verified["exit_code"],
+        }
+        doc["status"] = "HANDOFF REQUIRED"
+        checkpoint(doc, path, token, repo)
+        if progress:
+            progress.blocked("HANDOFF REQUIRED", "Verification changed the repository; resume to validate and review",
+                             f"howlplane orchestrate resume --repo {repo}")
+        return "handoff"
+    if verified["exit_code"]:
+        # A failing test is a finding about the implementation, as actionable as a reviewer's;
+        # handing off at once left the user to rediscover what HowlPlane had just seen (DOG-026).
+        # A command that cannot start is not the implementer's to fix.
+        if (not verified.get("not_runnable") and "implementation" in stages
+                and doc.get("rework_rounds", 0) < MAX_REWORK_ROUNDS):
+            begin_rework(doc, verification_findings(verified))
+            doc.pop("validation_failure", None)
+            if clear_pending_resume:
+                doc["stage"] = "implementation"
+                doc.pop("pending_resume_verification", None)
+            if progress:
+                progress._write("REWORK", f"Round {doc['rework_rounds']} of {MAX_REWORK_ROUNDS}: sending the "
+                                          "failed verification back to implementation")
+            checkpoint(doc, path, token, repo)
+            return "rework"
+        doc["status"] = "HANDOFF REQUIRED"
+        doc["validation_failure"] = {"command": verified["command"], "exit_code": verified["exit_code"],
+                                     "rework_rounds": doc.get("rework_rounds", 0),
+                                     "not_runnable": bool(verified.get("not_runnable"))}
+        checkpoint(doc, path, token, repo)
+        if progress:
+            progress.blocked("HANDOFF REQUIRED", validation_failure_reason(doc),
+                             f"howlplane orchestrate resume --repo {repo}" if is_resumable(doc) else None)
+        return "handoff"
+    doc.pop("validation_failure", None)
+    if doc.get("reconciliation"):
+        doc["reconciliation"]["needs_validation"] = False
+    if clear_pending_resume:
+        doc.pop("pending_resume_verification", None)
+        checkpoint(doc, path, token, repo)
+    return "passed"
 
 
 def record_ci_coverage_gaps(
@@ -1831,6 +1906,18 @@ def run(doc: dict[str, Any], path: Path, repo: Path, progress: SessionProgress |
                                          verified["exit_code"] else "verification failed or changed accepted repository"}
             checkpoint(doc, path, token, repo)
             return report(doc)
+    if (doc.get("pending_resume_verification")
+            and doc["stage"] in {"review", "acceptance"}
+            and not doc.get("verification_only")):
+        if verify_commands(doc):
+            outcome = run_configured_verification(
+                doc, path, token, repo, stages, progress, clear_pending_resume=True,
+            )
+            if outcome == "handoff":
+                return report(doc)
+        else:
+            doc.pop("pending_resume_verification", None)
+            checkpoint(doc, path, token, repo)
     index = stages.index(doc["stage"]) if doc["stage"] in stages else 0
     while index < len(stages):
         stage = stages[index]
@@ -2155,41 +2242,12 @@ def run(doc: dict[str, Any], path: Path, repo: Path, progress: SessionProgress |
                         progress._write("VERIFY", f"No --verify given; using the plan's test command: {' '.join(planned)}")
             configured = verify_commands(doc)
             if configured:
-                record_ci_coverage_gaps(doc, repo, configured, progress)
-                if progress:
-                    progress.validation(True, f"Running configured validation: {commands_text(configured)}")
-                    with progress.waiting():
-                        verified = run_verification(doc, repo, lease_path=path, lease_token=token)
-                else:
-                    verified = run_verification(doc, repo, lease_path=path, lease_token=token)
-                if progress:
-                    failed_cmd = verified["command"] if isinstance(verified["command"], str) else shlex.join(verified["command"])
-                    progress.validation(False, "Configured validation passed" if verified["exit_code"] == 0 else
-                                        f"Configured validation failed: `{failed_cmd}` exited {verified['exit_code']}")
-                if verified["exit_code"]:
-                    # A failing test is a finding about the implementation, as actionable as a reviewer's;
-                    # handing off at once left the user to rediscover what HowlPlane had just seen (DOG-026).
-                    # A command that cannot start is not the implementer's to fix.
-                    if not verified.get("not_runnable") and doc.get("rework_rounds", 0) < MAX_REWORK_ROUNDS:
-                        begin_rework(doc, verification_findings(verified))
-                        if progress:
-                            progress._write("REWORK", f"Round {doc['rework_rounds']} of {MAX_REWORK_ROUNDS}: sending the "
-                                                      "failed verification back to implementation")
-                        checkpoint(doc, path, token, repo)
-                        index = stages.index("implementation")
-                        continue
-                    doc["status"] = "HANDOFF REQUIRED"
-                    doc["validation_failure"] = {"command": verified["command"], "exit_code": verified["exit_code"],
-                                                 "rework_rounds": doc.get("rework_rounds", 0),
-                                                 "not_runnable": bool(verified.get("not_runnable"))}
-                    checkpoint(doc, path, token, repo)
-                    if progress:
-                        progress.blocked("HANDOFF REQUIRED", validation_failure_reason(doc),
-                                         f"howlplane orchestrate resume --repo {repo}" if is_resumable(doc) else None)
+                outcome = run_configured_verification(doc, path, token, repo, stages, progress)
+                if outcome == "rework":
+                    index = stages.index("implementation")
+                    continue
+                if outcome == "handoff":
                     return report(doc)
-                doc.pop("validation_failure", None)
-                if doc.get("reconciliation"):
-                    doc["reconciliation"]["needs_validation"] = False
             elif doc.get("reconciliation", {}).get("needs_validation"):
                 doc["status"] = "HANDOFF REQUIRED"
                 doc["validation_gap"] = "Partial or recovered changes require an explicit --verify command"
@@ -2512,11 +2570,16 @@ def command(args: argparse.Namespace) -> int:
             if getattr(args, "strategy", None):
                 doc["strategy"] = args.strategy
             if verifies:
+                previous_verifies = verify_commands(doc)
                 doc["verify_command"] = verifies[0]
                 doc["verify_commands"] = verifies
                 doc.pop("verify_source", None)  # explicit now; a stale "derived" label would misattribute it
-                # A resume at an unchanged review or acceptance checkpoint skips implementation verification,
-                # where the advisory is otherwise computed; refresh it now so the report names the new commands' gaps.
+                if (doc["stage"] in {"review", "acceptance"}
+                        and not doc.get("verification_only")
+                        and verifies != previous_verifies):
+                    doc["pending_resume_verification"] = True
+                # Refresh CI coverage gaps now so the persisted manifest reflects the new commands
+                # even when verification is skipped or interrupted before execution.
                 record_ci_coverage_gaps(doc, repo, verifies)
             if verify_timeout is not None:
                 doc["verify_timeout_seconds"] = verify_timeout
@@ -2560,6 +2623,10 @@ def command(args: argparse.Namespace) -> int:
         return run(doc, path, repo, progress)
     except KeyboardInterrupt:
         progress._write("INTERRUPT", "Stopping new dispatches and checkpointing session...")
+        if doc.get("pending_resume_verification"):
+            # An interrupted verifier may already have written files. Preserve
+            # the audited baseline until reconciliation invalidates it.
+            reconcile(doc, repo)
         doc["status"] = "INTERRUPTED"
         checkpoint(doc, path, doc["lease"]["token"], repo)
         progress._write("CHECKPOINT", f"Session can be resumed with: howlplane orchestrate resume --repo {repo}")
