@@ -671,6 +671,18 @@ pip install -e ".[dev]"
 ```
 This is the source-build path (Howl's `--profile developer` uses it too); the built `howlplane` binary reports its own version with `howlplane --version`.
 
+### Test Impact Assessment evidence
+
+Installed wheels include the Test Impact Assessment schema, so
+`howlplane tia record` and `howlplane tia check` work outside a source checkout.
+Recording requires a complete, schema-valid and internally consistent JSON
+assessment. Invalid assessments are rejected before an evidence entry is
+written. Checking a code-changing task requires valid recorded evidence for
+that task. Use `--ledger-file` on both commands to select the same separate
+evidence ledger. Newly created ledger files have owner-only permissions on
+POSIX systems. See [Test Impact Assessment in the testing guide](documentation/TESTING.md)
+for the required assessment and verification workflow.
+
 ### Configuration & Discovery Precedence
 The `howlplane` launcher locates the HowlPlane control plane using the following order:
 1. `--control-plane-dir <path>` CLI flag

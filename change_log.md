@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- Fix installed Test Impact Assessment validation by shipping the canonical
+  schema through the existing packaged resource mechanism. Source and simulated
+  installation tests cover recording and checking evidence, rejecting invalid
+  assessments, missing evidence and packaged schema parity.
+
 - Honor explicitly selected models advertised by agent readiness while retaining the CLI default for automatic Codex and Cursor routing.
 
 ## [0.2.0] - 2026-12-22

@@ -4,7 +4,7 @@ A source checkout keeps them at the repository root (``schemas/``,
 ``contracts/``, ``integrations/``). An installed wheel has no repository root,
 so the files other components' edges depend on are also packaged under
 ``howlplane/control_plane/data/`` (byte-identical copies, enforced by
-``tests/test_packaged_data.py``).
+``tests/test_interop_contract.py``).
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ PACKAGED_ROOT = Path(__file__).resolve().parent / "data"
 #: Repository-relative files that ship inside the package.
 PACKAGED_FILES = (
     ("schemas", "evidence-entry.schema.json"),
+    ("schemas", "test-impact-assessment.schema.json"),
     ("contracts", "howlinstinct", "howlinstinct.decision_receipt.v1.schema.json"),
     ("contracts", "howlproject", "howlproject.error.v1.schema.json"),
     ("contracts", "howlproject", "howlproject.roadmap.v1.schema.json"),
