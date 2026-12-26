@@ -11,9 +11,19 @@ import json
 import os
 from pathlib import Path
 import tempfile
-import time
 from typing import Any, Dict, Optional, Union
 import yaml
+
+
+def _initial_file_mode() -> int:
+    if not hasattr(os, "umask"):
+        return 0o644
+    mask = os.umask(0o077)
+    os.umask(mask)
+    return 0o666 & ~mask
+
+
+_DEFAULT_FILE_MODE = _initial_file_mode()
 
 
 class CorruptArtifactError(ValueError):
@@ -28,6 +38,7 @@ def atomic_write_text(
     sync: bool = True,
     *,
     create_only: bool = False,
+    mode: Optional[int] = None,
 ) -> Path:
     """
     Atomically writes string content to target path using a tempfile and os.replace.
@@ -38,14 +49,19 @@ def atomic_write_text(
     target.parent.mkdir(parents=True, exist_ok=True)
 
     # Use same directory to ensure same filesystem for atomic rename (os.replace)
-    prefix = f".{target.name}."
-    suffix = f".{os.getpid()}.{time.time_ns()}.tmp"
-    temp_file = target.parent / f"{prefix}{suffix}"
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=target.parent,
+    )
+    temp_file = Path(temp_name)
 
     try:
-        with open(temp_file, "w", encoding=encoding) as f:
+        with os.fdopen(fd, "w", encoding=encoding) as f:
             f.write(content)
             f.flush()
+            if hasattr(os, "fchmod"):
+                os.fchmod(f.fileno(), _DEFAULT_FILE_MODE if mode is None else mode)
             if sync:
                 os.fsync(f.fileno())
         if create_only:
@@ -54,12 +70,11 @@ def atomic_write_text(
         else:
             os.replace(temp_file, target)
         return target
-    except Exception:
-        if temp_file.exists():
-            try:
-                temp_file.unlink()
-            except Exception:
-                pass
+    except BaseException:
+        try:
+            temp_file.unlink()
+        except OSError:
+            pass
         raise
 
 
@@ -70,10 +85,17 @@ def atomic_write_json(
     sync: bool = True,
     *,
     create_only: bool = False,
+    mode: Optional[int] = None,
 ) -> Path:
     """Serializes data to formatted JSON and writes atomically."""
     content = json.dumps(data, indent=indent)
-    return atomic_write_text(file_path, content, sync=sync, create_only=create_only)
+    return atomic_write_text(
+        file_path,
+        content,
+        sync=sync,
+        create_only=create_only,
+        mode=mode,
+    )
 
 
 def atomic_write_yaml(
@@ -145,6 +167,12 @@ def load_schema_section(path: Path, schema: str, key: str) -> Dict[str, Any]:
 
 def write_private_json(path: Path, data: Any) -> None:
     """Atomic JSON write readable only by the owner (directory 0700, file 0600)."""
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    atomic_write_json(path, data)
-    os.chmod(path, 0o600)
+    target_path = Path(path)
+    target_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    parent = target_path.parent.resolve()
+    target = parent / target_path.name
+    if os.name == "posix":
+        os.chmod(parent, 0o700)
+    if target.is_symlink():
+        raise OSError(f"Refusing to write private state through symlink: {target}")
+    atomic_write_json(target, data, mode=0o600)
