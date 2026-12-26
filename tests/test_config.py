@@ -11,6 +11,8 @@ from howlplane.control_plane.config_loader import (
     is_connected,
     AppSettings,
     ConfigLoader,
+    MAX_CONFIG_FILE_BYTES,
+    SemanticRecommendationSettings,
 )
 
 
@@ -94,3 +96,123 @@ def test_paid_budget_cannot_conflict_with_paid_api_prohibition():
             "allow_paid_api": False,
             "max_metered_invocations": 2,
         })
+
+
+def _load_layer(tmp_path, layer, target):
+    missing_yaml = tmp_path / "absent.yaml"
+    missing_toml = tmp_path / "absent.toml"
+    if layer == "yaml":
+        return ConfigLoader(config_path=target, local_config_path=missing_toml)
+    return ConfigLoader(config_path=missing_yaml, local_config_path=target)
+
+
+@pytest.mark.parametrize("content", ["- a\n", "[]\n", "text\n", "42\n", "false\n"])
+def test_non_mapping_yaml_raises_value_error(tmp_path, content):
+    cfg = tmp_path / "settings.yaml"
+    cfg.write_text(content, encoding="utf-8")
+    with pytest.raises(ValueError, match="top-level mapping"):
+        _load_layer(tmp_path, "yaml", cfg)
+
+
+@pytest.mark.parametrize("content", ["", "# comment only\n"])
+def test_empty_yaml_uses_defaults(tmp_path, content):
+    cfg = tmp_path / "settings.yaml"
+    cfg.write_text(content, encoding="utf-8")
+    loader = _load_layer(tmp_path, "yaml", cfg)
+    assert loader.file_layer == {}
+    assert loader.settings.operating_mode == "local_only"
+
+
+@pytest.mark.parametrize("layer", ["yaml", "toml"])
+@pytest.mark.parametrize(
+    "kind,pattern",
+    [
+        ("invalid_utf8", None),
+        ("oversize", "exceeds"),
+        ("directory", "not a regular file"),
+        ("fifo", "not a regular file"),
+    ],
+)
+def test_bad_config_files_raise_value_error(tmp_path, layer, kind, pattern):
+    target = tmp_path / f"bad_{kind}"
+    if kind == "invalid_utf8":
+        target.write_bytes(b"\xff\xfe")
+    elif kind == "oversize":
+        target.write_bytes(b"#" * (MAX_CONFIG_FILE_BYTES + 1))
+    elif kind == "directory":
+        target.mkdir()
+    elif kind == "fifo":
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("os.mkfifo is unavailable on this platform")
+        os.mkfifo(target)
+    with pytest.raises(ValueError, match=pattern):
+        _load_layer(tmp_path, layer, target)
+
+
+@pytest.mark.parametrize(
+    "layer,prefix",
+    [
+        ("yaml", b'operating_mode: "connected"\n# '),
+        ("toml", b'operating_mode = "connected"\n# '),
+    ],
+)
+def test_exact_limit_config_loads(tmp_path, layer, prefix):
+    target = tmp_path / f"exact.{layer}"
+    payload = prefix + b"a" * (MAX_CONFIG_FILE_BYTES - len(prefix))
+    assert len(payload) == MAX_CONFIG_FILE_BYTES
+    target.write_bytes(payload)
+    loader = _load_layer(tmp_path, layer, target)
+    assert loader.settings.operating_mode == "connected"
+
+
+def test_absent_config_files_use_defaults(tmp_path):
+    loader = ConfigLoader(
+        config_path=tmp_path / "missing.yaml",
+        local_config_path=tmp_path / "missing.toml",
+    )
+    assert loader.file_layer == {}
+    assert loader.local_layer == {}
+    assert loader.settings.operating_mode == "local_only"
+
+
+@pytest.mark.parametrize(
+    "toml_body",
+    ['ai_resources = "bad"\n', "ai_resources = 42\n", 'ai_resources = ["a"]\n'],
+)
+def test_non_table_ai_resources_raises_value_error(tmp_path, toml_body):
+    local = tmp_path / "config.toml"
+    local.write_text(toml_body, encoding="utf-8")
+    with pytest.raises(ValueError, match="must be a table/mapping"):
+        _load_layer(tmp_path, "toml", local)
+
+
+@pytest.mark.parametrize("timeout", [float("nan"), float("inf"), float("-inf")])
+def test_semantic_non_finite_timeout_rejected(timeout):
+    with pytest.raises(ValueError, match="timeout_seconds"):
+        SemanticRecommendationSettings(
+            mode="shadow",
+            minimum_instinct_margin=0.4,
+            timeout_seconds=timeout,
+        )
+
+
+def test_semantic_nan_timeout_in_toml_rejected(tmp_path):
+    local = tmp_path / "config.toml"
+    local.write_text(
+        '[ai_resources.semantic_recommendation]\n'
+        'mode = "shadow"\n'
+        'minimum_instinct_margin = 0.4\n'
+        'timeout_seconds = nan\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="timeout_seconds"):
+        _load_layer(tmp_path, "toml", local)
+
+
+@pytest.mark.parametrize("margin", [float("nan"), float("inf")])
+def test_semantic_non_finite_margin_rejected(margin):
+    with pytest.raises(ValueError, match="minimum_instinct_margin"):
+        SemanticRecommendationSettings(
+            mode="shadow",
+            minimum_instinct_margin=margin,
+        )

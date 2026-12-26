@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
+import math
 import os
 import re
+import stat
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import tomllib
@@ -11,6 +13,24 @@ from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_va
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from howlplane.control_plane.secret_manager import SecretManager
+
+MAX_CONFIG_FILE_BYTES = 1024 * 1024
+
+
+def _read_config_bytes(path: Path) -> bytes:
+    """Read a regular configuration file up to MAX_CONFIG_FILE_BYTES without blocking."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"Configuration path is not a regular file: {path}")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            data = handle.read(MAX_CONFIG_FILE_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(data) > MAX_CONFIG_FILE_BYTES:
+        raise ValueError(f"Configuration file exceeds {MAX_CONFIG_FILE_BYTES} bytes: {path}")
+    return data
 
 
 class _UniqueKeyLoader(yaml.SafeLoader):
@@ -47,6 +67,8 @@ def _deep_merge(base: dict, override: dict) -> dict:
 def _resource_local_config(local_data: dict) -> dict:
     """Extracts only supported application overrides from operator TOML."""
     source = local_data.get("ai_resources", local_data)
+    if not isinstance(source, dict):
+        raise ValueError("ai_resources in local config must be a table/mapping")
     supported = (
         "operating_mode",
         "providers",
@@ -307,13 +329,15 @@ class SemanticRecommendationSettings(BaseModel):
         if self.mode == "off":
             return self
         margin = self.minimum_instinct_margin
-        if margin is None or not (0.0 <= margin <= 1.0):
+        if margin is None or not math.isfinite(margin) or not (0.0 <= margin <= 1.0):
             raise ValueError(
                 "semantic_recommendation.minimum_instinct_margin must be set "
                 "to a value between 0 and 1 when mode is not 'off'."
             )
-        if self.timeout_seconds <= 0:
-            raise ValueError("semantic_recommendation.timeout_seconds must be positive.")
+        if not math.isfinite(self.timeout_seconds) or self.timeout_seconds <= 0:
+            raise ValueError(
+                "semantic_recommendation.timeout_seconds must be positive and finite."
+            )
         if not self.command.strip():
             raise ValueError("semantic_recommendation.command must not be empty.")
         return self
@@ -411,12 +435,20 @@ class ConfigLoader:
 
         yaml_data = {}
         if os.path.exists(self.config_path):
-            with open(self.config_path, "r") as f:
-                loader = _UniqueKeyLoader(f)
-                try:
-                    yaml_data = loader.get_single_data() or {}
-                finally:
-                    loader.dispose()
+            raw_yaml = _read_config_bytes(Path(self.config_path)).decode("utf-8")
+            loader = _UniqueKeyLoader(raw_yaml)
+            try:
+                loaded_yaml = loader.get_single_data()
+            finally:
+                loader.dispose()
+            if loaded_yaml is None:
+                yaml_data = {}
+            elif not isinstance(loaded_yaml, dict):
+                raise ValueError(
+                    f"Configuration file must contain a top-level mapping: {self.config_path}"
+                )
+            else:
+                yaml_data = loaded_yaml
 
         # Kept so `howlplane config` can report which layer supplied a value.
         self.file_layer = yaml_data
@@ -431,9 +463,9 @@ class ConfigLoader:
         self.local_config_path = (
             Path(local_candidate).expanduser() if local_candidate else None
         )
-        if self.local_config_path and self.local_config_path.is_file():
-            with open(self.local_config_path, "rb") as local_file:
-                local_data = tomllib.load(local_file)
+        if self.local_config_path and self.local_config_path.exists():
+            local_text = _read_config_bytes(self.local_config_path).decode("utf-8")
+            local_data = tomllib.loads(local_text)
             self.local_layer = _resource_local_config(local_data)
             yaml_data = _deep_merge(yaml_data, self.local_layer)
 
