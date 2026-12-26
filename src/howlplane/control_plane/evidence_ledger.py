@@ -10,17 +10,21 @@ size threshold. Rotation never drops history: every read returns the archived
 segments, oldest first, followed by the active file.
 """
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, asdict, fields
 from datetime import datetime, timedelta, timezone
+import errno
 import functools
 import gzip
+import io
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 import uuid
 
@@ -51,6 +55,65 @@ _ARCHIVE_STAMP = "%Y%m%dT%H%M%S%fZ"
 # Every file a ledger named *.jsonl owns: the active file and its staged,
 # archived and partially written segments.
 _LEDGER_FILE = re.compile(r"\.jsonl(\.\d{8}T\d{12}Z(\.gz)?(\.partial)?)?$")
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+
+
+def _reject_non_finite_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant is not allowed: {token!r}")
+
+
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float is not allowed: {token!r}")
+    return value
+
+
+def _loads_strict_json(text: str) -> Any:
+    return json.loads(
+        text,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_parse_finite_float,
+    )
+
+
+def _require_regular(path: Path) -> os.stat_result:
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(errno.EINVAL, "ledger path is not a regular file", str(path))
+    return st
+
+
+def _open_regular(path: Path, flags: int, mode: int = PRIVATE_FILE_MODE) -> int:
+    fd = os.open(path, flags | _O_NOFOLLOW | _O_NONBLOCK, mode)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "ledger path is not a regular file", str(path))
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _fdopen_or_close(fd: int, mode: str) -> Any:
+    try:
+        return os.fdopen(fd, mode)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+@contextmanager
+def _open_segment(path: Path) -> Iterator[io.TextIOWrapper]:
+    with _fdopen_or_close(_open_regular(path, os.O_RDONLY), "rb") as raw:
+        if path.name.endswith(".gz"):
+            with gzip.GzipFile(fileobj=raw, mode="rb") as gz:
+                with io.TextIOWrapper(gz, encoding="utf-8") as text:
+                    yield text
+        else:
+            with io.TextIOWrapper(raw, encoding="utf-8") as text:
+                yield text
 
 
 def is_ledger_file(path: str) -> bool:
@@ -240,8 +303,10 @@ class EvidenceLedger:
     def __init__(self, ledger_file: Optional[str] = None, rotate_bytes: int = DEFAULT_ROTATE_BYTES):
         if ledger_file is None:
             ledger_file = str(default_ledger_path())
-        if rotate_bytes < 0:
-            raise ValueError(f"rotate_bytes must be 0 (disabled) or positive, got {rotate_bytes}")
+        if isinstance(rotate_bytes, bool) or not isinstance(rotate_bytes, int) or rotate_bytes < 0:
+            raise ValueError(
+                f"rotate_bytes must be a non-negative integer (0 disables rotation), got {rotate_bytes!r}"
+            )
         self.ledger_file = Path(ledger_file)
         self.ledger_file.parent.mkdir(parents=True, exist_ok=True)
         self.rotate_bytes = rotate_bytes
@@ -271,8 +336,8 @@ class EvidenceLedger:
         already durable, and an error here would invite a duplicate retry.
         """
         record = entry.to_dict()
-        line = json.dumps(record) + "\n"
-        violations = schema_violations(json.loads(line))
+        line = json.dumps(record, allow_nan=False) + "\n"
+        violations = schema_violations(_loads_strict_json(line))
         if violations:
             _LOG.error("evidence entry %s (%s) violates the schema: %s", entry.entry_id, entry.action, violations)
             raise EvidenceSchemaError(
@@ -283,7 +348,7 @@ class EvidenceLedger:
         # interleaving records; fsync makes the entry durable before returning.
         data = line.encode("utf-8")
         with self._locked(exclusive=False):
-            fd = os.open(self.ledger_file, os.O_WRONLY | os.O_APPEND | os.O_CREAT, PRIVATE_FILE_MODE)
+            fd = _open_regular(self.ledger_file, os.O_WRONLY | os.O_APPEND | os.O_CREAT, PRIVATE_FILE_MODE)
             try:
                 written = os.write(fd, data)
                 while written < len(data):
@@ -312,7 +377,7 @@ class EvidenceLedger:
         with self._locked(exclusive=True):
             self._finish_interrupted_rotations()
             try:
-                size = self.ledger_file.stat().st_size
+                size = _require_regular(self.ledger_file).st_size
             except FileNotFoundError:
                 return None
             # Another appender may have rotated while this one waited for the lock.
@@ -340,32 +405,48 @@ class EvidenceLedger:
         """
         archive = staged.with_name(staged.name + ".gz")
         partial = staged.with_name(staged.name + ".gz.partial")
-        fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, PRIVATE_FILE_MODE)
-        with open(staged, "rb") as src, os.fdopen(fd, "wb") as raw:
-            with gzip.GzipFile(filename=staged.name, mode="wb", fileobj=raw, mtime=0) as dst:
-                shutil.copyfileobj(src, dst, 1024 * 1024)
-            raw.flush()
-            os.fsync(raw.fileno())
-        os.replace(partial, archive)
+        with _fdopen_or_close(_open_regular(staged, os.O_RDONLY), "rb") as src:
+            partial_fd = os.open(
+                partial,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW,
+                PRIVATE_FILE_MODE,
+            )
+            partial_created = True
+            try:
+                with _fdopen_or_close(partial_fd, "wb") as raw:
+                    with gzip.GzipFile(filename=staged.name, mode="wb", fileobj=raw, mtime=0) as dst:
+                        shutil.copyfileobj(src, dst, 1024 * 1024)
+                    raw.flush()
+                    os.fsync(raw.fileno())
+                os.replace(partial, archive)
+                partial_created = False
+            finally:
+                if partial_created:
+                    with suppress(OSError):
+                        os.unlink(partial)
         _fsync_directory(archive.parent)
         os.unlink(staged)
         return archive
 
     def _finish_interrupted_rotations(self) -> None:
         """Completes any rotation a crash cut short. Caller holds the exclusive lock."""
-        staged, archived = [], set()
+        staged: List[Tuple[str, Path]] = []
+        archived: Dict[str, Path] = {}
         for path in self.ledger_file.parent.iterdir():
             match = self._segment_name.match(path.name)
             if not match:
                 continue
             if match.group(3):
+                _require_regular(path)
                 path.unlink()
             elif match.group(2):
-                archived.add(match.group(1))
+                archived[match.group(1)] = path
             else:
                 staged.append((match.group(1), path))
         for stamp, path in sorted(staged):
             if stamp in archived:
+                _require_regular(archived[stamp])
+                _require_regular(path)
                 path.unlink()
             else:
                 self._compress(path)
@@ -390,7 +471,7 @@ class EvidenceLedger:
 
     def _segment_files(self) -> List[Path]:
         files = [path for _, path in self._archives()]
-        if self.ledger_file.exists():
+        if os.path.lexists(self.ledger_file):
             files.append(self.ledger_file)
         return files
 
@@ -402,8 +483,7 @@ class EvidenceLedger:
         """
         with self._locked(exclusive=False):
             for path in self._segment_files():
-                opener = gzip.open if path.name.endswith(".gz") else open
-                with opener(path, "rt", encoding="utf-8") as f:
+                with _open_segment(path) as f:
                     for number, raw in enumerate(f, start=1):
                         yield path.name, number, raw
 
@@ -422,7 +502,7 @@ class EvidenceLedger:
             if not text:
                 continue
             try:
-                record = json.loads(text)
+                record = _loads_strict_json(text)
                 entry = EvidenceEntry.from_dict(record)
             except Exception as exc:
                 diagnostics.append(LedgerDiagnostic(number, "malformed", f"{type(exc).__name__}: {exc}", source))
@@ -447,7 +527,7 @@ class EvidenceLedger:
             line = raw.strip()
             if line:
                 try:
-                    entries.append(EvidenceEntry.from_dict(json.loads(line)))
+                    entries.append(EvidenceEntry.from_dict(_loads_strict_json(line)))
                 except Exception:
                     skipped += 1
         if skipped:
