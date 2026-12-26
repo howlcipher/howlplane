@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Hardened configuration loading and validation in `ConfigLoader`: YAML and local TOML config files are now read non-blocking as regular files with a 1 MiB (`MAX_CONFIG_FILE_BYTES`) size bound and strict UTF-8 decoding, rejecting directories, FIFOs, devices, invalid UTF-8, and oversized files with `ValueError` (an existing non-regular `local_config_path` now raises `ValueError` instead of being silently ignored). Non-mapping top-level YAML documents, non-table `ai_resources` values in local TOML, and non-finite `semantic_recommendation` `timeout_seconds` or `minimum_instinct_margin` values when enabled now raise `ValueError`.
 - Renew and validate coordinator lease ownership synchronously on verification entry, avoiding an expiry window before the first heartbeat.
 
 - A Claude CLI window limit ("You've hit your 5-hour limit · resets 4:10pm", and the weekly, Opus-weekly and daily forms) now classifies as `SESSION_LIMIT` in failure classification and the streamed watchdog, instead of `ENGINEERING_FAILURE`, which had excluded Claude for the rest of an orchestrate session. Complete control lines match. Concrete five-hour resets with a valid timezone are stored in session and readiness evidence, shown in reports, and permit explicit AUTO resume after the reset, including narrowly attributable historical misclassifications.
