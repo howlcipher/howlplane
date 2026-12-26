@@ -192,6 +192,7 @@ _FAILURE_LINE = re.compile(r"^\s*not ok\b|\bFAIL(?:ED|URE|S)?\b|\b\w*(?:Error|Ex
 PLAN_EXCERPT_CHARS = 6000
 MAX_REWORK_ROUNDS = 2
 AUDIT_EVIDENCE_CHARS = 2500
+PROGRESS_MESSAGE_LIMIT = 160
 AGENT_NAMES = {"claude_code": "Claude", "codex": "Codex", "cursor": "Cursor", "agy": "AGY", "devin_cli": "Devin"}
 PHASE_NAMES = {"planning": "PLAN", "implementation": "IMPLEMENT", "review": "AUDIT", "acceptance": "INTEGRATE", "verification": "VERIFY"}
 PRIVATE_REASONING = re.compile(r"(?i)(?:private\s+)?(?:chain[- ]of[- ]thought|internal reasoning).*?(?:[.;]|$)")
@@ -220,7 +221,7 @@ class SessionProgress:
         self._stall_reported = False
 
     @staticmethod
-    def _safe(value: Any, limit: int = 160) -> str:
+    def _safe(value: Any, limit: int = PROGRESS_MESSAGE_LIMIT) -> str:
         text = PRIVATE_REASONING.sub("", redact(str(value))).replace("\n", " ").strip()
         return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
@@ -614,6 +615,20 @@ def commands_text(commands: Sequence[Sequence[str]], *, backticks: bool = False,
     """Format verification commands for progress lines, reports, and prompts."""
     parts = [f"`{shlex.join(command)}`" if backticks else shlex.join(command) for command in commands]
     return sep.join(parts)
+
+
+def validation_progress_messages(
+    commands: Sequence[Sequence[str]], *, limit: int = PROGRESS_MESSAGE_LIMIT
+) -> list[str]:
+    """Format VERIFY start lines, expanding multi-command lists that exceed the progress line cap."""
+    combined = f"Running configured validation: {commands_text(commands)}"
+    if len(commands) > 1 and len(combined) > limit:
+        total = len(commands)
+        return [
+            f"Running configured validation ({total} commands):",
+            *(f"[{index}/{total}] {shlex.join(cmd)}" for index, cmd in enumerate(commands, start=1)),
+        ]
+    return [combined]
 
 
 def live_lease(doc: dict[str, Any]) -> bool:
@@ -1798,7 +1813,8 @@ def run_configured_verification(
     configured = verify_commands(doc)
     record_ci_coverage_gaps(doc, repo, configured, progress)
     if progress:
-        progress.validation(True, f"Running configured validation: {commands_text(configured)}")
+        for message in validation_progress_messages(configured):
+            progress.validation(True, message)
         with progress.waiting():
             verified = run_verification(doc, repo, lease_path=path, lease_token=token)
     else:
