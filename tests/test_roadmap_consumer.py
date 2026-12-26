@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 from pathlib import Path
 import stat
 import sys
@@ -667,3 +668,68 @@ def test_a_successful_read_leaves_no_child_running(tmp_path: Path) -> None:
     while _running(int(pid_file.read_text(encoding="utf-8"))):
         assert time.monotonic() < deadline, "a child of the producer is still running"
         time.sleep(0.02)
+
+
+@pytest.mark.parametrize("case", ["live_symlink", "dangling_symlink", "fifo", "directory", "oversize", "invalid_utf8"])
+def test_unsafe_repo_marker_refused(tmp_path: Path, case: str) -> None:
+    ws, repo = tmp_path / "ws", tmp_path / "repo"
+    ws.mkdir()
+    repo.mkdir()
+    marker = repo / ".howlproject"
+    if case == "live_symlink":
+        if not hasattr(os, "O_NOFOLLOW"):
+            pytest.skip("O_NOFOLLOW unavailable")
+        target = tmp_path / "valid_marker"
+        target.write_text("alba\n", encoding="utf-8")
+        marker.symlink_to(target)
+    elif case == "dangling_symlink":
+        marker.symlink_to(tmp_path / "missing_marker")
+    elif case == "fifo":
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("mkfifo unavailable")
+        os.mkfifo(marker)
+    elif case == "directory":
+        marker.mkdir()
+    elif case == "oversize":
+        marker.write_bytes(b"alba" + b" " * (rc.MAX_MARKER_BYTES - 3))
+    else:
+        marker.write_bytes(b"\xff")
+    with pytest.raises(rc.RoadmapError) as exc:
+        rc.resolve_request(workspace=str(ws), repo=str(repo))
+    assert exc.value.code == "INVALID_SELECTOR"
+    assert exc.value.status == "needs_input"
+
+
+def test_repo_marker_exact_size_limit_and_symlinked_parent(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    exact_repo = tmp_path / "exact_repo"
+    exact_repo.mkdir()
+    (exact_repo / ".howlproject").write_bytes(b"alba" + b" " * (rc.MAX_MARKER_BYTES - 4))
+    assert rc.resolve_request(workspace=str(ws), repo=str(exact_repo)).repo_project == "alba"
+
+    real_home = tmp_path / "var" / "home"
+    real_repo = real_home / "alba_repo"
+    real_repo.mkdir(parents=True)
+    (real_repo / ".howlproject").write_text("alba\n", encoding="utf-8")
+    link_home = tmp_path / "home"
+    link_home.symlink_to(real_home)
+    assert rc.resolve_request(workspace=str(ws), repo=str(link_home / "alba_repo")).repo_project == "alba"
+
+
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [True, False, 0, -1, float("nan"), float("inf"), float("-inf"), "5", None, 10**400],
+    ids=["bool_true", "bool_false", "zero", "negative", "nan", "inf", "neg_inf", "str", "none", "huge_int"],
+)
+def test_invalid_timeout_rejected_in_resolve_and_run_bounded(tmp_path: Path, bad_timeout: Any) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    for call in (
+        lambda: rc.resolve_request(workspace=str(ws), timeout_seconds=bad_timeout),
+        lambda: rc._run_bounded([str(tmp_path / "missing_exe")], timeout_seconds=bad_timeout, env={}),
+    ):
+        with pytest.raises(rc.RoadmapError) as exc:
+            call()
+        assert exc.value.code == "INVALID_SELECTOR"
+        assert exc.value.status == "needs_input"
