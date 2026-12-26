@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import time
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -24,6 +25,8 @@ from howlplane.control_plane.task_spec import DataClassSerializationMixin, VALID
 CHECKPOINT_SCHEMA_VERSION = "howlplane.stage_checkpoint/v1"
 
 VALID_STAGE_NAMES = VALID_TASK_STATES | {"bounded_execution"}
+
+_STAGE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", re.ASCII)
 
 
 @dataclass
@@ -47,6 +50,60 @@ class StageCheckpoint(DataClassSerializationMixin):
     result_summary: Optional[Dict[str, Any]] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
     schema: str = CHECKPOINT_SCHEMA_VERSION
+
+
+def _validate_stage_name(stage: str) -> str:
+    """Validates a checkpoint stage name for safe filename construction."""
+    if not isinstance(stage, str) or not _STAGE_NAME_RE.fullmatch(stage):
+        raise ValueError(
+            f"Invalid checkpoint stage name: {stage!r}. "
+            "Expected a string matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$."
+        )
+    return stage
+
+
+def _regular_json_files(c_dir: Path) -> List[Path]:
+    """Lists regular, non-symlink .json files directly inside c_dir."""
+    if not c_dir.is_dir():
+        return []
+    return [
+        entry
+        for entry in c_dir.iterdir()
+        if entry.suffix == ".json" and not entry.is_symlink() and entry.is_file()
+    ]
+
+
+def _stage_checkpoint_files(c_dir: Path, stage: str) -> List[Tuple[int, Path]]:
+    """Returns (attempt, path) tuples for exact stage history files, sorted numerically."""
+    stage = _validate_stage_name(stage)
+    pattern = re.compile(rf"{re.escape(stage)}_(\d+)\.json", re.ASCII)
+    matched: List[Tuple[int, Path]] = []
+    for path in _regular_json_files(c_dir):
+        match = pattern.fullmatch(path.name)
+        if match:
+            matched.append((int(match.group(1)), path))
+    matched.sort(key=lambda item: (item[0], item[1].name))
+    return matched
+
+
+def _load_checkpoint_file(path: Path) -> Optional[StageCheckpoint]:
+    """Loads a checkpoint JSON file and validates its stored stage name."""
+    try:
+        data = safe_load_json(path)
+        chk = StageCheckpoint.from_dict(data)
+        _validate_stage_name(chk.stage)
+        return chk
+    except Exception:
+        return None
+
+
+def _write_history_checkpoint(c_dir: Path, checkpoint: StageCheckpoint) -> Path:
+    """Writes a stage history checkpoint file without following a pre-existing symlink."""
+    stage = _validate_stage_name(checkpoint.stage)
+    history_path = c_dir / f"{stage}_{checkpoint.attempt_number:02d}.json"
+    if history_path.is_symlink():
+        history_path.unlink()
+    return atomic_write_json(history_path, checkpoint.to_dict())
 
 
 def compute_stage_repo_fingerprint(repo_path: Union[str, Path]) -> Dict[str, Any]:
@@ -103,12 +160,13 @@ class CheckpointManager:
         metadata: Optional[Dict[str, Any]] = None,
     ) -> StageCheckpoint:
         """Starts a new stage checkpoint and persists it atomically."""
+        stage = _validate_stage_name(stage)
         r_dir = Path(run_dir).resolve()
         c_dir = cls.get_checkpoints_dir(r_dir)
 
         # Determine attempt number for this stage
-        prior_checkpoints = list(c_dir.glob(f"{stage}_*.json"))
-        attempt = len(prior_checkpoints) + 1
+        prior_checkpoints = _stage_checkpoint_files(c_dir, stage)
+        attempt = max((num for num, _ in prior_checkpoints), default=0) + 1
 
         repo_fp = compute_stage_repo_fingerprint(repo_path) if repo_path else None
         p_info = process_info or get_current_process_info()
@@ -129,7 +187,7 @@ class CheckpointManager:
         # Write current stage checkpoint
         atomic_write_json(r_dir / "stage_checkpoint.json", checkpoint.to_dict())
         # Write immutable history checkpoint
-        atomic_write_json(c_dir / f"{stage}_{attempt:02d}.json", checkpoint.to_dict())
+        _write_history_checkpoint(c_dir, checkpoint)
 
         return checkpoint
 
@@ -147,22 +205,16 @@ class CheckpointManager:
         ):
             return latest
 
-        c_dir = cls.get_checkpoints_dir(r_dir)
-        if not c_dir.is_dir():
-            return None
-
+        c_dir = r_dir / "checkpoints"
         candidates: List[StageCheckpoint] = []
-        for p in c_dir.glob("*.json"):
-            try:
-                data = safe_load_json(p)
-                chk = StageCheckpoint.from_dict(data)
-                if (
-                    chk.status == "in_progress"
-                    and chk.stage not in ("failed", "cancelled")
-                ):
-                    candidates.append(chk)
-            except Exception:
-                continue
+        for path in _regular_json_files(c_dir):
+            chk = _load_checkpoint_file(path)
+            if (
+                chk is not None
+                and chk.status == "in_progress"
+                and chk.stage not in ("failed", "cancelled")
+            ):
+                candidates.append(chk)
 
         if not candidates:
             return None
@@ -178,18 +230,12 @@ class CheckpointManager:
         cls, run_dir: Union[str, Path], stage: str
     ) -> Optional[StageCheckpoint]:
         """Finds the most recent checkpoint for a given stage name."""
+        stage = _validate_stage_name(stage)
         r_dir = Path(run_dir).resolve()
-        c_dir = cls.get_checkpoints_dir(r_dir)
-        if not c_dir.is_dir():
-            return None
-        stage_files = sorted(c_dir.glob(f"{stage}_*.json"))
+        stage_files = _stage_checkpoint_files(r_dir / "checkpoints", stage)
         if not stage_files:
             return None
-        try:
-            data = safe_load_json(stage_files[-1])
-            return StageCheckpoint.from_dict(data)
-        except Exception:
-            return None
+        return _load_checkpoint_file(stage_files[-1][1])
 
     @classmethod
     def _finalize_stage(
@@ -202,8 +248,10 @@ class CheckpointManager:
         result_summary: Optional[Dict[str, Any]] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> StageCheckpoint:
+        if stage not in (None, "failed", "cancelled"):
+            stage = _validate_stage_name(stage)
+
         r_dir = Path(run_dir).resolve()
-        c_dir = cls.get_checkpoints_dir(r_dir)
         now_iso = datetime.now(timezone.utc).isoformat()
         dur = 0.0
 
@@ -274,8 +322,9 @@ class CheckpointManager:
                 metadata=meta,
             )
 
+        c_dir = cls.get_checkpoints_dir(r_dir)
         atomic_write_json(r_dir / "stage_checkpoint.json", checkpoint.to_dict())
-        atomic_write_json(c_dir / f"{target_stage}_{checkpoint.attempt_number:02d}.json", checkpoint.to_dict())
+        _write_history_checkpoint(c_dir, checkpoint)
         return checkpoint
 
     @classmethod
@@ -343,8 +392,4 @@ class CheckpointManager:
         chk_file = Path(run_dir).resolve() / "stage_checkpoint.json"
         if not chk_file.is_file():
             return None
-        try:
-            data = safe_load_json(chk_file)
-            return StageCheckpoint.from_dict(data)
-        except Exception:
-            return None
+        return _load_checkpoint_file(chk_file)
