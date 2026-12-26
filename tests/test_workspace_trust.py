@@ -100,6 +100,35 @@ def test_cursor_never_inherits_from_home_or_very_short_paths(stores, tmp_path, m
     assert trust.check("cursor", workspace)["state"] == trust.READY
 
 
+def test_cursor_never_inherits_from_symlinked_home_or_its_ancestors(stores, tmp_path, monkeypatch):
+    real_home = tmp_path / "var" / "home" / "user"
+    workspace = real_home / "projects" / "repo"
+    workspace.mkdir(parents=True)
+    (tmp_path / "home").symlink_to(tmp_path / "var" / "home")
+    raw_home = tmp_path / "home" / "user"
+    monkeypatch.setenv("HOME", str(raw_home))
+    for path in (raw_home, real_home, tmp_path / "home", tmp_path / "var" / "home", tmp_path / "var"):
+        assert not trust._cursor_inheritable(path)
+    for ancestor in (real_home, tmp_path / "var" / "home", tmp_path / "var"):
+        cursor_trust(stores, ancestor)
+        assert trust.check("cursor", workspace)["state"] == trust.TRUST_REQUIRED
+    below = real_home / "projects"
+    assert trust._cursor_inheritable(below)
+    cursor_trust(stores, below)
+    assert trust.check("cursor", workspace)["state"] == trust.READY
+
+
+def test_check_cursor_canonicalizes_symlinked_paths(stores, tmp_path):
+    real = tmp_path / "a" / "b" / "real"
+    real.mkdir(parents=True)
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    assert trust.check_cursor(link) == trust.check_cursor(real)
+    cursor_trust(stores, real)
+    assert trust.check_cursor(link) == trust.check_cursor(real)
+    assert trust.check_cursor(link)["state"] == trust.READY
+
+
 def test_cursor_slug_matches_the_cli():
     # Observed directory names under ~/.cursor/projects.
     assert trust.cursor_slug("/run/media/system/tallgeese/dev/howlplane") == "run-media-system-tallgeese-dev-howlplane"
@@ -130,6 +159,55 @@ def test_unreadable_devin_store_is_an_error_never_ready(stores, tmp_path):
     stores["devin"].parent.mkdir(parents=True)
     stores["devin"].write_text("{not json")
     assert trust.check("devin_cli", tmp_path)["state"] == trust.ERROR
+
+
+@pytest.mark.parametrize("payload", [
+    b'{"trusted_paths": []}' + b" " * (trust.MAX_VENDOR_TRUST_BYTES + 1 - len(b'{"trusted_paths": []}')),
+    b"[]",
+    b'{"trusted_paths": "/only-a-string"}',
+    b'{"trusted_paths": null}',
+    b"\xff\xfe",
+    b"[" * 100_000 + b"]" * 100_000,
+])
+def test_devin_store_rejects_oversize_malformed_and_invalid_structures(payload, stores, tmp_path):
+    stores["devin"].parent.mkdir(parents=True)
+    stores["devin"].write_bytes(payload)
+    assert trust.check("devin_cli", tmp_path)["state"] == trust.ERROR
+
+
+def test_devin_store_rejects_fifo_and_directory_without_blocking(stores, tmp_path):
+    stores["devin"].mkdir(parents=True)
+    assert trust.check("devin_cli", tmp_path)["state"] == trust.ERROR
+    if hasattr(os, "mkfifo"):
+        stores["devin"].rmdir()
+        os.mkfifo(stores["devin"])
+        assert trust.check("devin_cli", tmp_path)["state"] == trust.ERROR
+
+
+def test_devin_store_accepts_exact_size_limit_and_missing_store(stores, tmp_path):
+    assert trust.check("devin_cli", tmp_path)["state"] == trust.TRUST_REQUIRED
+    root = tmp_path / "exact-limit"
+    root.mkdir()
+    stores["devin"].parent.mkdir(parents=True)
+    stores["devin"].write_text("{}")
+    assert trust.check("devin_cli", root)["state"] == trust.TRUST_REQUIRED
+    raw = json.dumps({"trusted_paths": [str(root)]}).encode("utf-8")
+    padded = raw + b" " * (trust.MAX_VENDOR_TRUST_BYTES - len(raw))
+    assert len(padded) == trust.MAX_VENDOR_TRUST_BYTES
+    stores["devin"].write_bytes(padded)
+    assert trust.check("devin_cli", root)["state"] == trust.READY
+
+
+def test_devin_store_skips_malformed_entries_safely(stores, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / "workspace"
+    target.mkdir()
+    bad = [7, None, "", ".", f"{target}\x00extra", f"{target}/\ud800"]
+    stores["devin"].parent.mkdir(parents=True)
+    stores["devin"].write_text(json.dumps({"trusted_paths": bad}))
+    assert trust.check("devin_cli", target)["state"] == trust.TRUST_REQUIRED
+    stores["devin"].write_text(json.dumps({"trusted_paths": [*bad, str(target)]}))
+    assert trust.check("devin_cli", target)["state"] == trust.READY
 
 
 def test_unknown_agent_is_unsupported():
@@ -243,6 +321,58 @@ def test_only_the_authorized_scope_is_covered(tmp_path):
     import subprocess
     subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "--detach", str(root / "slot")], check=True)
     assert trust.authorized_scope_for(root / "slot") is not None
+
+
+def test_authorized_scope_resolves_symlinked_parents(tmp_path):
+    real_base = tmp_path / "real-base"
+    real_base.mkdir()
+    link_base = tmp_path / "link-base"
+    link_base.symlink_to(real_base)
+    repo = make_git_repo(real_base)
+    linked_repo = link_base / repo.name
+    linked_root, real_root = link_base / "factory-root", real_base / "factory-root"
+    trust.authorize(linked_repo, linked_repo / ".git", linked_root, [], ["cursor"], "symlinked")
+    assert trust.authorized_scope_for(repo) is not None
+    assert trust.authorized_scope_for(real_root) is not None
+    assert trust.authorized_scope_for(real_root / "pending" / "target") is not None
+    import subprocess
+    subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "--detach", str(real_root / "slot")], check=True)
+    assert trust.authorized_scope_for(real_root / "slot") is not None
+    intruder = make_git_repo(real_root, name="intruder")
+    assert trust.authorized_scope_for(intruder) is None
+    (tmp_path / "elsewhere").mkdir()
+    assert trust.authorized_scope_for(tmp_path / "elsewhere") is None
+
+
+def test_authorized_scope_tolerates_malformed_registry_entries(tmp_path):
+    repo = make_git_repo(tmp_path)
+    root = tmp_path / "factory-root"
+    trust.save_registry({
+        "non_dict": "bad",
+        "bad_fields": {"repo_root": 7, "workspaces": "not-a-list", "factory_root": f"{root}\x00bad",
+                       "common_git_dir": None},
+        "bad_ws": {"repo_root": None, "workspaces": [7, None, f"{repo}\x00x", f"{repo}/\ud800", ["nested"]],
+                   "factory_root": str(root), "common_git_dir": "relative"},
+        str(repo): {"repo_root": str(repo), "common_git_dir": str((repo / ".git").resolve()),
+                    "factory_root": str(root), "workspaces": [str(repo)]},
+    })
+    assert trust.authorized_scope_for(repo) is not None
+    assert trust.authorized_scope_for(tmp_path / "unmatched") is None
+
+
+@pytest.mark.parametrize("bad_common", ["MISSING", "", "relative/git", "NUL", 42])
+def test_authorized_scope_requires_valid_common_git_dir_for_factory_root(bad_common, tmp_path):
+    repo = make_git_repo(tmp_path)
+    root = tmp_path / "factory-root"
+    entry = {"repo_root": str(repo), "factory_root": str(root), "workspaces": []}
+    if bad_common == "NUL":
+        entry["common_git_dir"] = f"{repo}\x00.git"
+    elif bad_common != "MISSING":
+        entry["common_git_dir"] = bad_common
+    trust.save_registry({str(repo): entry})
+    assert trust.authorized_scope_for(root) is None
+    assert trust.authorized_scope_for(root / "uncreated") is None
+    assert trust.authorized_scope_for(repo) is not None
 
 
 def test_revoke_removes_only_howlplane_authorization(stores, tmp_path):
