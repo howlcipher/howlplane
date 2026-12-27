@@ -22,7 +22,7 @@ import subprocess
 from types import SimpleNamespace
 import pytest
 
-from howlplane.control_plane import human_boundary
+from howlplane.control_plane import cli, human_boundary
 from howlplane.control_plane.evidence_ledger import EvidenceEntry, EvidenceLedger
 from howlplane.control_plane.human_boundary import (
     HumanDecisionRecord,
@@ -566,10 +566,10 @@ def test_reject_json_keeps_existing_output_and_adds_leftover_changes(
 def _setup_closed_task(tmp_path: Path, state: str, prior_decision: str | None):
     _init_git_repo(tmp_path)
     ledger = EvidenceLedger(str(tmp_path / "ledger.jsonl"))
-    task_id = "TASK-CLOSED"
+    task_id = "TASK-COMPLETE" if state == "complete" else "TASK-CLOSED"
     run_dir = _create_awaiting_human_task_run(tmp_path, task_id)
     existing = None
-    if prior_decision == "rejected":
+    if prior_decision == "rejected" and state != "complete":
         existing = HumanLifecycleManager.reject(tmp_path, task_id, reason="Original reason", ledger=ledger)
     elif prior_decision == "approved":
         existing = HumanLifecycleManager.approve(tmp_path, task_id, reason="Approved earlier", ledger=ledger)
@@ -578,6 +578,9 @@ def _setup_closed_task(tmp_path: Path, state: str, prior_decision: str | None):
     if spec.current_state != state:
         spec.transition_to(state, f"Task {state}")
         spec.save_to_file(run_dir / "task.yaml")
+    if prior_decision == "rejected" and state == "complete":
+        existing = HumanDecisionRecord(task_id=task_id, decision="rejected", reason="Original reason")
+        existing.save_to_file(run_dir / "human_decision.json")
     assert (run_dir / "human_decision.json").exists() == (prior_decision is not None)
     return run_dir, ledger, existing
 
@@ -587,6 +590,24 @@ def _decision_snapshot(run_dir: Path, ledger: EvidenceLedger):
     files = {p.relative_to(run_dir): p.read_bytes() for p in run_dir.rglob("*") if p.is_file()}
     ledger_bytes = ledger.ledger_file.read_bytes() if ledger.ledger_file.is_file() else None
     return files, ledger_bytes, len(ledger.get_task_entries(run_dir.name))
+
+
+def _reject_argv(
+    tmp_path: Path, run_dir: Path, ledger: EvidenceLedger, reason: str, as_json: bool
+) -> list[str]:
+    argv = [
+        "reject",
+        run_dir.name,
+        "--repo",
+        str(tmp_path),
+        "--ledger-file",
+        str(ledger.ledger_file),
+        "--reason",
+        reason,
+    ]
+    if as_json:
+        argv.append("--json")
+    return argv
 
 
 @pytest.mark.parametrize("state, prior_decision, reason", [
@@ -617,18 +638,7 @@ def test_reject_on_closed_task_is_noop(tmp_path: Path, state, prior_decision, re
 def test_cli_reject_on_closed_task_reports_already_closed(tmp_path: Path, capsys, state, prior_decision, as_json):
     run_dir, ledger, existing = _setup_closed_task(tmp_path, state, prior_decision)
     before = _decision_snapshot(run_dir, ledger)
-    argv = [
-        "reject",
-        run_dir.name,
-        "--repo",
-        str(tmp_path),
-        "--ledger-file",
-        str(ledger.ledger_file),
-        "--reason",
-        "Different reason",
-    ]
-    if as_json:
-        argv.append("--json")
+    argv = _reject_argv(tmp_path, run_dir, ledger, "Different reason", as_json)
 
     assert cmd_reject(build_parser().parse_args(argv)) == 0
 
@@ -652,7 +662,7 @@ def test_cli_reject_on_closed_task_reports_already_closed(tmp_path: Path, capsys
             assert "Recorded decision:  none recorded" in out
 
 
-@pytest.mark.parametrize("state", ["failed", "cancelled"])
+@pytest.mark.parametrize("state", ["failed", "cancelled", "complete"])
 def test_reject_on_approved_then_closed_task_still_fails_closed(tmp_path: Path, state):
     run_dir, ledger, _ = _setup_closed_task(tmp_path, state, "approved")
     before = _decision_snapshot(run_dir, ledger)
@@ -661,3 +671,47 @@ def test_reject_on_approved_then_closed_task_still_fails_closed(tmp_path: Path, 
         HumanLifecycleManager.reject(tmp_path, run_dir.name, reason="Late reject", ledger=ledger)
 
     assert _decision_snapshot(run_dir, ledger) == before
+
+
+@pytest.mark.parametrize("prior_decision, reason", [
+    (None, "Late reject"),
+    ("rejected", None),
+    ("rejected", "Original reason"),
+    ("rejected", "Different reason"),
+])
+def test_reject_on_complete_task_raises_invalid_state_without_writes(tmp_path: Path, prior_decision, reason):
+    run_dir, ledger, _ = _setup_closed_task(tmp_path, "complete", prior_decision)
+    before = _decision_snapshot(run_dir, ledger)
+
+    with pytest.raises(InvalidTaskStateError, match="already COMPLETE and cannot be rejected"):
+        HumanLifecycleManager.reject(tmp_path, run_dir.name, reason=reason, ledger=ledger)
+
+    assert (run_dir / "human_decision.json").exists() == (prior_decision is not None)
+    assert _decision_snapshot(run_dir, ledger) == before
+
+
+@pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
+def test_cli_reject_on_complete_task_returns_invalid_task_state(tmp_path: Path, monkeypatch, capsys, as_json):
+    monkeypatch.delenv("HOWLPLANE_WORKSPACE_TRUST", raising=False)
+    run_dir, ledger, _ = _setup_closed_task(tmp_path, "complete", None)
+    before = _decision_snapshot(run_dir, ledger)
+    argv = _reject_argv(tmp_path, run_dir, ledger, "Late reject", as_json)
+
+    assert cli.main(argv) == 1
+
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "INTERNAL_ERROR" not in err
+    assert not (run_dir / "human_decision.json").exists()
+    assert _decision_snapshot(run_dir, ledger) == before
+    expected_msg = f"Task '{run_dir.name}' is already COMPLETE and cannot be rejected."
+    if as_json:
+        payload = json.loads(err)
+        assert payload["schema"] == "howlplane.error/v1"
+        assert payload["code"] == "INVALID_TASK_STATE"
+        assert expected_msg in payload["message"]
+        assert payload["retry_safe"] == "NEVER_AUTO_RETRY"
+        assert "diagnostic_id" not in payload
+    else:
+        assert "Code: INVALID_TASK_STATE" in err
+        assert expected_msg in err
