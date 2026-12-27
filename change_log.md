@@ -16,6 +16,11 @@ All notable changes to this project will be documented in this file.
 
 - Honor explicitly selected models advertised by agent readiness while retaining the CLI default for automatic Codex and Cursor routing.
 - `tests/_opencode_fixtures.py::process_running` could fail OpenCode descendant cleanup assertions with `ProcessLookupError: [Errno 3] No such process` when a reaped child exited between opening and reading `/proc/<pid>/stat`. It now reads `/proc/<pid>/stat` inside a `with` context manager and treats both `FileNotFoundError` and `ProcessLookupError` as not running (`False`).
+- `howlplane reject` on a task in the `complete` state now refuses with
+  `InvalidTaskStateError` (`INVALID_TASK_STATE`) before writing
+  `human_decision.json` or ledger entries, leaving the run directory and ledger
+  unchanged while preserving `ContradictoryDecisionError` for prior approvals
+  and `TaskAlreadyClosedError` for `failed`/`cancelled` tasks.
 - `howlplane orchestrate` now periodically renews `lease.renewed_at` on disk via a background daemon heartbeat during verification runs so runs exceeding the 330 s lease window cannot be resumed mid-run by another process, with clean thread shutdown and stale-token protection.
 
 - Resuming an unchanged `howlplane orchestrate` session at a `review` or `acceptance` checkpoint with new `--verify` commands now runs those commands before continuing, routing failures to bounded rework or `HANDOFF REQUIRED` (and keeping unchanged retries fail-closed until fixed), while identical `--verify` commands and `--verification-only` keep their existing behavior.
