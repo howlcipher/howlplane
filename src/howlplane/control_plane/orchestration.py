@@ -198,6 +198,8 @@ PRIVATE_REASONING = re.compile(r"(?i)(?:private\s+)?(?:chain[- ]of[- ]thought|in
 
 
 class SessionProgress:
+    MESSAGE_LIMIT = 160
+
     def __init__(
         self,
         document: dict[str, Any],
@@ -220,8 +222,12 @@ class SessionProgress:
         self._stall_reported = False
 
     @staticmethod
-    def _safe(value: Any, limit: int = 160) -> str:
-        text = PRIVATE_REASONING.sub("", redact(str(value))).replace("\n", " ").strip()
+    def _sanitize(value: Any) -> str:
+        return PRIVATE_REASONING.sub("", redact(str(value))).replace("\n", " ").strip()
+
+    @staticmethod
+    def _safe(value: Any, limit: int = MESSAGE_LIMIT) -> str:
+        text = SessionProgress._sanitize(value)
         return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
     def _write(self, label: str, message: str, timestamp: bool = True) -> None:
@@ -333,6 +339,15 @@ class SessionProgress:
         self.phase_name = "VERIFY"
         self.last_change_at = self.clock()
         self._write("VERIFY", message)
+
+    def configured_validation(self, commands: Sequence[Sequence[str]]) -> None:
+        message = f"Running configured validation: {commands_text(commands)}"
+        if len(commands) > 1 and len(self._sanitize(message)) > self.MESSAGE_LIMIT:
+            self.validation(True, f"Running configured validation: {len(commands)} commands")
+            for index, command in enumerate(commands, 1):
+                self._write("VERIFY", f"[{index}/{len(commands)}] {shlex.join(command)}")
+        else:
+            self.validation(True, message)
 
     def blocked(self, status: str, reason: str, next_step: str | None = None) -> None:
         self.last_change_at = self.clock()
@@ -1798,7 +1813,7 @@ def run_configured_verification(
     configured = verify_commands(doc)
     record_ci_coverage_gaps(doc, repo, configured, progress)
     if progress:
-        progress.validation(True, f"Running configured validation: {commands_text(configured)}")
+        progress.configured_validation(configured)
         with progress.waiting():
             verified = run_verification(doc, repo, lease_path=path, lease_token=token)
     else:

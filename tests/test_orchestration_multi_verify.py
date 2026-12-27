@@ -1,5 +1,7 @@
 """Repeatable --verify covers multiple CI layers in order."""
 
+import io
+import json
 import os
 import subprocess
 import sys
@@ -182,6 +184,81 @@ def test_progress_report_and_rework_name_multi_verify_commands_without_duplicate
     doc["verify_source"] = "explicit"
     module.report(doc)
     assert f"Verification command: sh -c 'grep -q LAYER README' ; {second} (explicit)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("mode", ["normal", "quiet", "json", "no_progress"])
+def test_long_multi_verify_progress_and_report(tmp_path, monkeypatch, capsys, mode):
+    repo = repository(tmp_path)
+    install_all(tmp_path, monkeypatch, models=("m1",))
+    monkeypatch.setattr(module, "execute_assignment", _implement_readme)
+    commands = [
+        [sys.executable, "-c", "print('first') # " + "x" * 180],
+        [sys.executable, "-c", "print('second')"],
+    ]
+    flags = {} if mode == "normal" else {mode: True}
+    assert module.command(arguments(
+        repo, input="Pass two long layers", orchestrator="codex", policy="PLAN + EXECUTE",
+        verify=commands, **only("codex"), **flags,
+    )) == 0
+    out, err = capsys.readouterr()
+    if mode == "json":
+        assert "Running configured validation" not in out
+    if mode == "normal":
+        lines = [line.split("VERIFY", 1)[1].strip() for line in err.splitlines() if "VERIFY" in line]
+        start = next(i for i, line in enumerate(lines) if line.startswith("Running configured validation"))
+        assert lines[start:start + 3] == [
+            "Running configured validation: 2 commands",
+            ("[1/2] " + module.commands_text(commands[:1]))[:159].rstrip() + "…",
+            module.SessionProgress._safe("[2/2] " + module.commands_text(commands[1:])),
+        ]
+        assert all(len(line) <= 160 for line in lines)
+    else:
+        assert "Running configured validation" not in err
+
+    doc = module.active_sessions(module.state_root(), repo, include_terminal=True)[0]
+    assert doc["status"] == "COMPLETE"
+    records = [t for t in doc["tests"] if t["command"] in commands]
+    assert [(t["command"], t["exit_code"]) for t in records] == [(cmd, 0) for cmd in commands]
+    assert [t["output"].strip() for t in records] == ["first", "second"]
+    module.report(doc)
+    report = capsys.readouterr().out
+    assert all(json.dumps(cmd) in report for cmd in commands)
+
+
+@pytest.mark.parametrize("length", [159, 160, 161])
+@pytest.mark.parametrize("single", [False, True])
+def test_configured_progress_boundary(length, single):
+    prefix = "Running configured validation: "
+    suffix = "" if single else " ; second"
+    commands = [["x" * (length - len(prefix) - len(suffix))]]
+    if not single:
+        commands.append(["second"])
+    stream = io.StringIO()
+    progress = module.SessionProgress({}, stream=stream)
+    progress.configured_validation(commands)
+    lines = [line.split("VERIFY", 1)[1].strip() for line in stream.getvalue().splitlines()]
+    combined = prefix + module.commands_text(commands)
+    if not single and length > 160:
+        assert lines == [prefix + "2 commands", "[1/2] " + commands[0][0], "[2/2] second"]
+    else:
+        assert lines == [combined if length <= 160 else combined[:159] + "…"]
+
+
+def test_configured_progress_measures_redacted_message():
+    secret = "a" * 200
+    stream = io.StringIO()
+    progress = module.SessionProgress({}, stream=stream)
+    commands = [["check", "token=" + secret], ["second"]]
+    progress.configured_validation(commands)
+    assert "Running configured validation: check token=[REDACTED] ; second" in stream.getvalue()
+    stream.seek(0)
+    stream.truncate()
+    commands[0].append("x" * 180)
+    progress.configured_validation(commands)
+    output = stream.getvalue()
+    assert "[1/2] check token=[REDACTED]" in output
+    assert "[2/2] second" in output
+    assert secret not in output
 
 
 def test_review_evidence_keeps_argv_lists_that_join_to_the_same_text():
