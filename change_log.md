@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Hardened `atomic_write_text()` and `write_private_json()` in `src/howlplane/control_plane/atomic_io.py`: temporary files are now created exclusively (`O_CREAT|O_EXCL`, `0o600`) via `tempfile.mkstemp()` in the target directory with cleanup on any failure and optional `mode` applied via `os.fchmod()` before `fsync`/`os.replace`/`os.link`. `write_private_json()` now tightens its resolved parent directory to `0o700` (including when an override environment path points into an existing directory), refuses leaf symlinks (live or dangling) with `OSError` while keeping symlinked parent directories working, and writes through `atomic_write_json(..., mode=0o600)` so private state files are never world-readable at the target path.
 - Renew and validate coordinator lease ownership synchronously on verification entry, avoiding an expiry window before the first heartbeat.
 
 - A Claude CLI window limit ("You've hit your 5-hour limit · resets 4:10pm", and the weekly, Opus-weekly and daily forms) now classifies as `SESSION_LIMIT` in failure classification and the streamed watchdog, instead of `ENGINEERING_FAILURE`, which had excluded Claude for the rest of an orchestrate session. Complete control lines match. Concrete five-hour resets with a valid timezone are stored in session and readiness evidence, shown in reports, and permit explicit AUTO resume after the reset, including narrowly attributable historical misclassifications.
