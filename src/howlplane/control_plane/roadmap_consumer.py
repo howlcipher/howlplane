@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import selectors
 import signal
+import stat
 import subprocess  # nosec B404 - fixed argv lists, no shell
 import sys
 import time
@@ -28,6 +29,7 @@ PRODUCER_SCHEMA, PRODUCER_ERROR_SCHEMA, ADVICE_SCHEMA, RESULT_SCHEMA = (
 ROADMAP_SCHEMA_FILE, ERROR_SCHEMA_FILE = "howlproject.roadmap.v1.schema.json", "howlproject.error.v1.schema.json"
 DISCOVERY_TIMEOUT_SECONDS = 15.0
 DEFAULT_TIMEOUT_SECONDS, MAX_STDOUT_BYTES, MAX_STDERR_BYTES, MAX_PIN_ATTEMPTS = 120.0, 16 * 1024 * 1024, 64 * 1024, 3
+MAX_MARKER_BYTES = 4096
 IDENTIFIER_RE, REVISION_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$"), re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _SEMVER_RE = re.compile(r"^([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$")
 _ANSI_RE = re.compile(r"(?:\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_])")
@@ -114,14 +116,31 @@ def _check_id(value: Any, flag: str) -> str:
     return value
 
 
+def _check_timeout(value: Any) -> float:
+    try:
+        if not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value) and value > 0:
+            return float(value)
+    except OverflowError:  # an int too large for a float
+        pass
+    raise RoadmapError("INVALID_SELECTOR", "timeout_seconds must be a positive finite number.")
+
+
 def _read_repo_project(repo_path: str) -> str:
     if not isinstance(repo_path, str) or not repo_path.strip() or "\x00" in repo_path:
         raise RoadmapError("INVALID_SELECTOR", "--repo must be a non-empty directory path.")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         root = Path(repo_path).expanduser().resolve()
-        if not root.is_dir() or not (root / ".howlproject").is_file():
-            raise RoadmapError("INVALID_SELECTOR", f"--repo {repo_path!r} must contain .howlproject.")
-        return _check_id((root / ".howlproject").read_text(encoding="utf-8").strip(), ".howlproject")
+        fd = os.open(root / ".howlproject", flags)
+        try:
+            regular = stat.S_ISREG(os.fstat(fd).st_mode)
+            raw = os.read(fd, MAX_MARKER_BYTES + 1) if regular else b""
+        finally:
+            os.close(fd)
+        if not regular or len(raw) > MAX_MARKER_BYTES:
+            raise RoadmapError(
+                "INVALID_SELECTOR", f"--repo {repo_path!r} needs a regular .howlproject of at most {MAX_MARKER_BYTES} bytes.")
+        return _check_id(raw.decode("utf-8").strip(), ".howlproject")
     except (OSError, RuntimeError, UnicodeDecodeError) as exc:
         raise RoadmapError("INVALID_SELECTOR", f"Could not read --repo {repo_path!r}: {exc}") from None
 
@@ -150,7 +169,7 @@ def resolve_request(
         abs_ws = str(Path(raw_ws).expanduser().resolve())
     except (OSError, RuntimeError) as exc:
         raise RoadmapError("INVALID_SELECTOR", f"Could not resolve workspace {raw_ws!r}: {exc}") from None
-    return RoadmapRequest(abs_ws, project, task, for_assignee, repo_project, revision, timeout_seconds)
+    return RoadmapRequest(abs_ws, project, task, for_assignee, repo_project, revision, _check_timeout(timeout_seconds))
 
 
 def _describe(exe: str, env: Mapping[str, str]) -> Optional[Dict[str, Any]]:
@@ -235,6 +254,7 @@ def _drain_streams(sel: selectors.BaseSelector, proc: subprocess.Popen[bytes], g
 
 
 def _run_bounded(argv: List[str], *, timeout_seconds: float, env: Mapping[str, str]) -> Tuple[int, bytes, bytes]:
+    timeout_seconds = _check_timeout(timeout_seconds)
     grp = os.name == "posix"
     try:
         proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
