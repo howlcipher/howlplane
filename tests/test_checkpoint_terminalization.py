@@ -224,3 +224,190 @@ def test_recovered_task_subsequent_failure_leaves_no_in_progress_implementation_
     assert verif_chk is not None
     assert verif_chk.status == "failed"
 
+
+def _write_checkpoint_file(
+    path: Path,
+    stage: str,
+    attempt: int = 1,
+    status: str = "completed",
+    task_id: str = "SEED-01",
+) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    chk = StageCheckpoint(
+        task_id=task_id,
+        stage=stage,
+        status=status,
+        attempt_number=attempt,
+    )
+    path.write_text(json.dumps(chk.to_dict(), indent=2), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize(
+    "bad_stage",
+    [
+        "../escape",
+        "a/b",
+        "a\\b",
+        ".",
+        "..",
+        "*",
+        "rev?ew",
+        "[ab]",
+        "a\x00b",
+        "a b",
+        "review\n",
+        "",
+        "a" * 65,
+        123,
+        None,
+    ],
+)
+def test_invalid_stage_names_rejected_before_filesystem_changes(tmp_path: Path, bad_stage):
+    """Invalid stage names must raise ValueError across entrypoints without creating files."""
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(parents=True)
+
+    with pytest.raises(ValueError):
+        CheckpointManager.start_stage(run_dir, task_id="T-BAD", stage=bad_stage)
+    with pytest.raises(ValueError):
+        CheckpointManager._find_latest_checkpoint_for_stage(run_dir, bad_stage)
+    if bad_stage is not None:
+        with pytest.raises(ValueError):
+            CheckpointManager.complete_stage(run_dir, stage=bad_stage)
+
+    assert list(run_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize("stage_name", ["s" * 64, "bounded_execution"])
+def test_valid_boundary_stage_names_accepted(tmp_path: Path, stage_name: str):
+    """64-character stage names and bounded_execution succeed end to end."""
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(parents=True)
+
+    started = CheckpointManager.start_stage(run_dir, task_id="T-OK", stage=stage_name)
+    assert started.stage == stage_name
+    assert started.attempt_number == 1
+
+    looked_up = CheckpointManager._find_latest_checkpoint_for_stage(run_dir, stage_name)
+    assert looked_up is not None
+    assert looked_up.stage == stage_name
+
+    completed = CheckpointManager.complete_stage(run_dir, stage=stage_name)
+    assert completed.status == "completed"
+    assert (run_dir / "checkpoints" / f"{stage_name}_01.json").is_file()
+
+
+def test_stage_prefix_isolation(tmp_path: Path):
+    """A stage like 'review' must not match or collide with 'review_fixes' checkpoints."""
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(parents=True)
+    other_file = _write_checkpoint_file(
+        run_dir / "checkpoints" / "review_fixes_01.json",
+        stage="review_fixes",
+        attempt=1,
+    )
+    original_bytes = other_file.read_bytes()
+
+    assert CheckpointManager._find_latest_checkpoint_for_stage(run_dir, "review") is None
+
+    started = CheckpointManager.start_stage(run_dir, task_id="T-PREFIX", stage="review")
+    assert started.attempt_number == 1
+    assert (run_dir / "checkpoints" / "review_01.json").is_file()
+    assert other_file.read_bytes() == original_bytes
+
+
+def test_stage_attempt_numeric_ordering_past_100(tmp_path: Path):
+    """Attempt lookups and increments must sort numerically rather than lexicographically."""
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(parents=True)
+    _write_checkpoint_file(run_dir / "checkpoints" / "review_99.json", "review", 99)
+    _write_checkpoint_file(run_dir / "checkpoints" / "review_100.json", "review", 100)
+
+    latest = CheckpointManager._find_latest_checkpoint_for_stage(run_dir, "review")
+    assert latest is not None
+    assert latest.attempt_number == 100
+
+    started = CheckpointManager.start_stage(run_dir, task_id="T-101", stage="review")
+    assert started.attempt_number == 101
+    assert (run_dir / "checkpoints" / "review_101.json").is_file()
+
+
+def test_stage_attempt_numbering_does_not_collide_after_gaps(tmp_path: Path):
+    """Removing earlier attempts must not cause start_stage to overwrite an existing higher attempt."""
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(parents=True)
+    _write_checkpoint_file(run_dir / "checkpoints" / "review_01.json", "review", 1)
+    attempt_three = _write_checkpoint_file(
+        run_dir / "checkpoints" / "review_03.json",
+        "review",
+        3,
+    )
+    attempt_three_bytes = attempt_three.read_bytes()
+
+    started = CheckpointManager.start_stage(run_dir, task_id="T-GAP", stage="review")
+    assert started.attempt_number == 4
+    assert (run_dir / "checkpoints" / "review_04.json").is_file()
+    assert attempt_three.read_bytes() == attempt_three_bytes
+
+
+def test_read_only_lookups_do_not_create_checkpoints_dir(tmp_path: Path):
+    """Read-only lookup helpers must return None without creating checkpoints/."""
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(parents=True)
+
+    assert CheckpointManager._find_active_in_progress_checkpoint(run_dir) is None
+    assert CheckpointManager._find_latest_checkpoint_for_stage(run_dir, "implementing") is None
+    assert not (run_dir / "checkpoints").exists()
+
+
+def test_symlinked_checkpoint_files_are_ignored_and_replaced_safely(tmp_path: Path):
+    """Symlinked history files must be ignored by lookups and unlinked rather than followed on write."""
+    run_dir = tmp_path / "run"
+    c_dir = run_dir / "checkpoints"
+    c_dir.mkdir(parents=True)
+
+    outside = _write_checkpoint_file(
+        tmp_path / "outside.json",
+        stage="review",
+        attempt=1,
+        status="in_progress",
+        task_id="OUTSIDE-01",
+    )
+    outside_bytes = outside.read_bytes()
+
+    link_path = c_dir / "review_01.json"
+    link_path.symlink_to(outside)
+
+    assert CheckpointManager._find_active_in_progress_checkpoint(run_dir) is None
+    assert CheckpointManager._find_latest_checkpoint_for_stage(run_dir, "review") is None
+
+    started = CheckpointManager.start_stage(run_dir, task_id="T-SYM", stage="review")
+    assert started.attempt_number == 1
+    assert not link_path.is_symlink()
+    assert link_path.is_file()
+    assert outside.read_bytes() == outside_bytes
+
+
+def test_tainted_stored_stage_falls_back_to_unknown_on_cancel(tmp_path: Path):
+    """A tainted stage stored in stage_checkpoint.json must not traverse outside checkpoints/."""
+    run_dir = tmp_path / "run"
+    _write_checkpoint_file(
+        run_dir / "stage_checkpoint.json",
+        stage="../../escape",
+        attempt=1,
+        status="in_progress",
+        task_id="T-TAINT",
+    )
+
+    assert CheckpointManager.load_latest_checkpoint(run_dir) is None
+
+    interrupted = CheckpointManager.record_interrupted(
+        run_dir,
+        stage="cancelled",
+        reason="Operator cancelled",
+    )
+    assert interrupted.stage == "unknown"
+    assert interrupted.status == "interrupted"
+    assert (run_dir / "checkpoints" / "unknown_01.json").is_file()
+    assert {p.name for p in tmp_path.iterdir()} == {"run"}
