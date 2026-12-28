@@ -5,9 +5,12 @@ Unit and regression tests for ProjectAdapter discovery, HowlFrame stack recognit
 script convention resolution, nested module awareness, and sovereign command overrides.
 """
 
+import errno
+import os
 from pathlib import Path
 import pytest
 
+from howlplane.control_plane import project_adapter
 from howlplane.control_plane.project_adapter import ProjectAdapter, ProjectContext
 
 
@@ -273,3 +276,247 @@ def test_formatting_never_enters_the_verification_plan(tmp_path: Path):
         for step in plan.steps
     ]
     assert not any("fmt" in command for command in rendered), rendered
+
+
+# --- Malformed and wrong-typed manifests --------------------------------------
+#
+# Discovery reads files the repository controls, so no manifest content may
+# crash it. Each case sits beside a go.mod, whose heuristics are the fallback.
+
+TOML = ".ai-project.toml"
+YAML = "project_manifest.yaml"
+BOTH_FORMATS = pytest.mark.parametrize("filename", [TOML, YAML])
+
+
+def _discover_beside_go_mod(root: Path, filename: str = "", content: "str | bytes" = b""):
+    """Discover a Go repository holding the manifest, and check it can be planned."""
+    (root / "go.mod").write_text("module example.com/x\n", encoding="utf-8")
+    if filename:
+        raw = content.encode("utf-8") if isinstance(content, str) else content
+        (root / filename).write_bytes(raw)
+    ctx = ProjectAdapter.discover(root)
+    ProjectAdapter.create_verification_plan(ctx, "TASK-MANIFEST")
+    return ctx
+
+
+def _assert_go_fallback(ctx: ProjectContext, root: Path, filename: str) -> None:
+    assert ctx.has_manifest is True
+    assert ctx.metadata["manifest_error"].startswith(f"{filename}: ")
+    assert "manifest_warnings" not in ctx.metadata
+    assert ctx.name == root.name
+    assert ctx.project_types == ["go"]
+    assert ctx.test_commands == [["go", "test", "./..."]]
+    assert ctx.build_commands == [["go", "build", "./..."]]
+    assert ctx.lint_commands == [["go", "vet", "./..."]]
+
+
+@pytest.mark.parametrize(
+    "filename, content, diagnostic",
+    [
+        (TOML, 'name = "x"\ntoken = s3cret\n', "TOMLDecodeError at line 2"),
+        (TOML, 'name = "x', "TOMLDecodeError"),
+        (TOML, b'name = "\xff"\n', "UnicodeDecodeError"),
+        (TOML, "a = " + "[" * 100_000, "RecursionError"),
+        (YAML, "name: x\ntoken: [s3cret\n", "ParserError at line 3"),
+        (YAML, b"name: \xff\n", "ReaderError"),
+        (YAML, "a: " + "[" * 100_000, "RecursionError"),
+        (YAML, "flag: !!bool s3cret\n", "KeyError"),
+        (YAML, "day: 2026-13-45\n", "ValueError"),
+        (YAML, "day: !!timestamp s3cret\n", "AttributeError"),
+        (YAML, "- name\n- x\n", "got list"),
+        (YAML, "s3cret\n", "got str"),
+        (YAML, "false\n", "got bool"),
+        (YAML, "[]\n", "got list"),
+    ],
+)
+def test_broken_manifest_falls_back_to_heuristics(tmp_path: Path, filename, content, diagnostic):
+    ctx = _discover_beside_go_mod(tmp_path, filename, content)
+
+    _assert_go_fallback(ctx, tmp_path, filename)
+    assert diagnostic in ctx.metadata["manifest_error"]
+    assert "s3cret" not in ctx.metadata["manifest_error"]
+
+
+@BOTH_FORMATS
+@pytest.mark.parametrize("kind", ["symlink", "dangling symlink", "directory", "fifo"])
+def test_non_regular_manifest_is_refused_unopened(tmp_path: Path, filename, kind):
+    root = tmp_path / "repo"
+    root.mkdir()
+    manifest = root / filename
+    if kind == "directory":
+        manifest.mkdir()
+    elif kind == "fifo":
+        os.mkfifo(manifest)  # opening it would block forever
+    else:
+        target = tmp_path / "outside"
+        if kind == "symlink":
+            target.write_text("", encoding="utf-8")
+        manifest.symlink_to(target)
+
+    ctx = _discover_beside_go_mod(root)
+
+    _assert_go_fallback(ctx, root, filename)
+    expected = "a symbolic link" if "symlink" in kind else "not a regular file"
+    assert expected in ctx.metadata["manifest_error"]
+
+
+@BOTH_FORMATS
+def test_unreadable_manifest_falls_back(tmp_path: Path, monkeypatch, filename):
+    """chmod does not stop root, so the open itself is made to fail."""
+
+    def deny(path, *args, **kwargs):
+        if Path(path).name == filename:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return open(path, *args, **kwargs)
+
+    monkeypatch.setattr(project_adapter, "open", deny, raising=False)
+    ctx = _discover_beside_go_mod(tmp_path, filename)
+
+    _assert_go_fallback(ctx, tmp_path, filename)
+    assert "Permission denied" in ctx.metadata["manifest_error"]
+
+
+def test_broken_toml_does_not_fall_through_to_yaml(tmp_path: Path):
+    (tmp_path / YAML).write_text(
+        "name: from-yaml\ncommands:\n  test: [yaml-runner]\n", encoding="utf-8"
+    )
+    _assert_go_fallback(_discover_beside_go_mod(tmp_path, TOML, "name ="), tmp_path, TOML)
+
+
+@BOTH_FORMATS
+@pytest.mark.parametrize("content", ["", "# only a comment\n"])
+def test_empty_manifest_is_not_an_error(tmp_path: Path, filename, content):
+    ctx = _discover_beside_go_mod(tmp_path, filename, content)
+
+    assert ctx.has_manifest is True
+    assert ctx.metadata == {}
+    assert ctx.name == tmp_path.name
+    assert ctx.test_commands == [["go", "test", "./..."]]
+
+
+# JSON values are valid YAML flow values and, for these cases, valid TOML ones.
+@pytest.mark.parametrize(
+    "filename, line, field",
+    [
+        (filename, f"{key} {'=' if filename == TOML else ':'} {value}", key)
+        for filename, types_key in ((TOML, "project_type"), (YAML, "project_types"))
+        for key, values in (
+            ("name", ("7", '""', '"  "', "[]")),
+            (types_key, ('"go"', '["go", 1]', '[""]')),
+            ("skills", ('"python"', '["python", 1]', '[" "]')),
+            ("commands", ('"make"', "[]")),
+            ("security", ('"none"', "[]")),
+            ("metadata", ('"x"', "[]")),
+            ("verification", ('"x"', "[]")),
+        )
+        for value in values
+    ]
+    + [
+        (TOML, 'security.capabilities = "git:read"', "security.capabilities"),
+        (TOML, "security.capabilities = [1]", "security.capabilities"),
+        (YAML, "capabilities: git:read", "capabilities"),
+        (YAML, "capabilities: [1]", "capabilities"),
+        (YAML, "skills:", "skills"),
+        (YAML, "commands:", "commands"),
+        (TOML, 'verification.timeouts = "fast"', "verification.timeouts"),
+        (YAML, "verification: {timeouts: [ab]}", "verification.timeouts"),
+    ],
+)
+def test_wrong_typed_field_is_ignored_and_reported(tmp_path: Path, filename, line, field):
+    """A .howl source makes discovery append to project_types and skills."""
+    (tmp_path / "main.howl").write_text("(cli_app)\n", encoding="utf-8")
+
+    ctx = _discover_beside_go_mod(tmp_path, filename, line + "\n")
+
+    (warning,) = ctx.metadata["manifest_warnings"]
+    assert warning.startswith(f"{field}: expected ")
+    assert "manifest_error" not in ctx.metadata
+    assert ctx.has_manifest is True
+    assert ctx.name == tmp_path.name
+    assert ctx.project_types == ["howlframe", "go"]
+    assert ctx.skills == ["howlframe-app-development"]
+    assert ctx.capabilities == []
+    assert ctx.step_timeouts == {}
+    assert ctx.test_commands == [["go", "test", "./..."]]
+
+
+@BOTH_FORMATS
+@pytest.mark.parametrize("value", ["7", '""', "[]", '["go", 1]', '["go", ""]', '[" "]', "{}"])
+def test_invalid_command_is_ignored_and_valid_siblings_kept(tmp_path: Path, filename, value):
+    content = (
+        f'[commands]\ntest = {value}\nbuild = "builder"\nlint = ["cut", "-d", " "]\n'
+        if filename == TOML
+        else f'commands:\n  test: {value}\n  build: builder\n  lint: ["cut", "-d", " "]\n'
+    )
+    ctx = _discover_beside_go_mod(tmp_path, filename, content)
+
+    (warning,) = ctx.metadata["manifest_warnings"]
+    assert warning.startswith("commands.test: expected ")
+    assert ctx.test_commands == [["go", "test", "./..."]]
+    assert ctx.build_commands == [["builder"]]
+    assert ctx.lint_commands == [["cut", "-d", " "]]
+
+
+def test_invalid_hygiene_command_falls_through_to_its_alias(tmp_path: Path):
+    ctx = _discover_beside_go_mod(
+        tmp_path, TOML, '[commands]\nhygiene = 1\nrepository_hygiene = ["tidy"]\nfmt = false\n'
+    )
+    assert ctx.hygiene_commands == [["tidy"]]
+    assert [w.split(":")[0] for w in ctx.metadata["manifest_warnings"]] == [
+        "commands.fmt", "commands.hygiene",
+    ]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        '[tool.howlplane.verification]\ntimeouts = "fast"\n',
+        '[tool.howlplane.verification]\ntimeouts = ["ab"]\n',
+        "[tool.howlplane.verification]\ntimeouts = [1]\n",
+        '[tool.howlplane]\nverification = "x"\n',
+        "tool = 1\n",
+        b"\xff",
+    ],
+)
+def test_unusable_pyproject_timeouts_do_not_crash_discovery(tmp_path: Path, content):
+    ctx = _discover_beside_go_mod(tmp_path, "pyproject.toml", content)
+    assert ctx.step_timeouts == {}
+    assert ctx.metadata == {}
+
+
+def test_manifest_cannot_forge_discovery_metadata(tmp_path: Path):
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "go.mod").write_text("module tests\n", encoding="utf-8")
+    ctx = _discover_beside_go_mod(
+        tmp_path,
+        TOML,
+        "[metadata]\nowner = 'me'\nmanifest_error = 'forged'\nmanifest_warnings = 'forged'\n"
+        "invalid_step_timeouts = 'forged'\nnested_modules = 'forged'\n"
+        "[verification.timeouts]\nlint = 0\n",
+    )
+    assert ctx.metadata["owner"] == "me"
+    assert "manifest_error" not in ctx.metadata
+    assert ctx.metadata["invalid_step_timeouts"] == {"lint": 0}
+    assert ctx.metadata["nested_modules"] == [{"type": "go", "path": "tests"}]
+    assert [w.split(":")[0] for w in ctx.metadata["manifest_warnings"]] == [
+        "metadata.manifest_error",
+        "metadata.manifest_warnings",
+        "metadata.invalid_step_timeouts",
+        "metadata.nested_modules",
+    ]
+
+
+def test_valid_yaml_manifest_with_aliased_lists(tmp_path: Path):
+    """Appending a discovered type must not leak into a list YAML aliases."""
+    ctx = _discover_beside_go_mod(
+        tmp_path,
+        YAML,
+        "name: demo\nproject_types: &shared [custom]\nskills: *shared\n"
+        "capabilities: ['git:read']\nmetadata: {owner: me}\ncommands: {test: runner}\n",
+    )
+    assert ctx.name == "demo"
+    assert ctx.project_types == ["custom", "go"]
+    assert ctx.skills == ["custom"]
+    assert ctx.capabilities == ["git:read"]
+    assert ctx.test_commands == [["runner"]]
+    assert ctx.metadata == {"owner": "me"}

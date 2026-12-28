@@ -11,7 +11,8 @@ import json
 import os
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Union
+import stat
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import tomllib
 import yaml
 
@@ -48,7 +49,146 @@ class ProjectContext(DataClassSerializationMixin):
     step_timeouts: Dict[str, float] = field(default_factory=dict)
 
 
-def _read_step_timeouts(root: Path, manifest_data: Dict[str, Any], metadata: Dict[str, Any]) -> Dict[str, float]:
+# Manifests in precedence order: file name, parser, project types key, and the
+# prefix of `capabilities` ("" when it is a top-level key). The first file
+# present is the manifest, even when it turns out to be unusable.
+MANIFEST_FORMATS: Tuple[Tuple[str, Callable[[Any], Any], str, str], ...] = (
+    (".ai-project.toml", tomllib.load, "project_type", "security."),
+    ("project_manifest.yaml", yaml.safe_load, "project_types", ""),
+)
+
+# TOMLDecodeError and UnicodeDecodeError are ValueErrors. PyYAML's scalar
+# constructors leak the rest, for example KeyError for `!!bool maybe`.
+MANIFEST_LOAD_ERRORS = (
+    OSError,
+    ValueError,
+    LookupError,
+    ArithmeticError,
+    TypeError,
+    AttributeError,
+    RecursionError,
+    yaml.YAMLError,
+)
+
+RESERVED_METADATA_KEYS = ("manifest_error", "manifest_warnings", "invalid_step_timeouts")
+
+
+def _is_text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _is_text_list(value: Any) -> bool:
+    return isinstance(value, list) and all(_is_text(item) for item in value)
+
+
+def _is_command(value: Any) -> bool:
+    """A string, or an argv list. An argument may be whitespace (`cut -d " "`)."""
+    if not isinstance(value, list):
+        return _is_text(value)
+    return bool(value) and _is_text(value[0]) and all(isinstance(arg, str) and arg for arg in value)
+
+
+# A field kind: its validity check and how a warning describes it.
+TEXT = (_is_text, "a non-empty string")
+TEXT_LIST = (_is_text_list, "a list of non-empty strings")
+COMMAND = (_is_command, "a non-empty string or a non-empty list of non-empty strings")
+TABLE = (lambda value: isinstance(value, dict), "a table")
+LIST = (lambda value: isinstance(value, list), "a list")
+
+
+def _describe_load_error(exc: Exception) -> str:
+    """The error type and position only; parser messages can quote file content."""
+    if isinstance(exc, OSError):
+        return f"{type(exc).__name__}: {exc.strerror or 'cannot be read'}"
+    mark = getattr(exc, "problem_mark", None)
+    if mark is not None:
+        return f"{type(exc).__name__} at line {mark.line + 1}, column {mark.column + 1}"
+    position = re.search(r"\((at line \d+, column \d+|at end of document)\)$", str(exc))
+    return f"{type(exc).__name__} {position.group(1)}" if position else type(exc).__name__
+
+
+def _load_manifest(path: Path, parse: Callable[[Any], Any]) -> Optional[Tuple[Dict[str, Any], str]]:
+    """The manifest's data and an error string, or None when there is no file.
+
+    A symlink or non-regular file is refused without being opened. Any error
+    comes with empty data, so the caller falls back to defaults.
+    """
+    try:
+        mode = path.lstat().st_mode
+        if not stat.S_ISREG(mode):
+            kind = "a symbolic link" if stat.S_ISLNK(mode) else "not a regular file"
+            return {}, f"{path.name}: refused because it is {kind}"
+        with open(path, "rb") as f:
+            data = parse(f)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except MANIFEST_LOAD_ERRORS as exc:
+        return {}, f"{path.name}: could not be loaded ({_describe_load_error(exc)})"
+    if data is None:  # an empty YAML document
+        return {}, ""
+    if not isinstance(data, dict):
+        return {}, f"{path.name}: expected a table at the top level, got {type(data).__name__}"
+    return data, ""
+
+
+def _manifest_field(
+    data: Dict[str, Any], key: str, kind: Tuple[Callable[[Any], bool], str],
+    default: Any, warnings: List[str], prefix: str = "",
+) -> Any:
+    """A valid field value, or `default` with a warning when it is invalid.
+
+    An absent key is not a warning. The warning names the type, never the
+    value. Lists are copied because YAML aliases can share one between fields.
+    """
+    if key not in data:
+        return default
+    value = data[key]
+    is_valid, expected = kind
+    if is_valid(value):
+        return list(value) if isinstance(value, list) else value
+    got = "an invalid list" if isinstance(value, list) else type(value).__name__
+    warnings.append(f"{prefix}{key}: expected {expected}, got {got}")
+    return default
+
+
+def _manifest_metadata(data: Dict[str, Any], warnings: List[str]) -> Dict[str, Any]:
+    """The manifest's metadata without keys discovery itself reports through."""
+    metadata = dict(_manifest_field(data, "metadata", TABLE, {}, warnings))
+    for key in RESERVED_METADATA_KEYS:
+        if key in metadata:
+            del metadata[key]
+            warnings.append(f"metadata.{key}: reserved for HowlPlane, ignored")
+    if "nested_modules" in metadata:
+        modules = _manifest_field(metadata, "nested_modules", LIST, None, warnings, "metadata.")
+        if modules is None:
+            del metadata["nested_modules"]
+        else:
+            metadata["nested_modules"] = modules
+    return metadata
+
+
+def _manifest_command(cmds: Dict[str, Any], key: str, warnings: List[str]) -> Optional[List[str]]:
+    """The argv list for one command, or None when it is absent or invalid."""
+    value = _manifest_field(cmds, key, COMMAND, None, warnings, "commands.")
+    return [value] if isinstance(value, str) else value
+
+
+def _pyproject_timeouts(root: Path) -> Dict[str, Any]:
+    """`[tool.howlplane.verification.timeouts]`, or {} when absent or unusable."""
+    pyproject = root / "pyproject.toml"
+    if not pyproject.is_file():
+        return {}
+    try:
+        with open(pyproject, "rb") as f:
+            node: Any = tomllib.load(f)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    for key in ("tool", "howlplane", "verification", "timeouts"):
+        node = node.get(key) if isinstance(node, dict) else None
+    return node if isinstance(node, dict) else {}
+
+
+def _read_step_timeouts(root: Path, manifest_timeouts: Dict[str, Any], metadata: Dict[str, Any]) -> Dict[str, float]:
     """Per-category verification timeouts the repository declares.
 
     `[tool.howlplane.verification.timeouts]` in pyproject.toml is read first,
@@ -57,19 +197,7 @@ def _read_step_timeouts(root: Path, manifest_data: Dict[str, Any], metadata: Dic
     run, is ignored and listed under `metadata["invalid_step_timeouts"]`, so
     the step keeps its default instead of running unbounded.
     """
-    declared: Dict[str, Any] = {}
-    pyproject = root / "pyproject.toml"
-    if pyproject.is_file():
-        try:
-            with open(pyproject, "rb") as f:
-                tool = tomllib.load(f).get("tool", {}).get("howlplane", {})
-            declared.update(((tool.get("verification") or {}).get("timeouts")) or {})
-        except (OSError, tomllib.TOMLDecodeError, AttributeError):
-            pass
-    try:
-        declared.update(((manifest_data.get("verification") or {}).get("timeouts")) or {})
-    except AttributeError:
-        pass
+    declared = {**_pyproject_timeouts(root), **manifest_timeouts}
     timeouts: Dict[str, float] = {}
     for category, seconds in declared.items():
         if category in VALID_STEP_CATEGORIES and valid_timeout_seconds(seconds):
@@ -140,6 +268,12 @@ class ProjectAdapter:
         """
         Scans a directory for .ai-project.toml, project_manifest.yaml, .slop/ configuration,
         or project stack markers.
+
+        A manifest that is present but unusable sets `has_manifest` and
+        `metadata["manifest_error"]`, and discovery continues with the stack
+        heuristics; a broken .ai-project.toml never falls through to
+        project_manifest.yaml. Invalid fields are ignored one by one and listed
+        in `metadata["manifest_warnings"]`.
         """
         root = Path(project_dir).resolve()
         name = root.name
@@ -155,55 +289,53 @@ class ProjectAdapter:
         metadata: Dict[str, Any] = {}
         has_manifest = False
         has_agents_md = (root / "AGENTS.md").exists()
-        manifest_data: Dict[str, Any] = {}
+        manifest_timeouts: Dict[str, Any] = {}
+        warnings: List[str] = []
 
         def _extract_manifest_cmds(cmds: Dict[str, Any]) -> None:
-            for k in ("test", "build", "lint", "format", "fmt"):
-                if k in cmds:
-                    val = cmds[k]
-                    cmd_list = val if isinstance(val, list) else [val]
-                    if k == "test":
-                        test_commands.append(cmd_list)
-                    elif k == "build":
-                        build_commands.append(cmd_list)
-                    elif k == "lint":
-                        lint_commands.append(cmd_list)
-                    else:
-                        format_commands.append(cmd_list)
-            for hk in ("hygiene", "repository_hygiene"):
-                if hk in cmds:
-                    hval = cmds[hk]
-                    hygiene_commands.append(hval if isinstance(hval, list) else [hval])
+            for key, commands in (
+                ("test", test_commands),
+                ("build", build_commands),
+                ("lint", lint_commands),
+                ("format", format_commands),
+                ("fmt", format_commands),
+            ):
+                argv = _manifest_command(cmds, key, warnings)
+                if argv:
+                    commands.append(argv)
+            for key in ("hygiene", "repository_hygiene"):
+                argv = _manifest_command(cmds, key, warnings)
+                if argv:
+                    hygiene_commands.append(argv)
                     break
 
-        # 1. Check for .ai-project.toml
-        ai_toml = root / ".ai-project.toml"
-        if ai_toml.exists():
+        # 1-2. Read the first manifest present. Unusable data arrives as {}, so
+        # every field below keeps its default.
+        for filename, parse, types_key, capabilities_prefix in MANIFEST_FORMATS:
+            loaded = _load_manifest(root / filename, parse)
+            if loaded is None:
+                continue
             has_manifest = True
-            with open(ai_toml, "rb") as f:
-                data = tomllib.load(f)
-            manifest_data = data
-            name = data.get("name", name)
-            project_types = data.get("project_type", [])
-            skills = data.get("skills", [])
-            _extract_manifest_cmds(data.get("commands", {}))
-            sec = data.get("security", {})
-            capabilities = sec.get("capabilities", [])
-            metadata.update(data.get("metadata", {}))
-
-        # 2. Check for project_manifest.yaml
-        manifest_yaml = root / "project_manifest.yaml"
-        if manifest_yaml.exists() and not has_manifest:
-            has_manifest = True
-            with open(manifest_yaml, "r", encoding="utf-8") as f:
-                data = yaml.safe_load(f) or {}
-            manifest_data = data if isinstance(data, dict) else {}
-            name = data.get("name", name)
-            project_types = data.get("project_types", [])
-            skills = data.get("skills", [])
-            _extract_manifest_cmds(data.get("commands", {}))
-            capabilities = data.get("capabilities", [])
-            metadata.update(data.get("metadata", {}))
+            data, manifest_error = loaded
+            name = _manifest_field(data, "name", TEXT, name, warnings)
+            project_types = _manifest_field(data, types_key, TEXT_LIST, [], warnings)
+            skills = _manifest_field(data, "skills", TEXT_LIST, [], warnings)
+            _extract_manifest_cmds(_manifest_field(data, "commands", TABLE, {}, warnings))
+            security = _manifest_field(data, "security", TABLE, {}, warnings)
+            capabilities = _manifest_field(
+                security if capabilities_prefix else data,
+                "capabilities", TEXT_LIST, [], warnings, capabilities_prefix,
+            )
+            verification = _manifest_field(data, "verification", TABLE, {}, warnings)
+            manifest_timeouts = _manifest_field(
+                verification, "timeouts", TABLE, {}, warnings, "verification."
+            )
+            metadata = _manifest_metadata(data, warnings)
+            if manifest_error:
+                metadata["manifest_error"] = manifest_error
+            if warnings:
+                metadata["manifest_warnings"] = warnings
+            break
 
         # 3. Discover SlopsLint repository hygiene configuration
         slop_config = root / ".slop" / "config.yml"
@@ -399,7 +531,7 @@ class ProjectAdapter:
             has_manifest=has_manifest,
             has_agents_md=has_agents_md,
             metadata=metadata,
-            step_timeouts=_read_step_timeouts(root, manifest_data, metadata),
+            step_timeouts=_read_step_timeouts(root, manifest_timeouts, metadata),
         )
 
     @classmethod
