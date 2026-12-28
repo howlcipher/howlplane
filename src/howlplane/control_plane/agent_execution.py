@@ -1191,7 +1191,10 @@ class ClaudeCodeBackend(SubprocessAgentBackend):
         **kwargs,
     ) -> List[str]:
         profile = self.build_execution_profile(task, cwd, role)
-        prompt = f"{prompt}\n\n{_tool_bounds_note(profile)}"
+        # RoleDispatcher names the role of another domain "domain:role", such as "writing:writer".
+        # Its prompt is complete, and there is no change to review and no plan to verify.
+        if ":" not in role:
+            prompt = f"{prompt}\n\n{_tool_bounds_note(profile)}"
         cmd = ["claude", "-p", prompt, "--output-format", "json"]
         allowed = profile.allowed_tools()
         if allowed:
