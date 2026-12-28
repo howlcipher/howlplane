@@ -471,6 +471,14 @@ def test_only_a_shell_less_role_is_told_it_has_no_shell(tmp_path):
     assert READ_ONLY_ROLE_NOTE not in implementation[2]
 
 
+@pytest.mark.parametrize("role", ["writing:writer", "writing:humanizer", "writing:final_reviewer"])
+def test_a_prompt_of_another_domain_reaches_claude_unchanged(tmp_path, role):
+    """Every text that HowlWriter ordered once ended with "review from the change shown above"."""
+    command = ClaudeCodeBackend().build_command(None, tmp_path, role, "PROMPT")
+    assert command[2] == "PROMPT"
+    assert "Bash" not in " ".join(command)
+
+
 @pytest.mark.parametrize("role", ["implementation", "remediation"])
 def test_mutating_roles_may_run_the_tia_command_their_prompt_requires(tmp_path, role):
     """The implementation prompt says the task cannot complete without
