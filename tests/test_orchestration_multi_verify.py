@@ -1,6 +1,8 @@
 """Repeatable --verify covers multiple CI layers in order."""
 
+import io
 import os
+import shlex
 import subprocess
 import sys
 import threading
@@ -739,3 +741,92 @@ def test_resume_at_checkpoint_failing_new_verify_hands_off_when_rework_unavailab
     assert module.command(arguments(repo, input="resume", orchestrator=None)) == 2
     assert "Status: HANDOFF REQUIRED" in capsys.readouterr().out
     assert dispatched == []
+
+
+def _run_verify_progress(tmp_path, monkeypatch, capsys, verify):
+    repo = repository(tmp_path)
+    install_all(tmp_path, monkeypatch, models=("m1",))
+
+    def _finish_stage(doc, role, agent, model, cwd):
+        if role == "implementation":
+            (cwd / "README").write_text("verify-progress\n")
+        return accepted(agent, role)
+
+    monkeypatch.setattr(module, "execute_assignment", _finish_stage)
+    args = arguments(
+        repo, input="Verify progress", orchestrator="codex", policy="PLAN + EXECUTE",
+        verify=verify, **only("codex"),
+    )
+    assert module.command(args) == 0
+    out, err = capsys.readouterr()
+    assert "Status: COMPLETE" in out
+    return [line for line in err.splitlines() if "VERIFY" in line]
+
+
+def test_long_multi_verify_progress_names_every_command_without_truncation(tmp_path, monkeypatch, capsys):
+    first_raw = "sh -c 'test -f README && echo verification_layer_one_alpha_bravo_charlie_delta_echo'"
+    second_raw = "sh -c 'test -f README && echo verification_layer_two_foxtrot_golf_hotel_india_juliet'"
+    first_argv = shlex.split(first_raw)
+    second_argv = shlex.split(second_raw)
+    combined = f"Running configured validation: {module.commands_text([first_argv, second_argv])}"
+    line1 = f"[1/2] {shlex.join(first_argv)}"
+    line2 = f"[2/2] {shlex.join(second_argv)}"
+    assert len(combined) > module.PROGRESS_MESSAGE_LIMIT
+    assert len(line1) <= module.PROGRESS_MESSAGE_LIMIT
+    assert len(line2) <= module.PROGRESS_MESSAGE_LIMIT
+
+    verify_lines = _run_verify_progress(tmp_path, monkeypatch, capsys, [[first_raw], [second_raw]])
+    header = "Running configured validation (2 commands):"
+    header_idx = next(i for i, line in enumerate(verify_lines) if header in line)
+    first_idx = next(i for i, line in enumerate(verify_lines) if line1 in line)
+    second_idx = next(i for i, line in enumerate(verify_lines) if line2 in line)
+    assert header_idx < first_idx < second_idx
+    assert "…" not in verify_lines[first_idx]
+    assert "…" not in verify_lines[second_idx]
+    assert not any("Running configured validation:" in line for line in verify_lines)
+
+
+def test_single_verify_command_progress_is_unchanged(tmp_path, monkeypatch, capsys):
+    single_raw = "sh -c 'test -f README'"
+    single_argv = shlex.split(single_raw)
+
+    verify_lines = _run_verify_progress(tmp_path, monkeypatch, capsys, [[single_raw]])
+    assert any(f"Running configured validation: {shlex.join(single_argv)}" in line for line in verify_lines)
+    assert not any("(1 commands):" in line or "[1/1]" in line for line in verify_lines)
+
+    long_single = ["python3", "-m", "pytest", "-q", "tests/" + "a" * 160 + ".py"]
+    expected_long = f"Running configured validation: {shlex.join(long_single)}"
+    assert len(expected_long) > module.PROGRESS_MESSAGE_LIMIT
+    assert module.validation_progress_messages([long_single]) == [expected_long]
+
+    stream = io.StringIO()
+    progress = module.SessionProgress({"id": "single-long"}, stream=stream)
+    for message in module.validation_progress_messages([long_single]):
+        progress.validation(True, message)
+    rendered = stream.getvalue().splitlines()
+    assert len(rendered) == 1
+    assert "Running configured validation:" in rendered[0]
+    assert "(1 commands):" not in rendered[0] and "[1/1]" not in rendered[0]
+
+
+def test_validation_progress_messages_160_char_boundary():
+    prefix_len = len("Running configured validation: ")
+    sep_len = len(" ; ")
+    cmd1 = ["echo", "a" * 60]
+    cmd1_len = len(shlex.join(cmd1))
+    remaining_for_160 = module.PROGRESS_MESSAGE_LIMIT - prefix_len - cmd1_len - sep_len
+    # "echo " is 5 chars, so arg length is remaining_for_160 - 5.
+    cmd2_at_160 = ["echo", "b" * (remaining_for_160 - 5)]
+    cmd2_at_161 = ["echo", "b" * (remaining_for_160 - 4)]
+
+    combined_160 = f"Running configured validation: {module.commands_text([cmd1, cmd2_at_160])}"
+    combined_161 = f"Running configured validation: {module.commands_text([cmd1, cmd2_at_161])}"
+    assert len(combined_160) == module.PROGRESS_MESSAGE_LIMIT
+    assert len(combined_161) == module.PROGRESS_MESSAGE_LIMIT + 1
+
+    assert module.validation_progress_messages([cmd1, cmd2_at_160]) == [combined_160]
+    assert module.validation_progress_messages([cmd1, cmd2_at_161]) == [
+        "Running configured validation (2 commands):",
+        f"[1/2] {shlex.join(cmd1)}",
+        f"[2/2] {shlex.join(cmd2_at_161)}",
+    ]
