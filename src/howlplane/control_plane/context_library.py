@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +23,7 @@ from howlplane.control_plane.evidence_ledger import redact_sensitive_data
 DEFAULT_INDEX = "INDEX.md"
 DEFAULT_GUIDE = "AGENT_GUIDE.md"
 DEFAULT_MAX_BYTES = 16384
+MAX_CONFIG_FILE_BYTES = 1024 * 1024
 MODES = ("pointer", "inline")
 # Local model prompts are curated to a fixed context budget and never widened.
 EXCLUDED_AGENTS = frozenset({"local_ollama"})
@@ -48,12 +50,27 @@ def local_config_path() -> Path:
     ).expanduser()
 
 
+def _read_bounded_bytes(path: Path, max_bytes: int, label: str) -> bytes:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"{label} is not a regular file")
+        raw = bytearray()
+        while len(raw) <= max_bytes and (chunk := os.read(fd, min(65536, max_bytes + 1 - len(raw)))):
+            raw += chunk
+    finally:
+        os.close(fd)
+    if len(raw) > max_bytes:
+        raise ValueError(f"{label} is larger than max_bytes ({max_bytes})")
+    return bytes(raw)
+
+
 def _read_section() -> Dict[str, Any]:
-    path = local_config_path()
-    if not path.is_file():
+    try:
+        raw = _read_bounded_bytes(local_config_path(), MAX_CONFIG_FILE_BYTES, "config file")
+    except FileNotFoundError:
         return {}
-    with open(path, "rb") as handle:
-        section = tomllib.load(handle).get("context_library", {})
+    section = tomllib.loads(raw.decode("utf-8")).get("context_library", {})
     if not isinstance(section, dict):
         raise ValueError("[context_library] must be a table")
     return section
@@ -61,6 +78,8 @@ def _read_section() -> Dict[str, Any]:
 
 def _inside_root(root: Path, name: Any, label: str) -> str:
     """Return a validated entry name that stays inside the library, through symlinks too."""
+    if isinstance(name, str) and "\x00" in name:
+        raise ValueError(f"{label} must not contain NUL bytes")
     if not isinstance(name, str) or not name or Path(name).is_absolute():
         raise ValueError(f"{label} must be a relative path inside the library")
     resolved = (root / name).resolve()
@@ -75,11 +94,18 @@ def resolve() -> Tuple[Optional[ContextLibrary], Optional[str]]:
     """Return (library, problem). Both are None when no library is configured."""
     try:
         section = _read_section()
-        if not section or section.get("enabled", True) is False:
+        if not section:
+            return None, None
+        enabled = section.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled must be true or false")
+        if not enabled:
             return None, None
         raw_path = section.get("path")
         if not isinstance(raw_path, str) or not raw_path.strip():
             raise ValueError("path is required")
+        if "\x00" in raw_path:
+            raise ValueError("path must not contain NUL bytes")
         root = Path(raw_path).expanduser().resolve()
         if not root.is_dir():
             raise ValueError(f"path is not a folder: {raw_path}")
@@ -98,12 +124,13 @@ def resolve() -> Tuple[Optional[ContextLibrary], Optional[str]]:
 
 
 def _inline_text(library: ContextLibrary) -> str:
-    raw = (library.root / library.index).read_bytes()
-    if len(raw) > library.max_bytes:
-        raise ValueError(f"{library.index} is larger than max_bytes ({library.max_bytes})")
+    path = (library.root / library.index).resolve()
+    if not path.is_relative_to(library.root):
+        raise ValueError("index must stay inside the library")
+    raw = _read_bounded_bytes(path, library.max_bytes, library.index)
     text = redact_sensitive_data(raw.decode("utf-8"))
     # Library text must not be able to close its own delimiter and pose as instructions.
-    return re.sub(r"(?i)</?\s*operator_context\s*>", "[operator_context tag removed]", text)
+    return re.sub(r"(?i)</?\s*operator_context(?:[\s/][^>]*)?>", "[operator_context tag removed]", text)
 
 
 def prompt_section(library: ContextLibrary) -> str:
