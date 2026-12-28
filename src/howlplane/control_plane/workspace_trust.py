@@ -51,6 +51,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -276,13 +277,24 @@ def cursor_slug(path: str) -> str:
     return re.sub(r"^-+|-+$", "", re.sub(r"-+", "-", re.sub(r"[^a-zA-Z0-9]", "-", path)))
 
 
+def _canonical(value: Any) -> str | None:
+    if not isinstance(value, str) or not value or "\x00" in value or not os.path.isabs(value):
+        return None
+    try:
+        os.fsencode(value)
+        return os.path.realpath(value)
+    except (OSError, ValueError):
+        return None
+
+
 def _cursor_inheritable(ancestor: Path) -> bool:
     """Cursor ignores trust on $HOME, anything above it, and paths with fewer than 3 parts."""
-    home = str(_home())
-    text = str(ancestor)
-    if text == home or home.startswith(text.rstrip(os.sep) + os.sep):
+    home = _home()
+    homes = {str(home), str(home.resolve())}
+    candidates = {str(ancestor), str(ancestor.resolve())}
+    if any(h == text or h.startswith(text.rstrip(os.sep) + os.sep) for h in homes for text in candidates):
         return False
-    return len([part for part in text.split(os.sep) if part]) >= 3
+    return all(len([part for part in text.split(os.sep) if part]) >= 3 for text in candidates)
 
 
 def _cursor_marker(path: Path) -> Path:
@@ -290,6 +302,7 @@ def _cursor_marker(path: Path) -> Path:
 
 
 def check_cursor(path: Path) -> dict[str, Any]:
+    path = Path(path).expanduser().resolve()
     if _cursor_marker(path).is_file():
         return {"state": READY, "covering_path": str(path), "detail": "workspace trust marker present"}
     for ancestor in path.parents:
@@ -312,22 +325,43 @@ def devin_trust_file() -> Path:
 
 # Devin's own key for its list of trusted directories.
 DEVIN_LIST_KEY = "trusted_paths"
+MAX_VENDOR_TRUST_BYTES = 1024 * 1024
+
+
+def _read_vendor_json(path: Path) -> Any:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("not a regular file")
+        chunks, remaining = [], MAX_VENDOR_TRUST_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    finally:
+        os.close(fd)
+    raw = b"".join(chunks)
+    if len(raw) > MAX_VENDOR_TRUST_BYTES:
+        raise ValueError("exceeds size limit")
+    return json.loads(raw.decode("utf-8"))
 
 
 def check_devin(path: Path) -> dict[str, Any]:
-    store = devin_trust_file()
-    if not store.is_file():
-        return {"state": TRUST_REQUIRED, "covering_path": None, "detail": "Devin has no trusted workspaces yet"}
     try:
-        listed = json.loads(store.read_text(encoding="utf-8")).get(DEVIN_LIST_KEY, [])
-    except (OSError, ValueError, AttributeError) as exc:
+        data = _read_vendor_json(devin_trust_file())
+        listed = data.get(DEVIN_LIST_KEY, []) if isinstance(data, dict) else None
+        if not isinstance(listed, list):
+            raise ValueError("invalid Devin trust store structure")
+    except FileNotFoundError:
+        return {"state": TRUST_REQUIRED, "covering_path": None, "detail": "Devin has no trusted workspaces yet"}
+    except (OSError, ValueError, RecursionError) as exc:
         return {"state": ERROR, "covering_path": None, "detail": f"Devin trust store unreadable: {type(exc).__name__}"}
-    canonical = os.path.realpath(path)
-    for entry in listed if isinstance(listed, list) else []:
-        if not isinstance(entry, str) or not entry:
-            continue
-        root = os.path.realpath(entry)
-        if canonical == root or canonical.startswith(root.rstrip(os.sep) + os.sep):
+    canonical = os.path.realpath(Path(path).expanduser())
+    for entry in listed:
+        root = _canonical(entry)
+        if root and (canonical == root or canonical.startswith(root.rstrip(os.sep) + os.sep)):
             return {"state": READY, "covering_path": root, "detail": "inside a Devin-trusted workspace"}
     return {"state": TRUST_REQUIRED, "covering_path": None, "detail": "not inside any Devin-trusted workspace"}
 
@@ -469,16 +503,19 @@ def authorized_scope_for(path: str | Path) -> dict[str, Any] | None:
     """
     target = Path(path).expanduser().resolve()
     for entry in load_registry().values():
-        exact = {entry.get("repo_root")} | set(entry.get("workspaces", []))
+        if not isinstance(entry, dict):
+            continue
+        listed = entry.get("workspaces")
+        exact = {_canonical(item) for item in [entry.get("repo_root"), *(listed if isinstance(listed, list) else [])]}
         if str(target) in exact:
             return entry
-        root = entry.get("factory_root")
-        if root and (target == Path(root) or Path(root) in target.parents):
+        root, common = _canonical(entry.get("factory_root")), _canonical(entry.get("common_git_dir"))
+        if root and common and (target == Path(root) or Path(root) in target.parents):
             # Inside the authorized root: the root itself, a worktree of this same
             # repository, or a path Factory has not created yet (it can only be
             # created there as a worktree of this repository).
             if (target == Path(root) or not target.exists()
-                    or _git_common_dir(target) == Path(entry.get("common_git_dir", ""))):
+                    or _git_common_dir(target) == Path(common)):
                 return entry
     return None
 
