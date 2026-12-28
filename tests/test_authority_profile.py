@@ -8,22 +8,31 @@ non-self-expandable, and that AI recommendations carry zero authority.
 Modeled on the numbered-scenario convention of test_human_approval_lifecycle.py.
 """
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import inspect
 import json
+import os
 
 import pytest
 
+from howlplane.control_plane import authority_envelope as envelope_module
 from howlplane.control_plane.authority_envelope import (
     AuthorityDecision,
     ENVELOPE_FILENAME,
     EnvelopeAlreadyExistsError,
+    EnvelopeNotFoundError,
+    MAX_ENVELOPE_BYTES,
     TamperedEnvelopeError,
+    _load_envelope_json,
+    canonical_json,
+    compute_policy_digest,
     create_envelope,
     evaluate_action_against_envelope,
     is_expired,
     load_envelope,
     save_envelope,
+    verify_envelope_integrity,
 )
 from howlplane.control_plane.authority_profile import (
     CANONICAL_PROFILES,
@@ -439,3 +448,311 @@ def test_scenario_18_missing_authority_profile_parks_rather_than_fails(tmp_path)
     assert rec["integration_mode"] == "parked"
     assert rec["parked_record"]["boundary_type"] == "no_authority_envelope"
     assert rec["parked_record"]["objective"] == "Resolve X_GAP for x: desc"
+
+
+# --- Hardening regression tests ----------------------------------------------
+
+def _resign(envelope, **changes):
+    updated = replace(envelope, **changes)
+    try:
+        updated.policy_digest = compute_policy_digest(updated.to_dict())
+    except (TypeError, ValueError):
+        pass
+    return updated
+
+
+def _write_raw_envelope(campaign_dir, content):
+    path = campaign_dir / ENVELOPE_FILENAME
+    if isinstance(content, bytes):
+        path.write_bytes(content)
+    else:
+        path.write_text(content, encoding="utf-8")
+    return path
+
+
+BAD_SPEND_VALUES = [
+    True,
+    False,
+    "0",
+    None,
+    -1,
+    -0.01,
+    float("nan"),
+    float("inf"),
+    float("-inf"),
+    10**400,
+]
+
+BAD_MERGE_VALUES = [
+    True,
+    False,
+    1.0,
+    "0",
+    None,
+    -1,
+]
+
+
+def _assert_invalid_budget(decision, reason, field_name, bad_value):
+    assert decision == AuthorityDecision.OUTSIDE_ENVELOPE_SCOPE
+    assert "invalid_budget" in reason
+    assert field_name in reason
+    assert str(bad_value) not in reason
+
+
+@pytest.mark.parametrize("action_class", ["merge_pull_request", "create_task_branch"])
+@pytest.mark.parametrize(
+    ("field_name", "bad_value"),
+    [("spend_so_far", v) for v in BAD_SPEND_VALUES]
+    + [("merges_so_far", v) for v in BAD_MERGE_VALUES],
+)
+def test_evaluate_rejects_malformed_caller_counters(action_class, field_name, bad_value):
+    envelope = _fresh_envelope(campaign_id="DOGFOOD-BAD-COUNTER")
+    decision, reason = evaluate_action_against_envelope(
+        envelope, action_class, REPO_SLUG, **{field_name: bad_value},
+    )
+    _assert_invalid_budget(decision, reason, field_name, bad_value)
+
+
+@pytest.mark.parametrize(
+    ("field_name", "bad_value"),
+    [("external_spend_usd_limit", v) for v in BAD_SPEND_VALUES]
+    + [("max_merges", v) for v in BAD_MERGE_VALUES],
+)
+def test_evaluate_rejects_malformed_envelope_limits(field_name, bad_value):
+    envelope = _resign(_fresh_envelope(campaign_id="DOGFOOD-BAD-LIMIT"), **{field_name: bad_value})
+    decision, reason = evaluate_action_against_envelope(envelope, "create_task_branch", REPO_SLUG)
+    _assert_invalid_budget(decision, reason, field_name, bad_value)
+
+
+def test_evaluate_precedence_and_valid_budgets(tmp_path):
+    envelope = _fresh_envelope(campaign_id="DOGFOOD-PRECEDENCE")
+
+    # Denied action stays DENIED_BY_ENVELOPE even with malformed caller counters.
+    denied_decision, _ = evaluate_action_against_envelope(
+        envelope, "production_deployment", REPO_SLUG, merges_so_far=-1, spend_so_far=float("nan"),
+    )
+    assert denied_decision == AuthorityDecision.DENIED_BY_ENVELOPE
+
+    # Ordinary digest mismatch stays ENVELOPE_TAMPERED.
+    tampered = replace(envelope, policy_digest="0" * 64)
+    tampered_decision, _ = evaluate_action_against_envelope(
+        tampered, "create_task_branch", REPO_SLUG, spend_so_far=float("nan"),
+    )
+    assert tampered_decision == AuthorityDecision.ENVELOPE_TAMPERED
+
+    # Valid zero spend and merges below cap remain allowed, and round-trip preserves digest.
+    allow_decision, _ = evaluate_action_against_envelope(
+        envelope, "merge_pull_request", REPO_SLUG, merges_so_far=envelope.max_merges - 1, spend_so_far=0.0,
+    )
+    assert allow_decision == AuthorityDecision.DELEGATED_AUTHORITY_ALLOW
+
+    save_envelope(envelope, tmp_path)
+    reloaded = load_envelope(tmp_path)
+    assert reloaded.policy_digest == envelope.policy_digest
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
+def test_canonical_json_rejects_non_finite_floats(bad_value):
+    with pytest.raises(ValueError):
+        canonical_json({"value": bad_value})
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"policy_digest": ""},
+        {"policy_digest": None},
+        {"policy_digest": 12345},
+        {"policy_digest": "caf\u00e9"},
+        {"operator_origin": object()},
+        {"external_spend_usd_limit": float("nan")},
+    ],
+)
+def test_verify_envelope_integrity_fails_closed_on_malformed_digest_or_field(changes):
+    envelope = replace(_fresh_envelope(campaign_id="DOGFOOD-INTEGRITY"), **changes)
+    ok, reason = verify_envelope_integrity(envelope)
+    assert ok is False
+    assert reason is not None
+    assert reason.startswith("TAMPERED_ENVELOPE:")
+
+
+def test_is_expired_normalizes_naive_now_and_fails_closed_on_bad_expiry():
+    base = datetime(2026, 12, 26, 12, 0, 0, tzinfo=timezone.utc)
+    envelope = _fresh_envelope(now=base, ttl_hours=2.0, campaign_id="DOGFOOD-NAIVE-NOW")
+
+    naive_before = datetime(2026, 12, 26, 13, 0, 0)
+    naive_after = datetime(2026, 12, 26, 15, 0, 0)
+    assert is_expired(envelope, now=naive_before) is False
+    assert is_expired(envelope, now=naive_after) is True
+
+    allow_decision, _ = evaluate_action_against_envelope(
+        envelope, "create_task_branch", REPO_SLUG, now=naive_before,
+    )
+    assert allow_decision == AuthorityDecision.DELEGATED_AUTHORITY_ALLOW
+    expired_decision, _ = evaluate_action_against_envelope(
+        envelope, "create_task_branch", REPO_SLUG, now=naive_after,
+    )
+    assert expired_decision == AuthorityDecision.ENVELOPE_EXPIRED
+
+    naive_expiry = replace(envelope, expires_at="2026-12-26T14:00:00")
+    assert is_expired(naive_expiry, now=naive_before) is False
+    assert is_expired(naive_expiry, now=naive_after) is True
+
+    for bad_expiry in (None, 12345, "not-a-timestamp"):
+        assert is_expired(replace(envelope, expires_at=bad_expiry), now=base) is True
+
+
+def test_save_envelope_rejects_live_and_dangling_symlinks(tmp_path):
+    envelope = _fresh_envelope(campaign_id="DOGFOOD-SAVE-SYMLINK")
+
+    live_dir = tmp_path / "live"
+    live_dir.mkdir()
+    decoy = tmp_path / "decoy.json"
+    decoy.write_text("original-bytes", encoding="utf-8")
+    (live_dir / ENVELOPE_FILENAME).symlink_to(decoy)
+
+    with pytest.raises(EnvelopeAlreadyExistsError):
+        save_envelope(envelope, live_dir)
+    assert decoy.read_text(encoding="utf-8") == "original-bytes"
+
+    dangling_dir = tmp_path / "dangling"
+    dangling_dir.mkdir()
+    missing_target = tmp_path / "never_created.json"
+    (dangling_dir / ENVELOPE_FILENAME).symlink_to(missing_target)
+
+    with pytest.raises(EnvelopeAlreadyExistsError):
+        save_envelope(envelope, dangling_dir)
+    assert not missing_target.exists()
+
+
+def test_save_envelope_create_only_closes_toctou_race(monkeypatch, tmp_path):
+    envelope = _fresh_envelope(campaign_id="DOGFOOD-SAVE-TOCTOU")
+    existing = _write_raw_envelope(tmp_path, "keep-these-bytes")
+    monkeypatch.setattr(envelope_module.os.path, "lexists", lambda _p: False)
+
+    with pytest.raises(EnvelopeAlreadyExistsError):
+        save_envelope(envelope, tmp_path)
+    assert existing.read_text(encoding="utf-8") == "keep-these-bytes"
+
+
+def test_load_envelope_file_type_protections(tmp_path):
+    # Absent file -> EnvelopeNotFoundError
+    empty_dir = tmp_path / "absent"
+    empty_dir.mkdir()
+    with pytest.raises(EnvelopeNotFoundError):
+        load_envelope(empty_dir)
+
+    # Live symlink pointing to a valid envelope -> TamperedEnvelopeError
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    saved_path = save_envelope(_fresh_envelope(campaign_id="DOGFOOD-SYMLINK-LOAD"), real_dir)
+    live_link_dir = tmp_path / "live_link"
+    live_link_dir.mkdir()
+    (live_link_dir / ENVELOPE_FILENAME).symlink_to(saved_path)
+    with pytest.raises(TamperedEnvelopeError):
+        load_envelope(live_link_dir)
+
+    # Dangling symlink -> TamperedEnvelopeError
+    dangling_dir = tmp_path / "dangling_link"
+    dangling_dir.mkdir()
+    (dangling_dir / ENVELOPE_FILENAME).symlink_to(tmp_path / "missing_target.json")
+    with pytest.raises(TamperedEnvelopeError):
+        load_envelope(dangling_dir)
+
+    # Directory at envelope path -> TamperedEnvelopeError
+    dir_case = tmp_path / "dir_case"
+    (dir_case / ENVELOPE_FILENAME).mkdir(parents=True)
+    with pytest.raises(TamperedEnvelopeError):
+        load_envelope(dir_case)
+
+
+def test_load_envelope_refuses_fifo_without_blocking(tmp_path):
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("os.mkfifo is not available on this platform")
+    fifo_path = tmp_path / ENVELOPE_FILENAME
+    os.mkfifo(fifo_path)
+    with pytest.raises(TamperedEnvelopeError):
+        load_envelope(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "raw_content",
+    [
+        "",
+        '{"campaign_id": "TRUNCATED"',
+        b"\xff\xfe\x00",
+        '{"external_spend_usd_limit": NaN}',
+        '{"external_spend_usd_limit": Infinity}',
+        '{"external_spend_usd_limit": -Infinity}',
+        '{"external_spend_usd_limit": 1e309}',
+        '{"external_spend_usd_limit": -1e309}',
+        "[]",
+        "123",
+        '"scalar"',
+        "null",
+    ],
+)
+def test_load_envelope_rejects_malformed_or_non_strict_json(tmp_path, raw_content):
+    _write_raw_envelope(tmp_path, raw_content)
+    with pytest.raises(TamperedEnvelopeError):
+        load_envelope(tmp_path)
+
+
+def test_load_envelope_size_bounds(tmp_path):
+    envelope = _fresh_envelope(campaign_id="DOGFOOD-SIZE-BOUND")
+    base_json = json.dumps(envelope.to_dict())
+
+    # Exact max_bytes boundary accepted; one byte smaller rejected.
+    exact_path = _write_raw_envelope(tmp_path, base_json)
+    payload_len = len(base_json.encode("utf-8"))
+    assert _load_envelope_json(exact_path, max_bytes=payload_len)["campaign_id"] == envelope.campaign_id
+    with pytest.raises(ValueError):
+        _load_envelope_json(exact_path, max_bytes=payload_len - 1)
+
+    # Over 1 MiB fails closed with TamperedEnvelopeError.
+    oversized_dir = tmp_path / "oversized"
+    oversized_dir.mkdir()
+    padding = " " * (MAX_ENVELOPE_BYTES + 1 - payload_len)
+    _write_raw_envelope(oversized_dir, base_json + padding)
+    with pytest.raises(TamperedEnvelopeError):
+        load_envelope(oversized_dir)
+
+
+def test_load_envelope_rejects_missing_required_field(tmp_path):
+    missing = _fresh_envelope(campaign_id="DOGFOOD-MISSING-FIELD").to_dict()
+    missing.pop("expires_at")
+    _write_raw_envelope(tmp_path, json.dumps(missing))
+    with pytest.raises(TamperedEnvelopeError):
+        load_envelope(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"authorized_repositories": REPO_SLUG},
+        {"authorized_repositories": [123]},
+        {"campaign_id": 123},
+        {"max_merges": -1},
+        {"external_spend_usd_limit": -1.0},
+        {"local_ram_threshold_gib": -1.0},
+        {"local_only_iteration_limit": False},
+        {"local_keep_alive": True},
+    ],
+)
+def test_load_envelope_rejects_mistyped_resigned_fields(tmp_path, changes):
+    bad = _resign(_fresh_envelope(campaign_id="DOGFOOD-MISTYPED"), **changes)
+    _write_raw_envelope(tmp_path, json.dumps(bad.to_dict()))
+    with pytest.raises(TamperedEnvelopeError):
+        load_envelope(tmp_path)
+
+
+def test_load_envelope_converts_json_recursion_error_to_tampered(monkeypatch, tmp_path):
+    save_envelope(_fresh_envelope(campaign_id="DOGFOOD-RECURSION"), tmp_path)
+
+    def _raise_recursion(*_args, **_kwargs):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(envelope_module.json, "loads", _raise_recursion)
+    with pytest.raises(TamperedEnvelopeError):
+        load_envelope(tmp_path)

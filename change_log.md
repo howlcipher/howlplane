@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Hardened `authority_envelope.py` to fail closed on malformed or non-finite budget limits and counters (`NaN`/`±Inf`/bool/negative/overflow), enforce strict JSON and constant-time digest checks, normalize naive `now` datetimes to UTC in `is_expired()`, use atomic write-once persistence with `os.path.lexists()` in `save_envelope()`, and load envelopes via a bounded regular-file `O_NOFOLLOW | O_NONBLOCK` strict JSON reader with field validation.
+
 - Renew and validate coordinator lease ownership synchronously on verification entry, avoiding an expiry window before the first heartbeat.
 
 - A Claude CLI window limit ("You've hit your 5-hour limit · resets 4:10pm", and the weekly, Opus-weekly and daily forms) now classifies as `SESSION_LIMIT` in failure classification and the streamed watchdog, instead of `ENGINEERING_FAILURE`, which had excluded Claude for the rest of an orchestrate session. Complete control lines match. Concrete five-hour resets with a valid timezone are stored in session and readiness evidence, shown in reports, and permit explicit AUTO resume after the reset, including narrowly attributable historical misclassifications.
