@@ -230,10 +230,22 @@ AGENT_ORDER = ("codex", "claude_code", "cursor", "agy", "opencode", "devin_cli")
 
 def run_probe(argv: Iterable[str], timeout: float = PROBE_TIMEOUT_SECONDS,
               env: dict[str, str] | None = None) -> tuple[int, str]:
+    args = list(argv)
     kwargs = {"env": env} if env is not None else {}
     try:
-        completed = subprocess.run(list(argv), capture_output=True, text=True, timeout=timeout,
-                                   stdin=subprocess.DEVNULL, **kwargs)
+        if args and args[0] == "opencode":
+            if env is None:
+                return -1, OPT_IN_DETAIL
+            from howlplane.control_plane.agent_execution import AgentBackendRegistry
+
+            completed = AgentBackendRegistry.get_backend("opencode")._run_metadata_command(
+                args, timeout=timeout, require_success=False
+            )
+            if completed is None:
+                return -1, "OpenCode metadata probe unavailable"
+        else:
+            completed = subprocess.run(args, capture_output=True, text=True, timeout=timeout,
+                                       stdin=subprocess.DEVNULL, **kwargs)
     except subprocess.TimeoutExpired:
         return -1, "probe timed out"
     except OSError as error:
@@ -443,7 +455,12 @@ def run_smoke(agent: str, timeout: int, at: datetime, workspace: str | None = No
             result, latency = invoke(scratch)
     text = f"{result.stdout}\n{result.stderr}"
     failure = None if result.success else ProviderPoolManager.classify_result(agent, result).value
-    from howlplane.control_plane.agent_execution import READ_ONLY_DENIALS_KEY
+    from howlplane.control_plane.agent_execution import (
+        OPENCODE_SUBSCRIPTION_RETRY_MAX_SECONDS,
+        OPENCODE_TRANSIENT_RETRY_MAX_SECONDS,
+        PROVIDER_RETRY_AFTER_SECONDS_KEY,
+        READ_ONLY_DENIALS_KEY,
+    )
 
     if result.success and SMOKE_TOKEN in result.stdout:
         status = "PASS"
@@ -466,10 +483,18 @@ def run_smoke(agent: str, timeout: int, at: datetime, workspace: str | None = No
     # Structured identity outranks anything parsed from generated text, and an
     # opt-in provider's text is never a source of quota windows.
     opt_in = SPECS[agent].explicit_opt_in
+    capacity_windows = None if opt_in else parse_capacity_windows(text)
+    if agent == "opencode" and failure in FAILURE_TO_CAPACITY:
+        retry_seconds = (result.metadata or {}).get(PROVIDER_RETRY_AFTER_SECONDS_KEY)
+        max_retry = (OPENCODE_SUBSCRIPTION_RETRY_MAX_SECONDS
+                     if failure in ("SESSION_LIMIT", "QUOTA_EXHAUSTED")
+                     else OPENCODE_TRANSIENT_RETRY_MAX_SECONDS)
+        if type(retry_seconds) is int and 0 <= retry_seconds <= max_retry:
+            capacity_windows = {"reset_at": iso(at + timedelta(seconds=retry_seconds + latency))}
     return {"observed_at": iso(at), "status": status, "exit_code": result.exit_code, "latency_seconds": latency,
             "failure_class": failure,
             "model_reported": observed_model or (None if opt_in else parse_reported_model(text)),
-            "capacity_windows": None if opt_in else parse_capacity_windows(text),
+            "capacity_windows": capacity_windows,
             "error": scrub(result.stderr.strip() or result.error_message or "") if status != "PASS" else None}
 
 
@@ -650,6 +675,51 @@ def active_limits(record: dict[str, Any], at: datetime | None = None) -> list[di
             if (parse_time(item.get("expires_at")) or moment) > moment]
 
 
+def refresh_opencode_pool_limit(record: dict[str, Any], moment: datetime) -> None:
+    """Share the durable execution-pool cooldown with explicit readiness smoke."""
+    from howlplane.control_plane.synthesis.provider_pool import (
+        ProviderCapacityStore, default_capacity_path,
+    )
+
+    try:
+        state = ProviderCapacityStore(default_capacity_path()).load().get("opencode")
+    except (OSError, ValueError, TypeError, AttributeError, KeyError):
+        record["capacity_probe_blocked"] = "provider capacity state requires operator reconciliation"
+        return
+    record.pop("capacity_probe_blocked", None)
+    if state is None:
+        return
+    observed_state = FAILURE_TO_CAPACITY.get(state.normalized_failure_class) or state.status.value
+    if not state.retry_after and observed_state not in LIMIT_SECONDS:
+        return
+    try:
+        reset = datetime.fromisoformat(state.retry_after)
+        if reset.tzinfo is None:
+            raise ValueError("missing timezone")
+    except (TypeError, ValueError):
+        record["capacity_probe_blocked"] = "provider capacity state requires operator reconciliation"
+        return
+    if reset <= moment:
+        return
+    if observed_state not in LIMIT_SECONDS:
+        record["capacity_probe_blocked"] = f"provider recovery pending until {iso(reset)}"
+        return
+    observed = parse_time(state.last_failure_at) or moment
+    reasons = {"SESSION_EXHAUSTED": "SESSION_LIMIT", "QUOTA_EXHAUSTED": "QUOTA_EXHAUSTED",
+               "RATE_LIMITED": "RATE_LIMITED"}
+    limit = limit_entry(
+        observed_state, "provider", None, "provider pool", observed,
+        reset_at=iso(reset), reason=reasons[observed_state],
+    )
+    limits = active_limits(record, moment)
+    if not any(
+        item.get("source") == limit["source"] and item.get("expires_at") == limit["expires_at"]
+        and item.get("state") == limit["state"] for item in limits
+    ):
+        limits.append(limit)
+    record["limits"] = limits
+
+
 # ---------------------------------------------------------------- evaluation
 def summarize(agent: str, record: dict[str, Any], at: datetime | None = None) -> dict[str, Any]:
     """The routing/report view of one cached record. Absent evidence is UNKNOWN, never AVAILABLE."""
@@ -670,7 +740,11 @@ def summarize(agent: str, record: dict[str, Any], at: datetime | None = None) ->
         unattended_value = smoke_status == "PASS"
         unattended_source = "live smoke"
     limits = active_limits(record, moment)
-    agent_limit = next((item for item in limits if item.get("scope") in ("agent", "provider")), None)
+    agent_limits = [item for item in limits if item.get("scope") in ("agent", "provider")]
+    agent_limit = (
+        max(agent_limits, key=lambda item: parse_time(item["expires_at"]), default=None)
+        if agent == "opencode" else next(iter(agent_limits), None)
+    )
     windows = smoke.get("capacity_windows") if fresh(smoke, "capacity", moment) else None
     capacity: dict[str, Any] = {"state": "UNKNOWN", "visibility": "UNKNOWN", "source": None, "scope": None,
                                 "reason": "CLI does not expose remaining allowance",
@@ -679,10 +753,13 @@ def summarize(agent: str, record: dict[str, Any], at: datetime | None = None) ->
     if windows:
         capacity.update({"visibility": "VISIBLE", "source": "cli", "reason": "reported by the CLI", **windows})
         remaining = [value for key, value in windows.items() if key.endswith("_percent")]
-        capacity["state"] = "QUOTA_EXHAUSTED" if remaining and min(remaining) <= 0 else "AVAILABLE"
+        if remaining:
+            capacity["state"] = "QUOTA_EXHAUSTED" if min(remaining) <= 0 else "AVAILABLE"
     if agent_limit:
         capacity.update({"state": agent_limit["state"], "scope": agent_limit["scope"], "source": agent_limit["source"],
                          "reason": agent_limit.get("reason"), "reset_at": agent_limit["expires_at"]})
+    if record.get("capacity_probe_blocked") and not agent_limit:
+        capacity["reason"] = record["capacity_probe_blocked"]
     # Stale auth evidence, positive or negative, reverts to UNKNOWN: no permanent blacklist.
     authenticated = auth.get("authenticated") if fresh(auth, "auth", moment) else None
     models = local.get("models") or {"status": "UNKNOWN", "items": [], "default": None, "default_source": None}
@@ -730,13 +807,17 @@ def evaluate(agents: Iterable[str] | None = None, live: bool = False, refresh: b
             record["local"] = probe_local(SPECS[agent], moment, hosted)
         if refresh or relocated or not fresh(record.get("auth"), "auth", moment):
             record["auth"] = probe_auth(SPECS[agent], record["local"], moment, hosted)
+        if agent == "opencode":
+            refresh_opencode_pool_limit(record, moment)
     if live and hosted:
         due = []
         for agent in selected:
             record = cache[agent]
-            if agent == "opencode" and agents is None:
-                # OpenCode smoke requires an explicit operator selection even
-                # when every other dispatch gate is satisfied.
+            if agent == "opencode" and (
+                agents is None or active_limits(record, moment) or record.get("capacity_probe_blocked")
+            ):
+                # OpenCode requires explicit selection and an elapsed capacity
+                # window. Refresh does not authorize another known-failed call.
                 continue
             if not record["local"].get("installed") or record["auth"].get("authenticated") is False:
                 continue
@@ -784,6 +865,10 @@ def evaluate(agents: Iterable[str] | None = None, live: bool = False, refresh: b
             failure = smoke.get("failure_class")
             if failure in FAILURE_TO_CAPACITY:
                 model = smoke.get("model_reported")
+                if agent == "opencode" and failure in ("SESSION_LIMIT", "QUOTA_EXHAUSTED"):
+                    # Go subscription exhaustion applies to the configured
+                    # provider; retain observed model identity in the smoke.
+                    model = None
                 record["limits"] = [item for item in record.get("limits", []) if item.get("model") != model] + [
                     limit_entry(FAILURE_TO_CAPACITY[failure], "model" if model else "agent", model, "live smoke",
                                 moment, reset_at=(smoke.get("capacity_windows") or {}).get("reset_at"), reason=failure)]

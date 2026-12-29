@@ -72,7 +72,10 @@ its cwd and process group in the declared host or Distrobox environment. Live
 inference stays blocked when entitlement, overflow, model, version, or privacy
 requirements are unverified. See [OpenCode Go planning](documentation/OPENCODE.md)
 for the operator checks, exact source-checkout commands, synthetic smoke, and
-rollback.
+rollback. A verified subscription or rate-limit response records a bounded
+reset window and prevents another OpenCode readiness smoke until it expires.
+Transport and provider-service failures are distinguished from engineering
+failures; explicit model, provider and privacy gates still govern recovery.
 
 For an interrupted orchestration session, explicit resume provider choices apply
 before selecting a new orchestrator:

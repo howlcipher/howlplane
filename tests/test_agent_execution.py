@@ -10,7 +10,7 @@ import sys
 import textwrap
 from types import SimpleNamespace
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -651,6 +651,7 @@ def test_opencode_rejects_observed_model_mismatch(tmp_path, monkeypatch):
     monkeypatch.setattr(backend, "_launch", lambda *args, **kwargs: completed_opencode_result(
         '{"type":"session.model.selected","data":{"model":{"providerID":"opencode-go","id":"deepseek-v4.1-flash","variant":"high"}}}\n'
         '{"type":"session.text.delta","data":{"delta":"untrusted answer"}}\n'
+        '{"type":"session.text.ended","data":{"text":"untrusted answer"}}\n'
         '{"type":"session.execution.succeeded","data":{}}\n'
     ))
 
@@ -658,6 +659,8 @@ def test_opencode_rejects_observed_model_mismatch(tmp_path, monkeypatch):
 
     assert result.success is False
     assert result.metadata["provider_failure_class"] == "CAPABILITY_FAILURE"
+    assert result.metadata["model_observed"] == "opencode-go/deepseek-v4.1-flash#high"
+    assert result.stdout == ""
 
 
 @pytest.mark.parametrize("stdout", [
@@ -682,6 +685,10 @@ def test_opencode_success_requires_valid_complete_json_events(tmp_path, monkeypa
     ({"type": "resource_exhausted", "status": 429, "message": "resource exhausted", "retryAfterMs": 3000}, "QUOTA_EXHAUSTED"),
     ({"type": "rate_limit_error", "status": 429, "message": "rate limit exceeded"}, "RATE_LIMITED"),
     ({"type": "provider.no-route", "message": "Model unavailable"}, "CAPABILITY_FAILURE"),
+    ({"type": "service_unavailable", "status": 503}, "PROVIDER_UNAVAILABLE"),
+    ({"status": 502}, "PROVIDER_UNAVAILABLE"),
+    ({"type": "network_error"}, "TRANSPORT_UNAVAILABLE"),
+    ({"status": 408}, "TRANSPORT_UNAVAILABLE"),
 ])
 def test_opencode_structured_errors_control_classification(tmp_path, monkeypatch, error, expected):
     backend = opencode_backend(monkeypatch)
@@ -1332,6 +1339,8 @@ def test_opencode_text_is_assembled_consistently(tmp_path, monkeypatch, stream, 
     '{"type":"session.tool.called","data":{"name":"bash"}}',
     '{"type":"session.step.progress","data":{"type":"tool","name":"bash"}}',
     '{"type":"session.step.progress","data":{"type":"tool_call"}}',
+    '{"type":"session.tool_call.started","data":{}}',
+    '{"type":"session.step.progress","data":{"part":{"type":"tool-call"}}}',
 ])
 def test_opencode_tool_events_are_permission_failures_even_with_a_stop_finish(tmp_path, monkeypatch, tool_event):
     result = _decode(
@@ -1379,5 +1388,125 @@ def test_opencode_scratch_directories_prefer_a_user_owned_runtime_dir(tmp_path, 
             scoped.setattr(os, "getuid", lambda: os.stat(run_dir).st_uid + 1)
         backend.execute(opencode_task(), tmp_path, role="planning")
 
+    assert set(seen) == {"cwd", "config"}
     for path in seen.values():
         assert path.startswith(str(run_dir)) is (runtime == "valid")
+
+@pytest.mark.parametrize("kind,days,expected", [
+    ("usage_limit_reached", 20, 20 * 86400),
+    ("resource_exhausted", 31, 31 * 86400),
+    ("resource_exhausted", 32, None),
+    ("rate_limit_error", 20, None),
+])
+def test_opencode_subscription_reset_hint_is_bounded_by_failure_kind(tmp_path, monkeypatch, kind, days, expected):
+    error = {"type": kind, "status": 429, "retryAfterMs": days * 86400 * 1000}
+    result = _decode(monkeypatch, tmp_path, json.dumps({"type": "error", "error": error}),
+                     exit_code=1, success=False)
+    assert result.metadata.get("provider_retry_after_seconds") == expected
+
+@pytest.mark.parametrize("structured", [True, False])
+def test_opencode_watchdog_only_retains_structured_capacity_evidence(tmp_path, monkeypatch, structured):
+    from howlplane.control_plane.agent_execution import (
+        PROVIDER_RETRY_AFTER_SECONDS_KEY,
+        TERMINAL_PROVIDER_ERROR_KEY,
+        WATCHDOG_TERMINATION_EXHAUSTION,
+        WATCHDOG_TERMINATION_KEY,
+    )
+
+    raw = json.dumps({"type": "error", "error": {
+        "type": "usage_limit_reached", "status": 429, "retryAfterMs": 3000,
+    }}) if structured else "session limit reached"
+    native = completed_opencode_result(raw, exit_code=1, success=False, stderr="synthetic-private")
+    native.metadata.update({
+        WATCHDOG_TERMINATION_KEY: WATCHDOG_TERMINATION_EXHAUSTION,
+        TERMINAL_PROVIDER_ERROR_KEY: "synthetic-private",
+        PROVIDER_RETRY_AFTER_SECONDS_KEY: 123456,
+    })
+    backend = opencode_backend(monkeypatch, launch=lambda *a, **k: native)
+    result = backend.execute(opencode_task(), tmp_path, role="planning")
+    assert not result.success and result.stdout == "" and "synthetic-private" not in result.to_json()
+    if structured:
+        assert result.metadata["provider_failure_class"] == "SESSION_LIMIT"
+        assert result.metadata[PROVIDER_RETRY_AFTER_SECONDS_KEY] == 3
+    else:
+        assert result.metadata["provider_failure_class"] == "ENGINEERING_FAILURE"
+        assert PROVIDER_RETRY_AFTER_SECONDS_KEY not in result.metadata
+
+
+def test_opencode_authentication_failure_does_not_schedule_capacity_recovery(tmp_path, monkeypatch):
+    result = _decode(monkeypatch, tmp_path,
+                     '{"type":"error","error":{"type":"unauthenticated","status":401,"retryAfterMs":3000}}',
+                     exit_code=1, success=False)
+    assert result.metadata["provider_failure_class"] == "AUTHENTICATION_REQUIRED"
+    assert "provider_retry_after_seconds" not in result.metadata
+
+
+def test_opencode_subscription_stop_blocks_explicit_selection_and_reprobes_at_recovery(tmp_path, monkeypatch):
+    from howlplane.control_plane.resource_models import AuthenticationStatus, BackendReadiness, ReadinessStatus
+
+    observed = datetime.now(timezone.utc)
+    result = _decode(monkeypatch, tmp_path, json.dumps({"type": "error", "error": {
+        "type": "usage_limit_reached", "status": 429, "retryAfterMs": 20 * 86400 * 1000,
+    }}), exit_code=1, success=False)
+    from howlplane.control_plane.agent_registry import AgentRegistry
+    from howlplane.control_plane.config_loader import ProviderResourceSettings
+
+    registry = AgentRegistry()
+    pool = ProviderPoolManager(
+        registry=AgentRegistry(agents=[registry.get_resource("opencode"), registry.get_resource("claude_code")]),
+        resources={"opencode": opencode_operator_settings(), "claude_code": ProviderResourceSettings()},
+        probe_on_start=False,
+    )
+    pool.set_status("claude_code", ProviderAvailabilityStatus.AVAILABLE)
+    assert pool.record_result("opencode", result) == ProviderFailureClass.SESSION_LIMIT
+    state = pool.get_resource_status("opencode")
+    assert datetime.fromisoformat(state.retry_after) >= observed + timedelta(days=20)
+    task = opencode_task()
+    before = task.to_dict()
+    excluded = pool.select_resource(task, role="planning", explicit_resource_id="opencode")
+    assert excluded.exclusion_for("opencode").reason == "SESSION_EXHAUSTED"
+    assert excluded.exclusion_for("claude_code").reason == "EXPLICIT_AGENT_REQUESTED"
+    assert excluded.selected is None
+    assert task.to_dict() == before
+
+    retry_after = state.retry_after
+    pool.reset_transient_exhaustion()
+    assert state.retry_after == retry_after
+    assert state.status == ProviderAvailabilityStatus.SESSION_EXHAUSTED
+    # Local metadata availability cannot erase a previously observed quota window.
+    pool.set_status("opencode", ProviderAvailabilityStatus.AVAILABLE)
+    assert pool.select_resource(task, role="planning", explicit_resource_id="opencode").selected is None
+
+    # Make the saved retry timestamp due without altering the real clock or provider quota.
+    state.retry_after = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+    backend = opencode_backend(monkeypatch)
+    probes = []
+    def probe():
+        probes.append(True)
+        return BackendReadiness(
+            status=ReadinessStatus.UNAVAILABLE, installed=True, reachable=False,
+            authentication=AuthenticationStatus.UNKNOWN, reason="fixture unavailable",
+        )
+    monkeypatch.setattr(backend, "probe_readiness", probe)
+    monkeypatch.setattr(pool, "_backend_resolver", lambda _: backend)
+    pool.set_status("claude_code", ProviderAvailabilityStatus.AVAILABLE)
+    pool.set_status("opencode", ProviderAvailabilityStatus.SESSION_EXHAUSTED)
+    pool.read_only = True
+    advisory = pool.select_resource(task, role="planning", explicit_resource_id="opencode")
+    assert advisory.selected is None
+    assert probes == []
+    pool.read_only = False
+    unavailable = pool.select_resource(task, role="planning", explicit_resource_id="opencode")
+    assert probes == [True]
+    assert unavailable.exclusion_for("opencode").reason == "UNAVAILABLE"
+    assert task.to_dict() == before
+
+def test_opencode_nested_tool_after_completion_is_still_denied(tmp_path, monkeypatch):
+    result = _decode(
+        monkeypatch, tmp_path,
+        MODEL_EVENT + '{"type":"text","part":{"text":"answer"}}\n'
+        '{"type":"step_finish","part":{"finishReason":"stop"}}\n'
+        '{"type":"text","data":{"part":{"type":"tool_call"}}}\n',
+    )
+    assert not result.success and result.stdout == ""
+    assert result.metadata["provider_failure_class"] == "EXECUTION_PERMISSION_REQUIRED"

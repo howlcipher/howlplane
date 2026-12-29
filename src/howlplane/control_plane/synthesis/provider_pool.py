@@ -1345,10 +1345,13 @@ class ProviderPoolManager:
         return state
 
     def reset_transient_exhaustion(self) -> None:
-        """Compatibility reset using bounded non-generative readiness probes."""
+        """Re-probe on campaign resume without erasing an active cooldown."""
         for resource_id, resource_config in self.resources.items():
             if resource_config.enabled:
                 profile = self.registry.get_resource(resource_id)
+                state = self._provider_states[resource_id]
+                if state.retry_after and not self._capacity_retry_due(state):
+                    continue
                 if profile and not self._egress_forbidden(profile):
                     self.reset_resource(resource_id, reprobe=True)
 
@@ -1440,6 +1443,16 @@ class ProviderPoolManager:
         general = self._capacity_exclusion(state.status)
         if general:
             return general
+        if state.retry_after and not self._capacity_retry_due(state):
+            # A metadata probe may have replaced the availability label without
+            # proving that the recorded subscription window has reset.
+            retained = {
+                "SESSION_LIMIT": "SESSION_EXHAUSTED",
+                "QUOTA_EXHAUSTED": "QUOTA_EXHAUSTED",
+                "RATE_LIMITED": "RATE_LIMITED",
+            }.get(state.normalized_failure_class)
+            if retained:
+                return retained
         if role:
             if self._role_exclusion_active(state, role):
                 return f"ROLE_EXCLUDED:{state.role_exclusions[role]}"
@@ -1451,6 +1464,16 @@ class ProviderPoolManager:
                 return f"ROLE_EXCLUDED:{state.role_exclusions['review']}"
         return None
 
+    @staticmethod
+    def _capacity_retry_due(state: ProviderStatus) -> bool:
+        if not state.retry_after:
+            return False
+        try:
+            due = datetime.fromisoformat(state.retry_after)
+        except (TypeError, ValueError):
+            return False
+        return due.tzinfo is not None and datetime.now(timezone.utc) >= due
+
     def _recover_capacity_if_due(
         self,
         resource_id: str,
@@ -1458,21 +1481,12 @@ class ProviderPoolManager:
         state: ProviderStatus,
     ) -> None:
         """Performs at most one safe re-probe after an observed cooldown."""
-        if not state.retry_after:
-            return
-        try:
-            due = datetime.fromisoformat(state.retry_after)
-        except ValueError:
-            return
-        if datetime.now(timezone.utc) < due:
+        if self.read_only or not self._capacity_retry_due(state):
             return
         state.retry_after = None
         state.exhaustion_event = None
         state.normalized_failure_class = None
         state.status = ProviderAvailabilityStatus.UNKNOWN
-        if self.read_only:
-            state.readiness = ReadinessStatus.NOT_PROBED
-            return
         self._apply_readiness(resource_id, profile, state)
         self._persist()
 

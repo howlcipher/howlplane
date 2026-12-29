@@ -652,3 +652,70 @@ def test_precise_claude_session_limit_keeps_competing_quota():
     record = readiness.load_cache()["claude_code"]
     limits = readiness.active_limits(record, datetime(2026, 12, 25, 3, tzinfo=timezone.utc))
     assert [item["reason"] for item in limits] == ["QUOTA_EXHAUSTED"]
+
+def test_opencode_metadata_probes_run_in_empty_policy_bound_directory(tmp_path, monkeypatch):
+    log = install(tmp_path, monkeypatch, agents=["opencode"])
+    script = tmp_path / "bin" / "opencode"
+    body = script.read_text()
+    script.write_text(body.replace("#!/bin/sh\n", "#!/bin/sh\n"
+        'test -z "$(ls -A)" || exit 7\n'
+        'test -f "$XDG_CONFIG_HOME/opencode/opencode.json" || exit 8\n', 1))
+    summary = by_agent(readiness.evaluate(["opencode"], refresh=True))["opencode"]
+    assert summary["version"] is not None
+    assert summary["models"]["status"] == "LISTED"
+    assert summary["authenticated"] is True
+    assert len(invocations(log)) >= 3
+
+
+def test_opencode_observed_subscription_reset_blocks_repeated_smokes(tmp_path, monkeypatch):
+    # The owner's reported January 18 allowance reset is a synthetic fixture,
+    # not an asserted native OpenCode response or a production calendar rule.
+    incident = datetime(2026, 12, 29, tzinfo=timezone.utc)
+    reset = datetime(2027, 1, 18, tzinfo=timezone.utc)
+    milliseconds = int((reset - incident).total_seconds() * 1000)
+    error = json.dumps({"type": "error", "error": {
+        "type": "usage_limit_reached", "status": 429, "retryAfterMs": milliseconds,
+    }})
+    model_event = json.dumps({"type": "model", "model": "opencode-go/kimi-k3.1-pro#high"})
+    log = install(tmp_path, monkeypatch, agents=["opencode"],
+                  smoke=f"printf '%s\\n' '{model_event}' '{error}'; exit 1")
+    monkeypatch.setattr(readiness, "now", lambda: incident)
+    first = by_agent(readiness.evaluate(["opencode"], live=True, smoke_timeout=10))["opencode"]
+    assert first["capacity"]["state"] == "SESSION_EXHAUSTED"
+    assert first["live_smoke"]["model_reported"] == "opencode-go/kimi-k3.1-pro#high"
+    assert readiness.parse_time(first["capacity"]["reset_at"]) >= reset
+    assert len(smokes(log)) == 1
+    monkeypatch.setattr(readiness, "now", lambda: reset - timedelta(seconds=1))
+    again = by_agent(readiness.evaluate(["opencode"], live=True, refresh=True))["opencode"]
+    assert again["capacity"]["state"] == "SESSION_EXHAUSTED"
+    assert len(smokes(log)) == 1
+    monkeypatch.setattr(readiness, "now", lambda: reset + timedelta(minutes=1))
+    install(tmp_path, monkeypatch, agents=["opencode"], smoke="pass")
+    recovered = by_agent(readiness.evaluate(["opencode"], live=True, refresh=True))["opencode"]
+    assert recovered["live_smoke"]["status"] == "PASS"
+    assert len(smokes(log)) == 2
+
+def test_opencode_live_doctor_respects_shared_execution_pool_cooldown(tmp_path, monkeypatch):
+    from howlplane.control_plane.synthesis.provider_pool import (
+        ProviderAvailabilityStatus, ProviderCapacityStore, ProviderStatus,
+    )
+
+    log = install(tmp_path, monkeypatch, agents=["opencode"])
+    moment = datetime.now(timezone.utc)
+    monkeypatch.setattr(readiness, "now", lambda: moment)
+    reset = moment + timedelta(days=20)
+    readiness.record_session_outcome("opencode", "UNKNOWN", "RATE_LIMITED", at=moment,
+                                     reset_at=(moment + timedelta(minutes=1)).isoformat())
+    capacity_path = tmp_path / "capacity.json"
+    monkeypatch.setenv("HOWLPLANE_CAPACITY_PATH", str(capacity_path))
+    ProviderCapacityStore(capacity_path).save({"opencode": ProviderStatus(
+        agent_id="opencode", name="OpenCode", resource_id="opencode",
+        status=ProviderAvailabilityStatus.AVAILABLE,
+        retry_after=reset.isoformat(), last_failure_at=moment.isoformat(),
+        normalized_failure_class="SESSION_LIMIT",
+    )})
+    summary = by_agent(readiness.evaluate(["opencode"], live=True, refresh=True))["opencode"]
+    assert summary["capacity"]["state"] == "SESSION_EXHAUSTED"
+    assert summary["capacity"]["source"] == "provider pool"
+    assert readiness.parse_time(summary["capacity"]["reset_at"]) == reset
+    assert not smokes(log)
