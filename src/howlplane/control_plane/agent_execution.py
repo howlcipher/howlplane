@@ -1191,7 +1191,10 @@ class ClaudeCodeBackend(SubprocessAgentBackend):
         **kwargs,
     ) -> List[str]:
         profile = self.build_execution_profile(task, cwd, role)
-        prompt = f"{prompt}\n\n{_tool_bounds_note(profile)}"
+        # RoleDispatcher names the role of another domain "domain:role", such as "writing:writer".
+        # Its prompt is complete, and there is no change to review and no plan to verify.
+        if ":" not in role:
+            prompt = f"{prompt}\n\n{_tool_bounds_note(profile)}"
         cmd = ["claude", "-p", prompt, "--output-format", "json"]
         allowed = profile.allowed_tools()
         if allowed:
@@ -1492,11 +1495,10 @@ class OpenCodeBackend(SubprocessAgentBackend):
         settings = self._operator_settings()
         return getattr(settings, "model_id", None) if settings else None
 
-    def _version_supported(self) -> bool:
-        """Only the reviewed standalone policy and event contract is eligible."""
+    def _run_metadata_command(self, argv: List[str]) -> Optional[subprocess.CompletedProcess]:
         try:
             completed = subprocess.run(
-                [self.binary_name, "--version"],
+                argv,
                 capture_output=True,
                 text=True,
                 timeout=5,
@@ -1504,11 +1506,16 @@ class OpenCodeBackend(SubprocessAgentBackend):
                 env=self.build_environment(None),
             )
         except (OSError, subprocess.TimeoutExpired):
+            return None
+        return completed if completed.returncode == 0 else None
+
+    def _version_supported(self) -> bool:
+        """Only the reviewed standalone policy and event contract is eligible."""
+        completed = self._run_metadata_command([self.binary_name, "--version"])
+        if completed is None:
             return False
         match = re.fullmatch(r"opencode v(\d+\.\d+\.\d+)", completed.stdout.strip())
-        return completed.returncode == 0 and bool(
-            match and match.group(1) == self.supported_cli_version
-        )
+        return bool(match and match.group(1) == self.supported_cli_version)
 
     def _configuration_error(self, model_id: Optional[str]) -> Optional[str]:
         settings = self._operator_settings()
@@ -1611,7 +1618,7 @@ class OpenCodeBackend(SubprocessAgentBackend):
             "$schema": "https://opencode.ai/config.json",
             "providers": {
                 "opencode-go": {
-                    "settings": {"baseURL": "https://opencode.ai/inference/go"}
+                    "settings": {"baseURL": "https://opencode.ai/inference/go/openai/v1"}
                 }
             },
             "plugins": [],
@@ -1787,6 +1794,68 @@ class OpenCodeBackend(SubprocessAgentBackend):
             return "RATE_LIMITED"
         return "ENGINEERING_FAILURE"
 
+    @classmethod
+    def _model_selector_from_ref(cls, model: Any) -> Optional[str]:
+        provider = model.get("providerID") if isinstance(model, dict) else None
+        name = model.get("id") if isinstance(model, dict) else None
+        variant = model.get("variant") if isinstance(model, dict) else None
+        if (
+            not isinstance(provider, str) or not isinstance(name, str)
+            or (variant is not None and not (
+                isinstance(variant, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", variant)
+            ))
+        ):
+            return None
+        observed = f"{provider}/{name}"
+        if variant:
+            observed += f"#{variant}"
+        return observed if cls._SAFE_TOKEN.fullmatch(observed) else None
+
+    @staticmethod
+    def _fail_model_mismatch(result: AgentExecutionResult) -> AgentExecutionResult:
+        result.success = False
+        result.error_message = "OpenCode selected a different model than configured"
+        result.metadata[PROVIDER_FAILURE_CLASS_KEY] = "CAPABILITY_FAILURE"
+        return result
+
+    @classmethod
+    def _record_usage(cls, result: AgentExecutionResult, usage: Any, cost: Any) -> None:
+        tokens = cls._allowlisted_tokens(usage)
+        if tokens:
+            result.metadata["tokens"] = tokens
+        bounded_cost = cls._bounded_number(cost)
+        if bounded_cost is not None:
+            result.metadata["cost"] = bounded_cost
+
+    @staticmethod
+    def _append_text_content(content: Any, text_parts: List[str]) -> bool:
+        if not isinstance(content, list):
+            return True
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+                text_parts.append(item["text"])
+        return False
+
+    def _observed_model_from_session(self, session_id: str) -> Optional[str]:
+        """Read model identity from the documented session API without inference."""
+        if not self._SAFE_SESSION.fullmatch(session_id):
+            return None
+        completed = self._run_metadata_command(
+            ["opencode", "api", "get", f"/api/session/{session_id}"]
+        )
+        if completed is None:
+            return None
+        try:
+            document = json.loads(completed.stdout)
+            data = document.get("data") if isinstance(document, dict) else None
+            if isinstance(data, list):
+                data = next((item for item in data if item.get("id") == session_id), None)
+            if not isinstance(data, dict):
+                return None
+            return self._model_selector_from_ref(data.get("model"))
+        except (ValueError, TypeError, AttributeError):
+            return None
+
     def _normalize_json_events(
         self,
         result: AgentExecutionResult,
@@ -1802,6 +1871,7 @@ class OpenCodeBackend(SubprocessAgentBackend):
     _CONTENT_EVENTS = frozenset({
         "text", "session.text.delta", "session.text.ended", "model",
         "session.model.selected", "step_finish", "session.execution.succeeded",
+        "assistant", "message", "session.message.content.updated", "session.idle",
     })
 
     def _decode_json_events(
@@ -1824,6 +1894,15 @@ class OpenCodeBackend(SubprocessAgentBackend):
         structured_class: Optional[str] = None
         denied_tools = set()
         result.stdout = ""
+
+        def observe_model(model: Any) -> None:
+            nonlocal model_observed, model_mismatch
+            observed_full = self._model_selector_from_ref(model)
+            if observed_full is None:
+                return
+            model_observed = observed_full
+            if observed_full != model_id:
+                model_mismatch = True
 
         for line in raw_stdout.splitlines():
             if not line.strip():
@@ -1915,26 +1994,30 @@ class OpenCodeBackend(SubprocessAgentBackend):
                     if observed != model_id:
                         model_mismatch = True
             elif event_type == "session.model.selected":
-                model = data.get("model")
-                provider = model.get("providerID") if isinstance(model, dict) else None
-                name = model.get("id") if isinstance(model, dict) else None
-                variant = model.get("variant") if isinstance(model, dict) else None
-                observed = f"{provider}/{name}"
-                if (
-                    not isinstance(provider, str) or not isinstance(name, str)
-                    or (variant is not None and not (
-                        isinstance(variant, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", variant)
-                    ))
-                    or not self._SAFE_TOKEN.fullmatch(observed)
-                ):
+                observe_model(data.get("model"))
+            elif event_type in {"assistant", "message"}:
+                message = event.get("info") if isinstance(event.get("info"), dict) else event
+                if message.get("type") != "user":
+                    observe_model(message.get("model"))
+                    content = message.get("content") or message.get("parts") or []
+                    if self._append_text_content(content, text_parts):
+                        malformed = True
+                    finish = message.get("finish")
+                    if finish == "stop":
+                        terminal_completed = True
+                    elif finish == "error":
+                        error = message.get("error")
+                        structured_error = error if isinstance(error, dict) else {}
+                        structured_class = self._classify_provider_error(structured_error)
+                    elif finish:
+                        incomplete_finish = True
+                    self._record_usage(result, message.get("tokens"), message.get("cost"))
+            elif event_type == "session.message.content.updated":
+                if self._append_text_content(data.get("content") or [], text_parts):
                     malformed = True
-                else:
-                    # The configured selector fixes the variant exactly. A
-                    # base-only selector means the variantless default.
-                    observed_full = f"{observed}#{variant}" if variant else observed
-                    model_observed = observed_full
-                    if observed_full != model_id:
-                        model_mismatch = True
+            elif event_type == "session.idle":
+                if data.get("outcome") == "succeeded" or event.get("outcome") == "succeeded":
+                    terminal_completed = True
             elif event_type == "step_finish":
                 reason = part.get("finishReason", part.get("reason"))
                 if reason == "stop":
@@ -1966,16 +2049,11 @@ class OpenCodeBackend(SubprocessAgentBackend):
                 ):
                     structured_error, structured_class = error, failure
 
-            tokens = self._allowlisted_tokens(
-                part.get("tokens") if event_type == "step_finish" else data.get("tokens")
+            self._record_usage(
+                result,
+                part.get("tokens") if event_type == "step_finish" else data.get("tokens"),
+                part.get("cost") if event_type == "step_finish" else data.get("cost"),
             )
-            if tokens:
-                result.metadata["tokens"] = tokens
-            cost = self._bounded_number(
-                part.get("cost") if event_type == "step_finish" else data.get("cost")
-            )
-            if cost is not None:
-                result.metadata["cost"] = cost
 
         if delta_buffer:
             # v2 text is only trusted once a completed text confirms it.
@@ -2019,10 +2097,7 @@ class OpenCodeBackend(SubprocessAgentBackend):
             result.metadata[PROVIDER_FAILURE_CLASS_KEY] = "EXECUTION_PERMISSION_REQUIRED"
             return result
         if model_mismatch:
-            result.success = False
-            result.error_message = "OpenCode selected a different model than configured"
-            result.metadata[PROVIDER_FAILURE_CLASS_KEY] = "CAPABILITY_FAILURE"
-            return result
+            return self._fail_model_mismatch(result)
         if result.exit_code != 0:
             result.success = False
             result.error_message = f"Process exited with code {result.exit_code}"
@@ -2037,6 +2112,15 @@ class OpenCodeBackend(SubprocessAgentBackend):
             result.error_message = "OpenCode returned incomplete or malformed JSON events"
             result.metadata[PROVIDER_FAILURE_CLASS_KEY] = "MALFORMED_OUTPUT"
             return result
+        if not model_observed and session_id:
+            observed = self._observed_model_from_session(session_id)
+            if observed:
+                model_observed = observed
+                result.metadata["model_observed"] = observed
+                if observed != model_id:
+                    model_mismatch = True
+        if model_mismatch:
+            return self._fail_model_mismatch(result)
         if not model_observed:
             result.success = False
             result.error_message = "OpenCode did not report its model identity"

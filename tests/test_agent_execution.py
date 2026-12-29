@@ -5,6 +5,7 @@ Unit and integration tests for normalized agent execution abstraction.
 """
 import json
 import os
+import subprocess
 import sys
 import textwrap
 from types import SimpleNamespace
@@ -449,7 +450,7 @@ def test_opencode_invocation_binds_model_cwd_policy_and_minimal_environment(tmp_
     assert {"action": "provider.use", "resource": "opencode-go", "effect": "allow"} in policies
     for resource in ("read:*", "edit:*", "shell:*", "external_directory:*", "subagent:*"):
         assert {"action": "tool.use", "resource": resource, "effect": "deny"} in policies
-    assert captured["policy"]["providers"]["opencode-go"]["settings"]["baseURL"] == "https://opencode.ai/inference/go"
+    assert captured["policy"]["providers"]["opencode-go"]["settings"]["baseURL"] == "https://opencode.ai/inference/go/openai/v1"
     assert not os.path.exists(captured["config_root"])
 
 
@@ -563,6 +564,65 @@ def test_opencode_decodes_v2_text_usage_and_completion(tmp_path, monkeypatch):
     assert result.success is True and result.stdout == "HOWL_READY"
     assert result.metadata["tokens"]["input"] == 2
     assert result.metadata["cost"] == 0
+
+
+def test_opencode_decodes_assistant_message_and_idle_success(tmp_path, monkeypatch):
+    backend = opencode_backend(monkeypatch)
+    monkeypatch.setattr(backend, "_launch", lambda *args, **kwargs: completed_opencode_result(
+        '{"type":"assistant","agent":"plan","model":{"id":"kimi-k3.1-pro","providerID":"opencode-go","variant":"high"},'
+        '"content":[{"type":"reasoning","text":"private reasoning is discarded"},{"type":"text","text":"HOWL_READY"}],'
+        '"finish":"stop","tokens":{"input":577,"output":13,"reasoning":38,"cache":{"read":512,"write":3584}}}\n'
+        '{"type":"idle","outcome":"succeeded"}\n'
+    ))
+
+    result = backend.execute(opencode_task(), tmp_path, role="planning")
+
+    assert result.success is True and result.stdout == "HOWL_READY"
+    assert result.metadata["model_observed"] == "opencode-go/kimi-k3.1-pro#high"
+    assert result.metadata["tokens"]["input"] == 577
+    assert result.metadata["tokens"]["cache"]["write"] == 3584
+    assert "private reasoning" not in result.to_json()
+
+
+def test_opencode_uses_session_api_when_cli_omits_model_identity(tmp_path, monkeypatch):
+    backend = opencode_backend(monkeypatch)
+    monkeypatch.setattr(backend, "_launch", lambda *args, **kwargs: completed_opencode_result(
+        '{"type":"text","sessionID":"ses_fixture","part":{"text":"HOWL_READY"}}\n'
+        '{"type":"step_finish","sessionID":"ses_fixture","part":{"finishReason":"stop"}}\n'
+    ))
+    monkeypatch.setattr(
+        backend,
+        "_observed_model_from_session",
+        lambda session_id: "opencode-go/kimi-k3.1-pro#high" if session_id == "ses_fixture" else None,
+    )
+
+    result = backend.execute(opencode_task(), tmp_path, role="planning")
+
+    assert result.success is True and result.stdout == "HOWL_READY"
+    assert result.metadata["model_observed"] == "opencode-go/kimi-k3.1-pro#high"
+
+
+def test_opencode_session_identity_lookup_uses_documented_api(monkeypatch):
+    backend = opencode_backend(monkeypatch)
+    calls = []
+
+    def query(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            stdout=json.dumps({"data": {
+                "id": "ses_fixture",
+                "model": {"id": "kimi-k3.1-pro", "providerID": "opencode-go", "variant": "high"},
+            }}),
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", query)
+    observed = backend._observed_model_from_session("ses_fixture")
+
+    assert observed == "opencode-go/kimi-k3.1-pro#high"
+    assert calls == [["opencode", "api", "get", "/api/session/ses_fixture"]]
 
 
 def test_opencode_rejects_textless_completion_and_unobserved_identity(tmp_path, monkeypatch):

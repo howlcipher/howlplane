@@ -6,6 +6,12 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- OpenCode planning now uses the documented Go chat-completions base URL and accepts the assistant message shape emitted by the installed CLI. When the CLI omits model identity, a read-only session API lookup verifies it before success is recorded. The fixed synthetic smoke passes with the exact configured Kimi model and variant.
+
+- A prompt of another domain, such as a text that HowlWriter orders, reaches Claude
+  unchanged. Since 2026-11-07 the note for read-only code reviewers ("review from the
+  change shown above and the repository files") was added to it.
+
 - Renew and validate coordinator lease ownership synchronously on verification entry, avoiding an expiry window before the first heartbeat.
 
 - A Claude CLI window limit ("You've hit your 5-hour limit · resets 4:10pm", and the weekly, Opus-weekly and daily forms) now classifies as `SESSION_LIMIT` in failure classification and the streamed watchdog, instead of `ENGINEERING_FAILURE`, which had excluded Claude for the rest of an orchestrate session. Complete control lines match. Concrete five-hour resets with a valid timezone are stored in session and readiness evidence, shown in reports, and permit explicit AUTO resume after the reset, including narrowly attributable historical misclassifications.
