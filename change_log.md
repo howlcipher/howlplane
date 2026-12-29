@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Linked HowlChangeOps approvals now persist pending relay evidence before invoking the native approval command, validate its exit status and matching response, and authorize continuation only after success. Failed or interrupted relays remain pending, with sanitized audit outcomes and cooperative confirmation labeling. Approval and rejection share the task lifecycle lock.
+
 - OpenCode planning now uses the documented Go chat-completions base URL and accepts the assistant message shape emitted by the installed CLI. When the CLI omits model identity, a read-only session API lookup verifies it before success is recorded. The fixed synthetic smoke passes with the exact configured Kimi model and variant.
 
 - A prompt of another domain, such as a text that HowlWriter orders, reaches Claude

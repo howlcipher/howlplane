@@ -715,3 +715,155 @@ def test_cli_reject_on_complete_task_returns_invalid_task_state(tmp_path: Path, 
     else:
         assert "Code: INVALID_TASK_STATE" in err
         assert expected_msg in err
+
+@pytest.mark.parametrize("outcome", ["success", "refused", "unavailable", "exception", "unconfirmed", "interrupted"])
+def test_required_approval_relay(tmp_path, monkeypatch, capsys, outcome):
+    from howlplane.control_plane.executor import HowlChangeOpsExecutor
+
+    _init_git_repo(tmp_path)
+    run_dir = _create_awaiting_human_task_run(tmp_path, "TASK-F3")
+    with (run_dir / "decision_packet.md").open("a") as packet:
+        packet.write("ChangeOps Decision ID: `decision-f3`\n")
+    ledger = EvidenceLedger(str(tmp_path / "ledger.jsonl"))
+    calls = []
+
+    def relay(*args, **kwargs):
+        calls.append(kwargs)
+        if outcome == "exception":
+            raise RuntimeError("private credential")
+        if outcome == "interrupted":
+            raise KeyboardInterrupt
+        return outcome == "success", "private credential"
+
+    monkeypatch.setattr(HowlChangeOpsExecutor, "is_available", lambda self: outcome != "unavailable")
+    monkeypatch.setattr(HowlChangeOpsExecutor, "approve", relay)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+    args = ["approve", "TASK-F3", "--repo", str(tmp_path), "--ledger-file", str(ledger.ledger_file)]
+    if outcome != "unconfirmed":
+        args.append("--owner-confirmed")
+    opts = build_parser().parse_args(args)
+    if outcome == "interrupted":
+        with pytest.raises(KeyboardInterrupt):
+            cmd_approve(opts)
+    else:
+        assert cmd_approve(opts) == (0 if outcome == "success" else 1)
+    output = capsys.readouterr().out
+    record = HumanLifecycleManager.load_decision(run_dir)
+    assert record.authorization_guarantee == "cooperative_confirmation_only"
+    assert (record.decision == "approved") == (outcome == "success")
+    assert ("TASK AUTHORIZED" in output) == (outcome == "success")
+    assert "private credential" not in output + record.to_json()
+    assert bool(calls) == (outcome not in ("unconfirmed", "unavailable"))
+    entries = ledger.get_task_entries("TASK-F3")
+    relay_entries = [entry for entry in entries if entry.action == "human_decision"]
+    assert relay_entries[-1].metadata["relay_status"] == record.relay_status
+    assert relay_entries[-1].metadata["relay_error"] == record.relay_error
+    assert any(entry.action == "human_approval" for entry in entries) == (outcome == "success")
+    assert "private credential" not in ledger.ledger_file.read_text()
+    if outcome == "success":
+        assert cmd_approve(opts) == 0
+        assert len(calls) == 1
+    else:
+        if outcome != "unconfirmed":
+            with pytest.raises(ContradictoryDecisionError):
+                HumanLifecycleManager.reject(tmp_path, "TASK-F3")
+        monkeypatch.setattr(HowlChangeOpsExecutor, "is_available", lambda self: True)
+        monkeypatch.setattr(HowlChangeOpsExecutor, "approve", lambda *a, **kw: (True, "confirmed"))
+        opts.owner_confirmed = True
+    if outcome != "success":
+        with pytest.raises(ApprovalRequiredError):
+            HumanLifecycleManager.resume(tmp_path, "TASK-F3", ledger=ledger)
+        assert cmd_approve(opts) == 0
+        assert HumanLifecycleManager.load_decision(run_dir).decision == "approved"
+
+def test_terminal_without_affirmative_confirmation_does_not_approve(tmp_path, monkeypatch, capsys):
+    _init_git_repo(tmp_path)
+    run_dir = _create_awaiting_human_task_run(tmp_path, "TASK-TTY")
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _: "no")
+    opts = build_parser().parse_args(["approve", "TASK-TTY", "--repo", str(tmp_path),
+                                     "--ledger-file", str(tmp_path / "ledger.jsonl")])
+    assert cmd_approve(opts) == 1
+    assert HumanLifecycleManager.load_decision(run_dir) is None
+    assert "TASK AUTHORIZED" not in capsys.readouterr().out
+
+@pytest.mark.parametrize("failure_at", ["before_relay", "after_relay"])
+def test_relay_audit_failure_keeps_approval_pending(tmp_path, monkeypatch, failure_at):
+    from howlplane.control_plane.executor import HowlChangeOpsExecutor
+
+    _init_git_repo(tmp_path)
+    run_dir = _create_awaiting_human_task_run(tmp_path, "TASK-AUDIT")
+    with (run_dir / "decision_packet.md").open("a") as packet:
+        packet.write("ChangeOps Decision ID: `decision-audit`\n")
+    ledger = EvidenceLedger(str(tmp_path / "ledger.jsonl"))
+    append = ledger.append_entry
+    calls = []
+    monkeypatch.setattr(HowlChangeOpsExecutor, "is_available", lambda self: True)
+
+    def relay(*args, **kwargs):
+        calls.append(True)
+        return True, "confirmed"
+
+    def fail_audit(entry):
+        if entry.action == "human_decision" and (
+            (failure_at == "before_relay" and entry.result == "pending")
+            or (failure_at == "after_relay" and entry.result == "succeeded")
+        ):
+            raise OSError("audit unavailable")
+        append(entry)
+
+    monkeypatch.setattr(HowlChangeOpsExecutor, "approve", relay)
+    monkeypatch.setattr(ledger, "append_entry", fail_audit)
+    with pytest.raises(OSError, match="audit unavailable"):
+        HumanLifecycleManager.approve(tmp_path, "TASK-AUDIT", ledger=ledger, owner_confirmed=True)
+    assert len(calls) == (failure_at == "after_relay")
+    assert HumanLifecycleManager.load_decision(run_dir).decision == "pending"
+    with pytest.raises(ApprovalRequiredError):
+        HumanLifecycleManager.resume(tmp_path, "TASK-AUDIT")
+    monkeypatch.setattr(ledger, "append_entry", append)
+    assert HumanLifecycleManager.approve(
+        tmp_path, "TASK-AUDIT", ledger=ledger, owner_confirmed=True
+    ).decision == "approved"
+
+
+def test_relay_cannot_authorize_replaced_packet(tmp_path, monkeypatch):
+    from howlplane.control_plane.executor import HowlChangeOpsExecutor
+
+    _init_git_repo(tmp_path)
+    run_dir = _create_awaiting_human_task_run(tmp_path, "TASK-DRIFT-RELAY")
+    packet = run_dir / "decision_packet.md"
+    with packet.open("a") as stream:
+        stream.write("ChangeOps Decision ID: `decision-drift`\n")
+
+    def relay(*args, **kwargs):
+        packet.write_text("ChangeOps Decision ID: `other-decision`\n")
+        return True, "confirmed"
+
+    monkeypatch.setattr(HowlChangeOpsExecutor, "is_available", lambda self: True)
+    monkeypatch.setattr(HowlChangeOpsExecutor, "approve", relay)
+    ledger = EvidenceLedger(str(tmp_path / "ledger.jsonl"))
+    record = HumanLifecycleManager.approve(
+        tmp_path, "TASK-DRIFT-RELAY", ledger=ledger, owner_confirmed=True
+    )
+    assert record.decision == "pending" and record.relay_status == "stale"
+    with pytest.raises(StaleApprovalError):
+        HumanLifecycleManager.approve(
+            tmp_path, "TASK-DRIFT-RELAY", ledger=ledger, owner_confirmed=True
+        )
+
+def test_required_relay_cannot_run_without_audit_ledger(tmp_path, monkeypatch):
+    from howlplane.control_plane.executor import HowlChangeOpsExecutor
+
+    _init_git_repo(tmp_path)
+    run_dir = _create_awaiting_human_task_run(tmp_path, "TASK-NO-LEDGER")
+    with (run_dir / "decision_packet.md").open("a") as packet:
+        packet.write("ChangeOps Decision ID: `decision-audit`\n")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("relay must not run without an audit ledger")
+
+    monkeypatch.setattr(HowlChangeOpsExecutor, "approve", forbidden)
+    record = HumanLifecycleManager.approve(tmp_path, "TASK-NO-LEDGER", owner_confirmed=True)
+    assert record.relay_status == "audit_unavailable" and record.decision == "pending"
+    with pytest.raises(ApprovalRequiredError):
+        HumanLifecycleManager.resume(tmp_path, "TASK-NO-LEDGER")

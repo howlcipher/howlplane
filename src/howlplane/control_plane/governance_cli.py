@@ -175,10 +175,19 @@ def _handle_decision(args: argparse.Namespace, decision: str) -> int:
     if decision == "approved":
         import getpass
         import sys
-        # A person at a terminal, or an explicit relay of their decision, may
-        # also approve the HowlChangeOps decision (issues.md #20).
+        # A terminal alone provides no confirmation. The explicit flag is a
+        # cooperative attestation, as is an affirmative interactive response.
+        confirmed = getattr(args, "owner_confirmed", False) is True
+        if not confirmed and sys.stdin.isatty():
+            try:
+                confirmed = input(f"Confirm approval of task {args.task_id} (type yes): ").strip() == "yes"
+            except EOFError:
+                confirmed = False
+            if not confirmed:
+                print("Approval confirmation declined.")
+                return 1
         kwargs = {
-            "owner_confirmed": sys.stdin.isatty() or bool(getattr(args, "owner_confirmed", False)),
+            "owner_confirmed": confirmed,
             "approver": getpass.getuser(),
         }
         fn = _cli().HumanLifecycleManager.approve
@@ -196,6 +205,13 @@ def _handle_decision(args: argparse.Namespace, decision: str) -> int:
     except TaskAlreadyClosedError as exc:
         _report_already_closed(exc, getattr(args, "json", False))
         return 0
+    if decision == "approved" and not _cli().HumanLifecycleManager.approval_effective(record):
+        if getattr(args, "json", False):
+            print(record.to_json())
+        else:
+            print(f"APPROVAL INCOMPLETE: {record.relay_status}. {record.relay_error or ''}")
+            print("Review the relay outcome and explicitly retry approval.")
+        return 1
     leftover = None
     if decision == "rejected":
         # Only after the rejection is recorded; nothing in here may change the outcome.
@@ -220,6 +236,8 @@ def _handle_decision(args: argparse.Namespace, decision: str) -> int:
         if record.reason:
             print(f"Reason:             {record.reason}")
         if decision == "approved":
+            print(f"Authorization:      {record.authorization_guarantee or 'legacy confirmation'}")
+            print(f"Relay:              {record.relay_status}")
             print("")
             print("Next Action:")
             print(f"  howlplane resume {record.task_id}")

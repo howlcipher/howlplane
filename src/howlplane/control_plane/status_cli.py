@@ -150,7 +150,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                         print("  Next Action:")
                         print(f"    howlplane approve {t_spec.task_id}")
                         print(f"    howlplane reject {t_spec.task_id}")
-                    elif dec_record.decision == "approved":
+                    elif _cli().HumanLifecycleManager.approval_effective(dec_record):
                         has_drift, drift_reason = (
                             _cli().check_repository_drift(dec_record.repository_state, current_fp)
                             if dec_record.repository_state
@@ -168,6 +168,9 @@ def cmd_status(args: argparse.Namespace) -> int:
                             print(f"    howlplane approve {t_spec.task_id} --reason \"re-approved after drift\"")
                         else:
                             print(f"    howlplane resume {t_spec.task_id}")
+                    elif dec_record.decision != "rejected":
+                        print(f"  Decision:           PENDING (relay: {dec_record.relay_status})")
+                        print(f"  Next Action:        howlplane approve {t_spec.task_id}")
                     elif dec_record.decision == "rejected":
                         print(f"  Decision:           REJECTED")
                         if dec_record.reason:
