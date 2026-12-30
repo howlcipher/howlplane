@@ -151,7 +151,7 @@ def _report_already_closed(exc, as_json: bool) -> None:
 
 def _handle_decision(args: argparse.Namespace, decision: str) -> int:
     import json
-    from howlplane.control_plane.human_boundary import TaskAlreadyClosedError
+    from howlplane.control_plane.human_boundary import ReconciliationRequiredError, TaskAlreadyClosedError
     from howlplane.control_plane.presentation.errors import OperatorError, OperatorFailure
     targets = [getattr(args, name, None) for name in ("task_id", "work_item", "proposal")]
     if sum(1 for target in targets if target) != 1:
@@ -208,6 +208,13 @@ def _handle_decision(args: argparse.Namespace, decision: str) -> int:
             ledger=ledger,
             **kwargs,
         )
+    except ReconciliationRequiredError as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"task_id": args.task_id, "decision": "pending",
+                              "reconciliation_required": True, "error": str(exc)}))
+        else:
+            print(str(exc))
+        return 1
     except TaskAlreadyClosedError as exc:
         _report_already_closed(exc, getattr(args, "json", False))
         return 0

@@ -764,17 +764,18 @@ def test_required_approval_relay(tmp_path, monkeypatch, capsys, outcome):
         assert cmd_approve(opts) == 0
         assert len(calls) == 1
     else:
-        if outcome != "unconfirmed":
-            with pytest.raises(ContradictoryDecisionError):
-                HumanLifecycleManager.reject(tmp_path, "TASK-F3")
+        with pytest.raises(ApprovalRequiredError):
+            HumanLifecycleManager.resume(tmp_path, "TASK-F3", ledger=ledger)
         monkeypatch.setattr(HowlChangeOpsExecutor, "is_available", lambda self: True)
         monkeypatch.setattr(HowlChangeOpsExecutor, "approve", lambda *a, **kw: (True, "confirmed"))
         opts.owner_confirmed = True
-    if outcome != "success":
-        with pytest.raises(ApprovalRequiredError):
-            HumanLifecycleManager.resume(tmp_path, "TASK-F3", ledger=ledger)
-        assert cmd_approve(opts) == 0
-        assert HumanLifecycleManager.load_decision(run_dir).decision == "approved"
+        if outcome in ("interrupted", "exception"):
+            with pytest.raises(ApprovalRequiredError, match="reconciliation required"):
+                HumanLifecycleManager.approve(tmp_path, "TASK-F3", owner_confirmed=True, ledger=ledger)
+        else:
+            assert cmd_approve(opts) == 0
+            assert HumanLifecycleManager.load_decision(run_dir).decision == "approved"
+
 
 def test_terminal_without_affirmative_confirmation_does_not_approve(tmp_path, monkeypatch, capsys):
     _init_git_repo(tmp_path)
@@ -821,9 +822,14 @@ def test_relay_audit_failure_keeps_approval_pending(tmp_path, monkeypatch, failu
     with pytest.raises(ApprovalRequiredError):
         HumanLifecycleManager.resume(tmp_path, "TASK-AUDIT")
     monkeypatch.setattr(ledger, "append_entry", append)
-    assert HumanLifecycleManager.approve(
-        tmp_path, "TASK-AUDIT", ledger=ledger, owner_confirmed=True
-    ).decision == "approved"
+    if failure_at == "after_relay":
+        with pytest.raises(ApprovalRequiredError, match="reconciliation required"):
+            HumanLifecycleManager.approve(tmp_path, "TASK-AUDIT", ledger=ledger, owner_confirmed=True)
+        assert calls == [True]
+    else:
+        assert HumanLifecycleManager.approve(
+            tmp_path, "TASK-AUDIT", ledger=ledger, owner_confirmed=True
+        ).decision == "approved"
 
 
 def test_relay_cannot_authorize_replaced_packet(tmp_path, monkeypatch):
@@ -846,7 +852,7 @@ def test_relay_cannot_authorize_replaced_packet(tmp_path, monkeypatch):
         tmp_path, "TASK-DRIFT-RELAY", ledger=ledger, owner_confirmed=True
     )
     assert record.decision == "pending" and record.relay_status == "stale"
-    with pytest.raises(StaleApprovalError):
+    with pytest.raises(ApprovalRequiredError, match="reconciliation required"):
         HumanLifecycleManager.approve(
             tmp_path, "TASK-DRIFT-RELAY", ledger=ledger, owner_confirmed=True
         )
@@ -929,9 +935,42 @@ def test_interrupted_native_approval_cannot_be_replayed_if_artifact_exists(tmp_p
     ledger = EvidenceLedger(str(tmp_path / "ledger.jsonl"))
     with pytest.raises(KeyboardInterrupt):
         HumanLifecycleManager.approve(tmp_path, "TASK-AMBIGUOUS", owner_confirmed=True, ledger=ledger)
-    second = HumanLifecycleManager.approve(tmp_path, "TASK-AMBIGUOUS", owner_confirmed=True, ledger=ledger)
-    assert calls == [True] and second.decision == "pending"
-    assert "reconciliation required" in second.relay_error
+    original = (run_dir / "human_decision.json").read_bytes()
+    for confirmed in (False, True, False, True):
+        with pytest.raises(ApprovalRequiredError, match="reconciliation required"):
+            HumanLifecycleManager.approve(tmp_path, "TASK-AMBIGUOUS", owner_confirmed=confirmed, ledger=ledger)
+        with pytest.raises(ApprovalRequiredError, match="reconciliation required"):
+            HumanLifecycleManager.reject(tmp_path, "TASK-AMBIGUOUS", ledger=ledger)
+        assert (run_dir / "human_decision.json").read_bytes() == original
+    assert calls == [True]
+    artifact.unlink()
+    with pytest.raises(ApprovalRequiredError, match="reconciliation required"):
+        HumanLifecycleManager.approve(tmp_path, "TASK-AMBIGUOUS", owner_confirmed=True, ledger=ledger)
+
+
+@pytest.mark.parametrize("status,ambiguous", [
+    ("unconfirmed", False), ("unavailable", False), ("audit_unavailable", False),
+    ("failed", False), ("error", True), ("interrupted", True), ("pending", True),
+])
+def test_persisted_pending_rejection_semantics(tmp_path, status, ambiguous):
+    _init_git_repo(tmp_path)
+    run_dir = _create_awaiting_human_task_run(tmp_path, "TASK-PENDING")
+    record = HumanDecisionRecord(task_id="TASK-PENDING", decision="pending",
+                                 relay_status=status, relay_required=True,
+                                 changeops_decision_id="decision-pending")
+    record.save_to_file(run_dir / "human_decision.json")
+    original = (run_dir / "human_decision.json").read_bytes()
+    ledger = EvidenceLedger(str(tmp_path / "ledger.jsonl"))
+    if ambiguous:
+        for _ in range(2):
+            with pytest.raises(ApprovalRequiredError, match="reconciliation required"):
+                HumanLifecycleManager.reject(tmp_path, "TASK-PENDING", ledger=ledger)
+            assert (run_dir / "human_decision.json").read_bytes() == original
+    else:
+        rejected = HumanLifecycleManager.reject(tmp_path, "TASK-PENDING", ledger=ledger)
+        assert rejected.decision == "rejected"
+        assert rejected.relay_status == status
+        assert not HumanLifecycleManager.approval_effective(rejected)
 
 
 def test_repeated_approval_is_stale_after_repository_change(tmp_path):
@@ -941,6 +980,8 @@ def test_repeated_approval_is_stale_after_repository_change(tmp_path):
     (tmp_path / "app.py").write_text("new code")
     with pytest.raises(StaleApprovalError, match="no longer matches"):
         HumanLifecycleManager.approve(tmp_path, "TASK-REPEAT-DRIFT")
+    with pytest.raises(StaleApprovalError, match="no longer matches"):
+        HumanLifecycleManager.approve(tmp_path, "TASK-REPEAT-DRIFT", reason="different reason")
 
 
 def test_interactive_json_approval_keeps_confirmation_prompt_off_stdout(tmp_path, monkeypatch, capsys):
