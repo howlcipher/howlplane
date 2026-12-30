@@ -15,7 +15,8 @@ printf '%s\n' "$metadata" | awk -F '\t' -v revision="$revision" '
   $2 == "build" && $3 == "vcs.modified=false" { clean++ }
   END { exit !(path == 1 && vcs == 1 && rev == 1 && clean == 1) }
 ' || { echo 'HowlFrame build identity does not match the pinned clean source revision' >&2; exit 1; }
-if [[ "$("$1" --version)" != $'HowlFrame 0.4.0\nHFBC format: 2' ]]; then
+version="$("$1" --version)" || { echo 'HowlFrame version command failed' >&2; exit 1; }
+if [[ "$version" != $'HowlFrame 0.4.0\nHFBC format: 2' ]]; then
   echo 'HowlFrame runtime version or HFBC format mismatch' >&2
   exit 1
 fi
