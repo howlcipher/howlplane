@@ -746,3 +746,22 @@ def test_opencode_smoke_service_recovery_is_shared_with_execution_pool(
     decision = pool.select_resource(task(), role="planning", explicit_resource_id="opencode")
     assert decision.selected is None
     assert decision.exclusion_for("opencode").reason == availability
+
+
+def test_opencode_smoke_retains_policy_evidence_with_capacity_failure(tmp_path, monkeypatch):
+    events = [
+        {"type": "model", "model": "opencode-go/other-model"},
+        {"type": "permission.asked", "data": {"action": "write"}},
+        {"type": "error", "error": {"type": "usage_limit_reached", "status": 429}},
+    ]
+    output = "; ".join("printf '%s\\n' '" + json.dumps(event) + "'" for event in events)
+    install(tmp_path, monkeypatch, agents=["opencode"], smoke=output + "; exit 1")
+    summary = by_agent(readiness.evaluate(["opencode"], live=True, smoke_timeout=10))["opencode"]
+    smoke = summary["live_smoke"]
+    assert smoke["failure_class"] == "SESSION_LIMIT"
+    assert smoke["model_mismatch"] is True
+    assert smoke["mismatched_model"] == "opencode-go/other-model"
+    assert smoke["denied_tools"] == ["write"]
+    saved = readiness.load_cache()["opencode"]["live_smoke"]
+    assert saved["model_mismatch"] is True
+    assert saved["denied_tools"] == ["write"]

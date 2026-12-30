@@ -1537,3 +1537,33 @@ def test_opencode_retains_policy_violations_alongside_capacity_error(tmp_path, m
     assert result.metadata["model_mismatch"] is True
     assert result.metadata["mismatched_model"] == "opencode-go/deepseek-v4.1-flash#high"
     assert not result.success and result.stdout == ""
+
+
+def test_two_live_pools_preserve_shared_opencode_reset(tmp_path, monkeypatch):
+    from howlplane.control_plane.agent_registry import AgentRegistry
+    from howlplane.control_plane.config_loader import ProviderResourceSettings
+
+    registry = AgentRegistry()
+    def pool():
+        return ProviderPoolManager(
+            registry=AgentRegistry(agents=[registry.get_resource("opencode"), registry.get_resource("claude_code")]),
+            resources={"opencode": opencode_operator_settings(), "claude_code": ProviderResourceSettings()},
+            state_path=tmp_path / "capacity.json", probe_on_start=False,
+        )
+    first, second, third = pool(), pool(), pool()
+    result = _decode(monkeypatch, tmp_path, json.dumps({"type": "error", "error": {
+        "type": "usage_limit_reached", "status": 429, "retryAfterMs": 20 * 86400 * 1000,
+    }}), exit_code=1, success=False)
+    first.record_result("opencode", result)
+    deadline = first.get_resource_status("opencode").retry_after
+    # A pool initialized before the failure must refresh at selection.
+    route = third.select_resource(opencode_task(), role="planning", explicit_resource_id="opencode")
+    assert route.selected is None
+    assert route.exclusion_for("opencode").reason == "SESSION_EXHAUSTED"
+    # An unrelated state write from a pool initialized before the limit cannot erase it.
+    second.set_status("claude_code", ProviderAvailabilityStatus.AVAILABLE)
+    assert second.get_resource_status("opencode").retry_after == deadline
+    selection = second.select_resource(opencode_task(), role="planning", explicit_resource_id="opencode")
+    assert selection.selected is None
+    assert selection.exclusion_for("opencode").reason == "SESSION_EXHAUSTED"
+    assert pool().get_resource_status("opencode").retry_after == deadline

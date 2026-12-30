@@ -484,7 +484,16 @@ def run_smoke(agent: str, timeout: int, at: datetime, workspace: str | None = No
         status = "TIMED_OUT"
     else:
         status = "FAIL"
-    observed_model = (result.metadata or {}).get("model_observed")
+    metadata = result.metadata or {}
+    observed_model = metadata.get("model_observed")
+    policy_evidence = {}
+    if metadata.get("model_mismatch") is True:
+        policy_evidence["model_mismatch"] = True
+        if isinstance(metadata.get("mismatched_model"), str):
+            policy_evidence["mismatched_model"] = scrub(metadata["mismatched_model"])
+    if isinstance(metadata.get("denied_tools"), list):
+        policy_evidence["denied_tools"] = [scrub(item) for item in metadata["denied_tools"]
+                                           if isinstance(item, str)]
     # Structured identity outranks anything parsed from generated text, and an
     # opt-in provider's text is never a source of quota windows.
     opt_in = SPECS[agent].explicit_opt_in
@@ -505,6 +514,7 @@ def run_smoke(agent: str, timeout: int, at: datetime, workspace: str | None = No
             "failure_class": failure,
             "model_reported": observed_model or (None if opt_in else parse_reported_model(text)),
             "capacity_windows": capacity_windows,
+            **policy_evidence,
             **({"retry_after": retry_after} if retry_after else {}),
             "error": scrub(result.stderr.strip() or result.error_message or "") if status != "PASS" else None}
 
@@ -813,6 +823,7 @@ def summarize(agent: str, record: dict[str, Any], at: datetime | None = None) ->
                        "age_seconds": None if smoke_age is None else round(smoke_age),
                        "latency_seconds": smoke.get("latency_seconds"), "exit_code": smoke.get("exit_code"),
                        "failure_class": smoke.get("failure_class"), "model_reported": smoke.get("model_reported"),
+                       **{key: smoke[key] for key in ("model_mismatch", "mismatched_model", "denied_tools") if key in smoke},
                        **({"retry_after": smoke["retry_after"]} if smoke.get("retry_after") else {}),
                        "error": smoke.get("error")},
         "models": models,
@@ -1062,6 +1073,10 @@ def render(summaries: list[dict[str, Any]], workspace: dict[str, Any] | None = N
                      ("Live smoke", _smoke_text(summary))]
             if summary["live_smoke"].get("model_reported"):
                 rows.append(("Model seen", summary["live_smoke"]["model_reported"]))
+            if summary["live_smoke"].get("model_mismatch"):
+                rows.append(("Model mismatch", summary["live_smoke"].get("mismatched_model") or "reported"))
+            if summary["live_smoke"].get("denied_tools"):
+                rows.append(("Denied tools", ", ".join(summary["live_smoke"]["denied_tools"])))
             capacity = _capacity_text(summary["capacity"])
             rows.append(("Capacity", capacity[0]))
             rows += [("", extra) for extra in capacity[1:]]

@@ -2,6 +2,7 @@
 """Shared configurable AI resource pool, capacity, and selection authority."""
 
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -485,16 +486,75 @@ class ProviderCapacityStore:
             if isinstance(status, dict)
         }
 
+    @contextmanager
+    def _write_lock(self):
+        """Serialize read/merge/write between independent pool processes."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.with_suffix(self.path.suffix + ".lock").open("a+b") as lock:
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                if os.name == "nt":
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+
+    @staticmethod
+    def merge_opencode_recovery(state: ProviderStatus, durable: ProviderStatus) -> None:
+        """Retain a known reset window until a real post-deadline probe."""
+        from howlplane.control_plane.agent_readiness import parse_time
+
+        deadline = parse_time(durable.retry_after)
+        local_deadline = parse_time(state.retry_after)
+        reset = parse_time(state.reset_at)
+        if deadline and (not local_deadline or deadline > local_deadline):
+            if not reset or reset < deadline:
+                state.retry_after = durable.retry_after
+                if state.status != ProviderAvailabilityStatus.DISABLED:
+                    state.status = durable.status
+                    state.unavailable_reason = durable.unavailable_reason
+                state.normalized_failure_class = durable.normalized_failure_class
+                state.exhaustion_event = durable.exhaustion_event
+                state.last_failure_at = durable.last_failure_at
+        elif local_deadline and not deadline:
+            durable_reset = parse_time(durable.reset_at)
+            observed = parse_time(state.last_failure_at)
+            if durable_reset and durable_reset >= local_deadline and (not observed or durable_reset >= observed):
+                state.retry_after = None
+                if state.status != ProviderAvailabilityStatus.DISABLED:
+                    state.status = durable.status
+                    state.readiness = durable.readiness
+                    state.authentication = durable.authentication
+                    state.unavailable_reason = durable.unavailable_reason
+                state.normalized_failure_class = durable.normalized_failure_class
+                state.exhaustion_event = durable.exhaustion_event
+                state.reset_at = durable.reset_at
+
     def save(self, states: Dict[str, ProviderStatus]) -> Path:
-        return atomic_write_json(
-            self.path,
-            {
-                "schema": PROVIDER_CAPACITY_SCHEMA_VERSION,
-                "resources": {
-                    key: value.to_dict() for key, value in sorted(states.items())
-                },
-            },
-        )
+        with self._write_lock():
+            durable = self.load()
+            if "opencode" in states and "opencode" in durable:
+                self.merge_opencode_recovery(states["opencode"], durable["opencode"])
+            saved = dict(states)
+            if "opencode" not in saved and "opencode" in durable and durable["opencode"].retry_after:
+                saved["opencode"] = durable["opencode"]
+            return atomic_write_json(
+                self.path,
+                {
+                    "schema": PROVIDER_CAPACITY_SCHEMA_VERSION,
+                    "resources": {
+                        key: value.to_dict() for key, value in sorted(saved.items())
+                    },
+                }
+            )
 
 
 class ProviderPoolManager:
@@ -1353,6 +1413,8 @@ class ProviderPoolManager:
             if resource_config.enabled:
                 profile = self.registry.get_resource(resource_id)
                 state = self._provider_states[resource_id]
+                if resource_id == "opencode":
+                    self._sync_opencode_smoke_recovery(state)
                 if state.retry_after and not self._capacity_retry_due(state):
                     continue
                 if profile and not self._egress_forbidden(profile):
@@ -1481,7 +1543,11 @@ class ProviderPoolManager:
         return due.tzinfo is not None and datetime.now(timezone.utc) >= due
 
     def _sync_opencode_smoke_recovery(self, state: ProviderStatus) -> None:
-        """Import typed smoke evidence into the existing durable capacity pool."""
+        """Import typed smoke and independent execution recovery evidence."""
+        if self._store:
+            durable = self._store.load().get("opencode")
+            if durable:
+                self._store.merge_opencode_recovery(state, durable)
         from howlplane.control_plane.agent_readiness import load_cache, opencode_smoke_recovery, parse_time
 
         evidence = opencode_smoke_recovery(load_cache().get("opencode", {}))
