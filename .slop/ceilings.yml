@@ -3,5 +3,5 @@ scopes:
   python_src:
     active_clones_ceiling: 9
   python_tests:
-    active_clones_ceiling: 2
+    active_clones_ceiling: 1
 

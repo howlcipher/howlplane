@@ -178,39 +178,36 @@ def test_approval_alone_does_not_complete_without_bounded_execution(tmp_path: Pa
     assert updated_spec.current_state == "awaiting_human"
 
 
-def test_consequential_task_with_valid_receipt_completes(tmp_path: Path):
-    """
-    Proves that an approved task with a valid, verified execution receipt transitions to COMPLETE.
-    """
-    _init_git_repo(tmp_path)
-    run_dir = tmp_path / ".task_runs" / "TASK-CONSEQ-03"
-    run_dir.mkdir(parents=True, exist_ok=True)
-
-    spec = TaskSpec(
-        task_id="TASK-CONSEQ-03",
-        repository=tmp_path.name,
-        objective="Create release candidate tag via HowlChangeOps",
-        task_class="infrastructure",
-        risk_level="high",
-        human_approval_requirements=["create_release_candidate"],
-        current_state="awaiting_human",
-    )
-    spec.save_to_file(str(run_dir / "task.yaml"))
-    (run_dir / "diff.patch").write_text("", encoding="utf-8")
-
-    (run_dir / "decision_packet.md").write_text("ChangeOps Decision ID: `decision-123456`\n")
+def _approved_release_task(tmp_path, task_id, decision_id, objective, reason):
     from unittest.mock import patch
-    from howlplane.control_plane.evidence_ledger import EvidenceLedger
     from howlplane.control_plane.executor import HowlChangeOpsExecutor
 
+    _init_git_repo(tmp_path)
+    run_dir = tmp_path / ".task_runs" / task_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    TaskSpec(
+        task_id=task_id, repository=tmp_path.name, objective=objective,
+        task_class="infrastructure", risk_level="high",
+        human_approval_requirements=["create_release_candidate"],
+        current_state="awaiting_human",
+    ).save_to_file(str(run_dir / "task.yaml"))
+    (run_dir / "diff.patch").write_text("", encoding="utf-8")
+    (run_dir / "decision_packet.md").write_text(f"ChangeOps Decision ID: `{decision_id}`\n")
     with patch.object(HowlChangeOpsExecutor, "is_available", return_value=True), patch.object(
         HowlChangeOpsExecutor, "approve", return_value=(True, "confirmed")
     ):
         record = HumanLifecycleManager.approve(
-            target_repo=tmp_path, task_id="TASK-CONSEQ-03", reason="Operator approved RC",
+            target_repo=tmp_path, task_id=task_id, reason=reason,
             owner_confirmed=True, ledger=EvidenceLedger(str(tmp_path / "approval-ledger.jsonl")),
         )
     assert record.decision == "approved"
+    return run_dir
+
+
+def test_consequential_task_with_valid_receipt_completes(tmp_path: Path):
+    """A valid verified receipt transitions an approved task to complete."""
+    run_dir = _approved_release_task(tmp_path, "TASK-CONSEQ-03", "decision-123456",
+                                     "Create release candidate tag via HowlChangeOps", "Operator approved RC")
 
     # Simulate valid HowlChangeOps receipt
     fp = compute_repository_fingerprint(tmp_path, run_dir)
@@ -245,35 +242,8 @@ def test_forged_or_mismatched_receipt_fails_closed(tmp_path: Path):
     """
     Proves that a forged, failed, or mismatched execution receipt fails closed.
     """
-    _init_git_repo(tmp_path)
-    run_dir = tmp_path / ".task_runs" / "TASK-CONSEQ-04"
-    run_dir.mkdir(parents=True, exist_ok=True)
-
-    spec = TaskSpec(
-        task_id="TASK-CONSEQ-04",
-        repository=tmp_path.name,
-        objective="Create release candidate tag",
-        task_class="infrastructure",
-        risk_level="high",
-        human_approval_requirements=["create_release_candidate"],
-        current_state="awaiting_human",
-    )
-    spec.save_to_file(str(run_dir / "task.yaml"))
-    (run_dir / "diff.patch").write_text("", encoding="utf-8")
-
-    (run_dir / "decision_packet.md").write_text("ChangeOps Decision ID: `decision-999`\n")
-    from unittest.mock import patch
-    from howlplane.control_plane.evidence_ledger import EvidenceLedger
-    from howlplane.control_plane.executor import HowlChangeOpsExecutor
-
-    with patch.object(HowlChangeOpsExecutor, "is_available", return_value=True), patch.object(
-        HowlChangeOpsExecutor, "approve", return_value=(True, "confirmed")
-    ):
-        record = HumanLifecycleManager.approve(
-            target_repo=tmp_path, task_id="TASK-CONSEQ-04", reason="Operator approved",
-            owner_confirmed=True, ledger=EvidenceLedger(str(tmp_path / "approval-ledger.jsonl")),
-        )
-    assert record.decision == "approved"
+    run_dir = _approved_release_task(tmp_path, "TASK-CONSEQ-04", "decision-999",
+                                     "Create release candidate tag", "Operator approved")
 
     # 1. Receipt with failed verification status
     bad_receipt = ExecutionReceipt(

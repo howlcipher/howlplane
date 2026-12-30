@@ -854,7 +854,7 @@ class HumanLifecycleManager:
                 or (relay_required and existing.relay_status != "succeeded")
             ):
                 raise StaleApprovalError("Existing approval no longer matches reviewed evidence.")
-            if repeated or cls.approval_effective(existing):
+            if repeated or (relay_required and cls.approval_effective(existing)):
                 return run_dir, task_spec, None, None, None, None, relay_required
 
         return run_dir, task_spec, current_fp, dp_sha, triggers, changeops_dec_id, relay_required
