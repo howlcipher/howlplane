@@ -6,7 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
-- OpenCode metadata probes now share the temporary policy and empty directory used for standalone execution. Structured subscription, rate, authentication, network, service and model failures retain their distinct classifications. Bounded provider-reported reset intervals pause repeated live readiness smokes, including long subscription windows. Campaign resume preserves active cooldowns and readiness smoke respects shared execution-pool evidence; tool activity in nested or namespaced events remains denied.
+- OpenCode metadata probes now share the temporary policy and empty directory used for standalone execution. Structured subscription, rate, authentication, network, service and model failures retain their distinct classifications. Bounded provider-reported reset intervals pause repeated live readiness smokes, including long subscription windows. Campaign resume preserves active cooldowns and readiness smoke respects shared execution-pool evidence and execution routing imports typed smoke recovery observations; tool activity in nested or namespaced events remains denied.
 
 
 - OpenCode planning now uses the documented Go chat-completions base URL and accepts the assistant message shape emitted by the installed CLI. When the CLI omits model identity, a read-only session API lookup verifies it before success is recorded. The fixed synthetic smoke passes with the exact configured Kimi model and variant.

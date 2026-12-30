@@ -685,6 +685,11 @@ def test_opencode_observed_subscription_reset_blocks_repeated_smokes(tmp_path, m
     assert first["live_smoke"]["model_reported"] == "opencode-go/kimi-k3.1-pro#high"
     assert readiness.parse_time(first["capacity"]["reset_at"]) >= reset
     assert len(smokes(log)) == 1
+    from tests._opencode_fixtures import configured_pool, task
+    pool = configured_pool()
+    selection = pool.select_resource(task(), role="planning", explicit_resource_id="opencode")
+    assert selection.selected is None
+    assert selection.exclusion_for("opencode").reason == "SESSION_EXHAUSTED"
     monkeypatch.setattr(readiness, "now", lambda: reset - timedelta(seconds=1))
     again = by_agent(readiness.evaluate(["opencode"], live=True, refresh=True))["opencode"]
     assert again["capacity"]["state"] == "SESSION_EXHAUSTED"
@@ -719,3 +724,25 @@ def test_opencode_live_doctor_respects_shared_execution_pool_cooldown(tmp_path, 
     assert summary["capacity"]["source"] == "provider pool"
     assert readiness.parse_time(summary["capacity"]["reset_at"]) == reset
     assert not smokes(log)
+
+@pytest.mark.parametrize("kind,status,classification,availability", [
+    ("service_unavailable", 503, "PROVIDER_UNAVAILABLE", "UNAVAILABLE"),
+    ("network_error", None, "TRANSPORT_UNAVAILABLE", "UNREACHABLE"),
+])
+def test_opencode_smoke_service_recovery_is_shared_with_execution_pool(
+    tmp_path, monkeypatch, kind, status, classification, availability,
+):
+    from tests._opencode_fixtures import configured_pool, task
+
+    error = json.dumps({"type": "error", "error": {"type": kind, "status": status, "retryAfterMs": 60000}})
+    log = install(tmp_path, monkeypatch, agents=["opencode"], smoke=f"printf '%s\\n' '{error}'; exit 1")
+    summary = by_agent(readiness.evaluate(["opencode"], live=True, refresh=True))["opencode"]
+    assert summary["live_smoke"]["failure_class"] == classification
+    assert summary["live_smoke"]["retry_after"]
+    assert summary["capacity"]["state"] == "UNKNOWN"
+    readiness.evaluate(["opencode"], live=True, refresh=True)
+    assert len(smokes(log)) == 1
+    pool = configured_pool()
+    decision = pool.select_resource(task(), role="planning", explicit_resource_id="opencode")
+    assert decision.selected is None
+    assert decision.exclusion_for("opencode").reason == availability

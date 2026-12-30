@@ -121,9 +121,12 @@ quota exhaustion and up to 24 hours for transient rate, network or service
 failures. Authentication and model eligibility remain separate operator and
 capability checks. Generated text and watchdog prose cannot set these intervals.
 A known active OpenCode readiness or durable execution-pool cooldown suppresses
-another smoke even when `--refresh` is used. Campaign resume preserves active
-cooldowns, and an advisory route cannot re-admit an elapsed cooldown without
-a readiness probe. Once the window has elapsed, a new explicit smoke
+another smoke even when `--refresh` is used. The execution pool imports typed
+native smoke recovery evidence from the durable readiness cache before selection,
+so observing exhaustion in doctor cannot be bypassed by starting a new planning
+task. Service and network recovery intervals remain distinct from allowance
+exhaustion. Campaign resume preserves active cooldowns, and an advisory route
+cannot re-admit an elapsed cooldown without a readiness probe. Once the window has elapsed, a new explicit smoke
 still requires current entitlement, disabled overflow, privacy, region and
 model evidence. No automatic model or provider substitution occurs.
 

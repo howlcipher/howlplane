@@ -51,6 +51,11 @@ LIMIT_SECONDS = {
     "RATE_LIMITED": _POLICY.cooldown_seconds,
 }
 FAILURE_TO_CAPACITY = {"QUOTA_EXHAUSTED": "QUOTA_EXHAUSTED", "SESSION_LIMIT": "SESSION_EXHAUSTED", "RATE_LIMITED": "RATE_LIMITED"}
+OPENCODE_RECOVERY_STATES = {
+    **FAILURE_TO_CAPACITY,
+    "PROVIDER_UNAVAILABLE": "UNAVAILABLE",
+    "TRANSPORT_UNAVAILABLE": "UNREACHABLE",
+}
 EMAIL = re.compile(r"[\w.%+-]+@[\w-]+(?:\.[\w-]+)+")
 # Cursor and Devin refuse an untrusted directory until it is trusted. That is a
 # fact about the directory, not the agent: a smoke in a fresh directory proves
@@ -484,17 +489,23 @@ def run_smoke(agent: str, timeout: int, at: datetime, workspace: str | None = No
     # opt-in provider's text is never a source of quota windows.
     opt_in = SPECS[agent].explicit_opt_in
     capacity_windows = None if opt_in else parse_capacity_windows(text)
-    if agent == "opencode" and failure in FAILURE_TO_CAPACITY:
+    retry_after = None
+    if agent == "opencode" and failure in OPENCODE_RECOVERY_STATES:
         retry_seconds = (result.metadata or {}).get(PROVIDER_RETRY_AFTER_SECONDS_KEY)
         max_retry = (OPENCODE_SUBSCRIPTION_RETRY_MAX_SECONDS
                      if failure in ("SESSION_LIMIT", "QUOTA_EXHAUSTED")
                      else OPENCODE_TRANSIENT_RETRY_MAX_SECONDS)
-        if type(retry_seconds) is int and 0 <= retry_seconds <= max_retry:
-            capacity_windows = {"reset_at": iso(at + timedelta(seconds=retry_seconds + latency))}
+        reported = type(retry_seconds) is int and 0 <= retry_seconds <= max_retry
+        if not reported:
+            retry_seconds = LIMIT_SECONDS.get(OPENCODE_RECOVERY_STATES[failure], _POLICY.cooldown_seconds)
+        retry_after = iso(at + timedelta(seconds=retry_seconds + (latency if reported else 0)))
+        if reported and failure in FAILURE_TO_CAPACITY:
+            capacity_windows = {"reset_at": retry_after}
     return {"observed_at": iso(at), "status": status, "exit_code": result.exit_code, "latency_seconds": latency,
             "failure_class": failure,
             "model_reported": observed_model or (None if opt_in else parse_reported_model(text)),
             "capacity_windows": capacity_windows,
+            **({"retry_after": retry_after} if retry_after else {}),
             "error": scrub(result.stderr.strip() or result.error_message or "") if status != "PASS" else None}
 
 
@@ -675,6 +686,32 @@ def active_limits(record: dict[str, Any], at: datetime | None = None) -> list[di
             if (parse_time(item.get("expires_at")) or moment) > moment]
 
 
+def opencode_smoke_recovery(record: dict[str, Any]) -> dict[str, Any] | None:
+    """Typed durable observation from a native smoke, never generated prose."""
+    if not isinstance(record, dict):
+        return None
+    smoke = record.get("live_smoke") or {}
+    if not isinstance(smoke, dict):
+        return None
+    failure = smoke.get("failure_class")
+    if not isinstance(failure, str):
+        return None
+    observed = parse_time(smoke.get("observed_at"))
+    expires = parse_time(smoke.get("retry_after"))
+    if expires is None and failure in FAILURE_TO_CAPACITY:
+        # Older caches stored the deadline inside the capacity limit.
+        expires = max(
+            (parsed for item in record.get("limits", [])
+             if isinstance(item, dict) and item.get("source") == "live smoke" and item.get("reason") == failure
+             and (parsed := parse_time(item.get("expires_at"))) is not None),
+            default=None,
+        )
+    if failure not in OPENCODE_RECOVERY_STATES or observed is None or expires is None or expires < observed:
+        return None
+    return {"reason": failure, "state": OPENCODE_RECOVERY_STATES[failure],
+            "observed_at": iso(observed), "expires_at": iso(expires)}
+
+
 def refresh_opencode_pool_limit(record: dict[str, Any], moment: datetime) -> None:
     """Share the durable execution-pool cooldown with explicit readiness smoke."""
     from howlplane.control_plane.synthesis.provider_pool import (
@@ -776,6 +813,7 @@ def summarize(agent: str, record: dict[str, Any], at: datetime | None = None) ->
                        "age_seconds": None if smoke_age is None else round(smoke_age),
                        "latency_seconds": smoke.get("latency_seconds"), "exit_code": smoke.get("exit_code"),
                        "failure_class": smoke.get("failure_class"), "model_reported": smoke.get("model_reported"),
+                       **({"retry_after": smoke["retry_after"]} if smoke.get("retry_after") else {}),
                        "error": smoke.get("error")},
         "models": models,
         "capacity": capacity,
@@ -813,8 +851,10 @@ def evaluate(agents: Iterable[str] | None = None, live: bool = False, refresh: b
         due = []
         for agent in selected:
             record = cache[agent]
+            smoke_recovery = opencode_smoke_recovery(record) if agent == "opencode" else None
             if agent == "opencode" and (
                 agents is None or active_limits(record, moment) or record.get("capacity_probe_blocked")
+                or (smoke_recovery and parse_time(smoke_recovery["expires_at"]) > moment)
             ):
                 # OpenCode requires explicit selection and an elapsed capacity
                 # window. Refresh does not authorize another known-failed call.
@@ -871,7 +911,7 @@ def evaluate(agents: Iterable[str] | None = None, live: bool = False, refresh: b
                     model = None
                 record["limits"] = [item for item in record.get("limits", []) if item.get("model") != model] + [
                     limit_entry(FAILURE_TO_CAPACITY[failure], "model" if model else "agent", model, "live smoke",
-                                moment, reset_at=(smoke.get("capacity_windows") or {}).get("reset_at"), reason=failure)]
+                                moment, reset_at=smoke.get("retry_after") or (smoke.get("capacity_windows") or {}).get("reset_at"), reason=failure)]
             if failure == "AUTHENTICATION_REQUIRED":
                 record["auth"] = {"observed_at": iso(moment), "authenticated": False, "source": "live smoke",
                                   "detail": "the smoke invocation required authentication"}

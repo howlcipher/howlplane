@@ -1510,3 +1510,30 @@ def test_opencode_nested_tool_after_completion_is_still_denied(tmp_path, monkeyp
     )
     assert not result.success and result.stdout == ""
     assert result.metadata["provider_failure_class"] == "EXECUTION_PERMISSION_REQUIRED"
+
+@pytest.mark.parametrize("kind,status,expected", [
+    ("service_unavailable", 503, "UNAVAILABLE"),
+    ("network_error", None, "UNREACHABLE"),
+])
+def test_opencode_active_transient_retry_survives_local_readiness(kind, status, expected, tmp_path, monkeypatch):
+    result = _decode(monkeypatch, tmp_path, json.dumps({"type": "error", "error": {
+        "type": kind, "status": status, "retryAfterMs": 60000,
+    }}), exit_code=1, success=False)
+    pool = configured_pool()
+    pool.record_result("opencode", result)
+    pool.set_status("opencode", ProviderAvailabilityStatus.AVAILABLE)
+    decision = pool.select_resource(opencode_task(), role="planning", explicit_resource_id="opencode")
+    assert decision.selected is None and decision.exclusion_for("opencode").reason == expected
+
+
+def test_opencode_retains_policy_violations_alongside_capacity_error(tmp_path, monkeypatch):
+    result = _decode(monkeypatch, tmp_path,
+        '{"type":"model","model":"opencode-go/deepseek-v4.1-flash#high"}\n'
+        '{"type":"session.tool_call.started","data":{"part":{"type":"tool"}}}\n'
+        '{"type":"error","error":{"type":"usage_limit_reached","status":429}}\n',
+        exit_code=1, success=False)
+    assert result.metadata["provider_failure_class"] == "SESSION_LIMIT"
+    assert result.metadata["denied_tools"] == ["tool"]
+    assert result.metadata["model_mismatch"] is True
+    assert result.metadata["mismatched_model"] == "opencode-go/deepseek-v4.1-flash#high"
+    assert not result.success and result.stdout == ""

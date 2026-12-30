@@ -545,6 +545,9 @@ class ProviderPoolManager:
         )
         self._validate_configuration()
         self._initialize_states(probe_on_start=probe_on_start)
+        opencode = self._provider_states.get("opencode")
+        if opencode and opencode.status != ProviderAvailabilityStatus.DISABLED:
+            self._sync_opencode_smoke_recovery(opencode)
 
     @classmethod
     def from_settings(
@@ -1450,6 +1453,9 @@ class ProviderPoolManager:
                 "SESSION_LIMIT": "SESSION_EXHAUSTED",
                 "QUOTA_EXHAUSTED": "QUOTA_EXHAUSTED",
                 "RATE_LIMITED": "RATE_LIMITED",
+                "PROVIDER_UNAVAILABLE": "UNAVAILABLE",
+                "TRANSPORT_UNAVAILABLE": "UNREACHABLE",
+                "PROVIDER_STALLED": "UNAVAILABLE",
             }.get(state.normalized_failure_class)
             if retained:
                 return retained
@@ -1474,6 +1480,32 @@ class ProviderPoolManager:
             return False
         return due.tzinfo is not None and datetime.now(timezone.utc) >= due
 
+    def _sync_opencode_smoke_recovery(self, state: ProviderStatus) -> None:
+        """Import typed smoke evidence into the existing durable capacity pool."""
+        from howlplane.control_plane.agent_readiness import load_cache, opencode_smoke_recovery, parse_time
+
+        evidence = opencode_smoke_recovery(load_cache().get("opencode", {}))
+        if evidence is None:
+            return
+        observed = parse_time(evidence["observed_at"])
+        expires = parse_time(evidence["expires_at"])
+        last_success = parse_time(state.last_success_at)
+        last_reset = parse_time(state.reset_at)
+        if last_success and last_success >= observed:
+            return
+        if last_reset and last_reset >= expires:
+            return
+        if state.retry_after:
+            existing = parse_time(state.retry_after)
+            if existing is None or existing >= expires:
+                return
+        state.retry_after = evidence["expires_at"]
+        state.status = ProviderAvailabilityStatus(evidence["state"])
+        state.normalized_failure_class = evidence["reason"]
+        state.unavailable_reason = evidence["reason"]
+        state.last_failure_at = evidence["observed_at"]
+        self._persist()
+
     def _recover_capacity_if_due(
         self,
         resource_id: str,
@@ -1488,6 +1520,7 @@ class ProviderPoolManager:
         state.normalized_failure_class = None
         state.status = ProviderAvailabilityStatus.UNKNOWN
         self._apply_readiness(resource_id, profile, state)
+        state.reset_at = datetime.now(timezone.utc).isoformat()
         self._persist()
 
     def _recommend(
@@ -1708,6 +1741,8 @@ class ProviderPoolManager:
             if task_forbids_egress and profile.locality != ResourceLocality.LOCAL.value:
                 exclude(profile, "TASK_EGRESS_FORBIDDEN", "egress_policy")
                 continue
+            if resource_id == "opencode":
+                self._sync_opencode_smoke_recovery(state)
             self._recover_capacity_if_due(resource_id, profile, state)
             self._recheck_missing_executable(resource_id, profile, state)
             if state.readiness in {

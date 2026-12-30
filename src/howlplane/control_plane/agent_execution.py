@@ -1844,6 +1844,9 @@ class OpenCodeBackend(SubprocessAgentBackend):
         result.success = False
         result.error_message = "OpenCode selected a different model than configured"
         result.metadata[PROVIDER_FAILURE_CLASS_KEY] = "CAPABILITY_FAILURE"
+        result.metadata["model_mismatch"] = True
+        if result.metadata.get("model_observed"):
+            result.metadata.setdefault("mismatched_model", result.metadata["model_observed"])
         return result
 
     @classmethod
@@ -1931,6 +1934,7 @@ class OpenCodeBackend(SubprocessAgentBackend):
             model_observed = observed_full
             if observed_full != model_id:
                 model_mismatch = True
+                result.metadata.setdefault("mismatched_model", observed_full)
 
         for line in raw_stdout.splitlines():
             if not line.strip():
@@ -2022,6 +2026,7 @@ class OpenCodeBackend(SubprocessAgentBackend):
                     model_observed = observed
                     if observed != model_id:
                         model_mismatch = True
+                        result.metadata.setdefault("mismatched_model", observed)
             elif event_type == "session.model.selected":
                 observe_model(data.get("model"))
             elif event_type in {"assistant", "message"}:
@@ -2100,6 +2105,11 @@ class OpenCodeBackend(SubprocessAgentBackend):
             result.stdout = "".join(text_parts)
         if model_observed:
             result.metadata["model_observed"] = model_observed
+        if model_mismatch:
+            result.metadata["model_mismatch"] = True
+        if denied_tools:
+            result.metadata[TOOL_PERMISSION_KEY] = TOOL_PERMISSION_DENIED
+            result.metadata["denied_tools"] = sorted(denied_tools)
         if structured_error is not None:
             # Provider prose is never retained: the class and bounded numbers
             # are the evidence, not the provider's message.
