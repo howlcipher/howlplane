@@ -757,6 +757,9 @@ class HumanLifecycleManager:
             native_artifact = bool(existing.changeops_decision_id and
                                    HowlChangeOpsExecutor().approval_artifact_exists(
                                        existing.changeops_decision_id, target_repo))
+            if native_artifact and not existing.reconciliation_required:
+                existing.reconciliation_required = True
+                existing.save_to_file(run_dir / "human_decision.json")
             if (existing.reconciliation_required or native_artifact
                     or existing.relay_status in ("pending", "interrupted", "error", "succeeded", "stale", "unknown")):
                 if ledger:
@@ -1090,13 +1093,11 @@ class HumanLifecycleManager:
             if record.rejection_audit_pending:
                 if ledger is None:
                     raise HumanLifecycleError("Rejection audit is incomplete; retry with the audit ledger.")
-                recorded = any(
-                    entry.action == "human_rejection"
-                    and entry.metadata.get("decision_timestamp") == record.timestamp
-                    for entry in ledger.get_task_entries(task_id)
-                )
-                if not recorded:
-                    ledger.append_entry(EvidenceEntry(
+                recorded = next((entry for entry in ledger.get_task_entries(task_id)
+                                 if entry.action == "human_rejection"
+                                 and entry.metadata.get("decision_timestamp") == record.timestamp), None)
+                if recorded is None:
+                    recorded = EvidenceEntry(
                         task_id=task_id,
                         agent_id="human_operator",
                         action="human_rejection",
@@ -1106,7 +1107,9 @@ class HumanLifecycleManager:
                         metadata={"reason": record.reason, "operator_source": record.operator_source,
                                   "decision_timestamp": record.timestamp,
                                   "prior_relay_status": record.relay_status, "prior_relay_error": record.relay_error},
-                    ))
+                    )
+                    ledger.append_entry(recorded)
+                ledger.sync_entry(recorded.entry_id)
                 record.rejection_audit_pending = False
                 record.save_to_file(run_dir / "human_decision.json")
 

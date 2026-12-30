@@ -1050,3 +1050,54 @@ def test_rejection_retry_repairs_persisted_state_and_audit(tmp_path, monkeypatch
     assert not record.rejection_audit_pending
     assert TaskSpec.load_from_file(str(run_dir / "task.yaml")).current_state == "failed"
     assert len([entry for entry in ledger.get_task_entries(run_dir.name) if entry.action == "human_rejection"]) == 1
+
+
+def test_inaccessible_native_approval_cannot_be_treated_as_absent(tmp_path, monkeypatch):
+    from howlplane.control_plane.executor import HowlChangeOpsExecutor
+
+    _init_git_repo(tmp_path)
+    run_dir = _create_awaiting_human_task_run(tmp_path, "TASK-UNREADABLE-APPROVAL")
+    with (run_dir / "decision_packet.md").open("a") as packet:
+        packet.write("ChangeOps Decision ID: `decision-unreadable`\n")
+    ledger = EvidenceLedger(str(tmp_path / "ledger.jsonl"))
+    native = tmp_path / ".howlchangeops" / "approvals" / "decision-unreadable.json"
+    lstat = Path.lstat
+    def denied(path, *args, **kwargs):
+        if path == native:
+            raise PermissionError("private filesystem detail")
+        return lstat(path, *args, **kwargs)
+    monkeypatch.setattr(HowlChangeOpsExecutor, "is_available", lambda self: True)
+    monkeypatch.setattr(HowlChangeOpsExecutor, "approve",
+                        lambda *a, **kw: (False, "APPROVAL_KEY_MISSING: approval key unavailable"))
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "lstat", denied)
+        pending = HumanLifecycleManager.approve(tmp_path, run_dir.name, owner_confirmed=True, ledger=ledger)
+        assert pending.reconciliation_required
+    for action in (HumanLifecycleManager.approve, HumanLifecycleManager.reject):
+        with pytest.raises(ApprovalRequiredError, match="reconciliation required"):
+            action(tmp_path, run_dir.name, ledger=ledger)
+
+
+def test_rejection_audit_retry_requires_successful_sync(tmp_path, monkeypatch):
+    import os
+
+    _init_git_repo(tmp_path)
+    run_dir = _create_awaiting_human_task_run(tmp_path, "TASK-REJECT-SYNC")
+    ledger = EvidenceLedger(str(tmp_path / "ledger.jsonl"))
+    fsync = os.fsync
+    def fail_ledger_sync(fd):
+        target = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        if target == ledger.ledger_file:
+            raise OSError("audit sync failed")
+        return fsync(fd)
+    if not Path("/proc/self/fd").is_dir():
+        pytest.skip("requires Linux file descriptor inspection")
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", fail_ledger_sync)
+        for _ in range(2):
+            with pytest.raises(OSError, match="audit sync failed"):
+                HumanLifecycleManager.reject(tmp_path, run_dir.name, ledger=ledger)
+            assert HumanLifecycleManager.load_decision(run_dir).rejection_audit_pending
+    record = HumanLifecycleManager.reject(tmp_path, run_dir.name, ledger=ledger)
+    assert not record.rejection_audit_pending
+    assert len([entry for entry in ledger.get_task_entries(run_dir.name) if entry.action == "human_rejection"]) == 1

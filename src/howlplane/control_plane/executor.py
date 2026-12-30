@@ -394,7 +394,14 @@ class HowlChangeOpsExecutor(AuthorityExecutor):
         if not isinstance(decision_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", decision_id):
             return True
         path = Path(repo_path).resolve() / ".howlchangeops" / "approvals" / f"{decision_id}.json"
-        return os.path.lexists(path)
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            # An inaccessible native artifact is not evidence of absence.
+            return True
+        return True
 
     def has_approval(self, decision_id: str, repo_path: Union[str, Path]) -> bool:
         """Whether HowlChangeOps holds an approval file for decision_id (it verifies the signature on execute)."""

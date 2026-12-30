@@ -10,7 +10,7 @@ size threshold. Rotation never drops history: every read returns the archived
 segments, oldest first, followed by the active file.
 """
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field, asdict, fields
 from datetime import datetime, timedelta, timezone
 import functools
@@ -453,6 +453,27 @@ class EvidenceLedger:
         if skipped:
             _LOG.warning("%s: skipped %d malformed evidence line(s); run `howlplane doctor`", self.ledger_file, skipped)
         return entries
+
+    def sync_entry(self, entry_id: str) -> None:
+        """Confirm durability of a readable entry after an interrupted append."""
+        with closing(self._lines()) as lines:
+            for segment, _, raw in lines:
+                try:
+                    record = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(record, dict) or record.get("entry_id") != entry_id:
+                    continue
+                # _lines holds the shared rotation lock until it closes.
+                fd = os.open(self.ledger_file.parent / segment, os.O_RDWR)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                if fcntl is not None:
+                    _fsync_directory(self.ledger_file.parent)
+                return
+        raise OSError("Rejection audit entry no longer available")
 
     def get_task_entries(self, task_id: str) -> List[EvidenceEntry]:
         """Retrieves all evidence entries associated with a specific task_id."""
