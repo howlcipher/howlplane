@@ -1567,3 +1567,37 @@ def test_two_live_pools_preserve_shared_opencode_reset(tmp_path, monkeypatch):
     assert selection.selected is None
     assert selection.exclusion_for("opencode").reason == "SESSION_EXHAUSTED"
     assert pool().get_resource_status("opencode").retry_after == deadline
+
+
+def test_overlapping_success_cannot_clear_smoke_subscription_reset(tmp_path, monkeypatch):
+    from howlplane.control_plane import agent_readiness as readiness
+    from tests._opencode_fixtures import configured_pool
+
+    pool = configured_pool()
+    moment = datetime.now(timezone.utc)
+    readiness.save_cache({"opencode": {"live_smoke": {
+        "observed_at": (moment - timedelta(seconds=1)).isoformat(),
+        "failure_class": "SESSION_LIMIT", "status": "FAIL",
+        "retry_after": (moment + timedelta(days=20)).isoformat(),
+    }}})
+    pool.record_result("opencode", AgentExecutionResult(
+        agent_id="opencode", role="planning", command="fixture", exit_code=0,
+        stdout="", stderr="", duration_seconds=1, success=True,
+    ))
+    route = pool.select_resource(opencode_task(), role="planning", explicit_resource_id="opencode")
+    assert route.selected is None
+    assert route.exclusion_for("opencode").reason == "SESSION_EXHAUSTED"
+
+
+@pytest.mark.parametrize("failure", ["PROVIDER_UNAVAILABLE", "TRANSPORT_UNAVAILABLE"])
+def test_elapsed_opencode_recovery_still_blocks_read_only_route(failure):
+    from tests._opencode_fixtures import configured_pool
+
+    pool = configured_pool()
+    state = pool.get_resource_status("opencode")
+    state.status = ProviderAvailabilityStatus.UNKNOWN
+    state.normalized_failure_class = failure
+    state.retry_after = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+    pool.read_only = True
+    route = pool.select_resource(opencode_task(), role="planning", explicit_resource_id="opencode")
+    assert route.selected is None

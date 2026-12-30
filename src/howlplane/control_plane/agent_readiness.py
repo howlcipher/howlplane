@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from howlplane.control_plane import workspace_trust
-from howlplane.control_plane.atomic_io import load_schema_section, private_state_path, write_private_json
+from howlplane.control_plane.atomic_io import load_schema_section, private_state_path, write_private_json, state_file_lock
 from howlplane.control_plane.config_loader import ProviderPolicySettings
 
 SCHEMA = "howlplane.agent_readiness/v1"
@@ -528,8 +528,38 @@ def load_cache() -> dict[str, Any]:
     return load_schema_section(cache_path(), SCHEMA, "agents")
 
 
+def _merge_opencode_recovery(record: dict[str, Any], durable: dict[str, Any]) -> None:
+    """Preserve a durable recovery window against stale readiness snapshots."""
+    recovery = opencode_smoke_recovery(durable)
+    if recovery is None:
+        return
+    deadline = parse_time(recovery["expires_at"])
+    candidate = opencode_smoke_recovery(record)
+    if candidate and parse_time(candidate["expires_at"]) >= deadline:
+        return
+    smoke = record.get("live_smoke") or {}
+    observed = parse_time(smoke.get("observed_at"))
+    if observed and observed >= deadline and smoke.get("status") == "PASS":
+        return
+    record["live_smoke"] = durable["live_smoke"]
+    current_limits = record.get("limits", [])
+    for limit in durable.get("limits", []):
+        if limit.get("source") == "live smoke" and limit.get("reason") == recovery["reason"]:
+            current_limits = [item for item in current_limits if item.get("reason") != limit["reason"]] + [limit]
+    record["limits"] = current_limits
+
+
 def save_cache(agents: dict[str, Any]) -> None:
-    write_private_json(cache_path(), {"schema": SCHEMA, "agents": agents})
+    path = cache_path()
+    with state_file_lock(path):
+        durable = load_cache()
+        if "opencode" in durable:
+            if "opencode" in agents:
+                _merge_opencode_recovery(agents["opencode"], durable["opencode"])
+            else:
+                agents["opencode"] = durable["opencode"]
+        durable.update(agents)
+        write_private_json(path, {"schema": SCHEMA, "agents": durable})
 
 
 def _update_cache(agent: str, mutate: Callable[[dict[str, Any]], None]) -> None:
@@ -862,6 +892,8 @@ def evaluate(agents: Iterable[str] | None = None, live: bool = False, refresh: b
         due = []
         for agent in selected:
             record = cache[agent]
+            if agent == "opencode":
+                _merge_opencode_recovery(record, load_cache().get("opencode", {}))
             smoke_recovery = opencode_smoke_recovery(record) if agent == "opencode" else None
             if agent == "opencode" and (
                 agents is None or active_limits(record, moment) or record.get("capacity_probe_blocked")

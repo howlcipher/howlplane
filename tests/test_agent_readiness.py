@@ -765,3 +765,26 @@ def test_opencode_smoke_retains_policy_evidence_with_capacity_failure(tmp_path, 
     saved = readiness.load_cache()["opencode"]["live_smoke"]
     assert saved["model_mismatch"] is True
     assert saved["denied_tools"] == ["write"]
+
+
+def test_stale_readiness_writer_preserves_newer_opencode_recovery(tmp_path, monkeypatch):
+    from tests._opencode_fixtures import configured_pool, task
+
+    incident = datetime(2026, 12, 29, tzinfo=timezone.utc)
+    reset = incident + timedelta(days=20)
+    error = json.dumps({"type": "error", "error": {
+        "type": "usage_limit_reached", "status": 429, "retryAfterMs": 20 * 86400 * 1000,
+    }})
+    log = install(tmp_path, monkeypatch, agents=["opencode"], smoke=f"printf '%s\\n' '{error}'; exit 1")
+    monkeypatch.setattr(readiness, "now", lambda: incident)
+    stale = readiness.load_cache()
+    readiness.evaluate(["opencode"], live=True, smoke_timeout=10)
+    stale["claude_code"] = {"local": {"observed_at": readiness.iso(incident)}}
+    readiness.save_cache(stale)
+    saved = readiness.load_cache()["opencode"]
+    assert readiness.parse_time(readiness.opencode_smoke_recovery(saved)["expires_at"]) >= reset
+    readiness.evaluate(["opencode"], live=True, refresh=True, smoke_timeout=10)
+    assert len(smokes(log)) == 1
+    route = configured_pool().select_resource(task(), role="planning", explicit_resource_id="opencode")
+    assert route.selected is None
+    assert route.exclusion_for("opencode").reason == "SESSION_EXHAUSTED"

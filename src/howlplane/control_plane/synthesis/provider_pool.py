@@ -2,7 +2,6 @@
 """Shared configurable AI resource pool, capacity, and selection authority."""
 
 from collections import OrderedDict
-from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -39,7 +38,7 @@ from howlplane.control_plane.agent_execution import (
 )
 from howlplane.control_plane.agent_registry import AgentProfile, AgentRegistry
 from howlplane.control_plane.provider_execution_profile import is_mutating_role
-from howlplane.control_plane.atomic_io import atomic_write_json, safe_load_json
+from howlplane.control_plane.atomic_io import atomic_write_json, safe_load_json, state_file_lock
 from howlplane.control_plane.resource_models import (
     AuthenticationStatus,
     BackendReadiness,
@@ -486,27 +485,6 @@ class ProviderCapacityStore:
             if isinstance(status, dict)
         }
 
-    @contextmanager
-    def _write_lock(self):
-        """Serialize read/merge/write between independent pool processes."""
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.with_suffix(self.path.suffix + ".lock").open("a+b") as lock:
-            if os.name == "nt":
-                import msvcrt
-                lock.seek(0)
-                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(lock, fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                if os.name == "nt":
-                    lock.seek(0)
-                    msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    fcntl.flock(lock, fcntl.LOCK_UN)
-
     @staticmethod
     def merge_opencode_recovery(state: ProviderStatus, durable: ProviderStatus) -> None:
         """Retain a known reset window until a real post-deadline probe."""
@@ -539,7 +517,7 @@ class ProviderCapacityStore:
                 state.reset_at = durable.reset_at
 
     def save(self, states: Dict[str, ProviderStatus]) -> Path:
-        with self._write_lock():
+        with state_file_lock(self.path):
             durable = self.load()
             if "opencode" in states and "opencode" in durable:
                 self.merge_opencode_recovery(states["opencode"], durable["opencode"])
@@ -1508,7 +1486,7 @@ class ProviderPoolManager:
         general = self._capacity_exclusion(state.status)
         if general:
             return general
-        if state.retry_after and not self._capacity_retry_due(state):
+        if state.retry_after and (not self._capacity_retry_due(state) or (normalized == "opencode" and self.read_only)):
             # A metadata probe may have replaced the availability label without
             # proving that the recorded subscription window has reset.
             retained = {
@@ -1553,12 +1531,8 @@ class ProviderPoolManager:
         evidence = opencode_smoke_recovery(load_cache().get("opencode", {}))
         if evidence is None:
             return
-        observed = parse_time(evidence["observed_at"])
         expires = parse_time(evidence["expires_at"])
-        last_success = parse_time(state.last_success_at)
         last_reset = parse_time(state.reset_at)
-        if last_success and last_success >= observed:
-            return
         if last_reset and last_reset >= expires:
             return
         if state.retry_after:
