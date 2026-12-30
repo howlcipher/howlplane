@@ -243,6 +243,20 @@ class HumanDecisionPacket(DataClassSerializationMixin):
 *Awaiting explicit human approval. Lack of response is treated as DENIED (fail-closed).*
 """
 
+    def persist(self, run_dir: Path, task_spec: TaskSpec) -> None:
+        """Bind the reviewed presentation to durable task state before showing it."""
+        from howlplane.control_plane.atomic_io import atomic_write_text
+
+        markdown = self.render_markdown()
+        task_spec.metadata["approval_packet"] = {
+            "sha256": hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
+            "changeops_decision_id": self.changeops_decision_id,
+            "relay_required": bool(self.changeops_decision_id or self.executor_id == "howlchangeops"),
+        }
+        task_spec.save_to_file(run_dir / "task.yaml")
+        atomic_write_text(run_dir / "decision_packet.md", markdown)
+
+
 
 @dataclass
 class BoundaryCheckResult:
@@ -566,6 +580,7 @@ class HumanDecisionRecord(DataClassSerializationMixin):
     authorization_guarantee: Optional[str] = None
     relay_status: str = "not_required"
     relay_error: Optional[str] = None
+    relay_required: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -596,6 +611,7 @@ class HumanDecisionRecord(DataClassSerializationMixin):
             authorization_guarantee=data.get("authorization_guarantee"),
             relay_status=data.get("relay_status", "unknown" if data.get("changeops_decision_id") else "not_required"),
             relay_error=data.get("relay_error"),
+            relay_required=data.get("relay_required", bool(data.get("changeops_decision_id"))),
         )
 
 
@@ -708,7 +724,7 @@ class HumanLifecycleManager:
     @staticmethod
     def approval_effective(record: HumanDecisionRecord) -> bool:
         return record.decision == "approved" and (
-            not record.changeops_decision_id or record.relay_status == "succeeded"
+            not (record.relay_required or record.changeops_decision_id) or record.relay_status == "succeeded"
         )
 
     @classmethod
@@ -718,7 +734,7 @@ class HumanLifecycleManager:
         task_id: str,
         decision: str,
         reason: Optional[str] = None,
-    ) -> Tuple[Path, TaskSpec, RepositoryStateFingerprint, Optional[str], List[str], Optional[str]]:
+    ) -> Tuple[Path, TaskSpec, RepositoryStateFingerprint, Optional[str], List[str], Optional[str], bool]:
         run_dir = cls.get_run_dir(target_repo, task_id)
         if not run_dir.is_dir() or not (run_dir / "task.yaml").is_file():
             raise TaskRunNotFoundError(f"Task run '{task_id}' not found in {target_repo}/.task_runs")
@@ -741,12 +757,15 @@ class HumanLifecycleManager:
         if decision == "rejected" and task_spec.current_state == "complete":
             raise InvalidTaskStateError(f"Task '{task_id}' is already COMPLETE and cannot be rejected.")
 
-        if existing and (not reason or reason == existing.reason) and (
-            decision != "approved" or cls.approval_effective(existing)
-        ):
-            return run_dir, task_spec, None, None, None, None
+        repeated = (
+            existing is not None and existing.decision == decision
+            and (not reason or reason == existing.reason)
+            and (decision != "approved" or cls.approval_effective(existing))
+        )
+        if repeated and decision == "rejected":
+            return run_dir, task_spec, None, None, None, None, False
 
-        if decision == "approved" and task_spec.current_state != "awaiting_human":
+        if decision == "approved" and not repeated and task_spec.current_state != "awaiting_human":
             if task_spec.current_state == "complete":
                 raise InvalidTaskStateError(f"Task '{task_id}' is already COMPLETE.")
             if task_spec.current_state == "failed":
@@ -777,7 +796,37 @@ class HumanLifecycleManager:
                     if dec_val and dec_val != "None":
                         changeops_dec_id = dec_val
 
-        return run_dir, task_spec, current_fp, dp_sha, triggers, changeops_dec_id
+        binding = task_spec.metadata.get("approval_packet")
+        relay_required = bool(changeops_dec_id)
+        if binding is not None and decision == "approved":
+            if not isinstance(binding, dict) or (
+                dp_sha is None or binding.get("sha256") != dp_sha
+                or binding.get("changeops_decision_id") != changeops_dec_id
+                or type(binding.get("relay_required")) is not bool
+            ):
+                raise StaleApprovalError("Reviewed approval packet is missing or differs from durable task evidence.")
+            relay_required = binding["relay_required"] or relay_required
+        elif decision == "approved" and not changeops_dec_id:
+            # Legacy runs lack the structured marker. A missing native link
+            # cannot authorize a task that explicitly requires ChangeOps.
+            relay_required = any(
+                action.executor_id == "howlchangeops" for action in infer_proposed_actions(
+                    task_spec.objective, task_spec.repository,
+                    human_approval_requirements=task_spec.human_approval_requirements,
+                )
+            )
+        if repeated:
+            if (
+                not existing.repository_state
+                or check_repository_drift(existing.repository_state, current_fp)[0]
+                or existing.decision_packet_sha256 != dp_sha
+                or existing.changeops_decision_id != changeops_dec_id
+                or (relay_required and existing.relay_status != "succeeded")
+            ):
+                raise StaleApprovalError("Existing approval no longer matches reviewed evidence.")
+            return run_dir, task_spec, None, None, None, None, relay_required
+
+        return run_dir, task_spec, current_fp, dp_sha, triggers, changeops_dec_id, relay_required
 
     @classmethod
     def approve(
@@ -801,7 +850,7 @@ class HumanLifecycleManager:
         from howlplane.control_plane.locking import TaskLock
 
         with TaskLock(target_repo, task_id, operation="approve", command="howlplane approve"):
-            run_dir, task_spec, current_fp, dp_sha, triggers, changeops_dec_id = cls._prepare_decision(
+            run_dir, task_spec, current_fp, dp_sha, triggers, changeops_dec_id, relay_required = cls._prepare_decision(
                 target_repo, task_id, "approved", reason=reason
             )
             if current_fp is None:
@@ -838,7 +887,8 @@ class HumanLifecycleManager:
                 decision_packet_sha256=dp_sha,
                 changeops_decision_id=changeops_dec_id,
                 authorization_guarantee="cooperative_confirmation_only",
-                relay_status="pending" if changeops_dec_id else "not_required",
+                relay_status="pending" if relay_required else "not_required",
+                relay_required=relay_required,
             )
             artifact = run_dir / "human_decision.json"
 
@@ -861,11 +911,12 @@ class HumanLifecycleManager:
                                 "authorization_guarantee": record.authorization_guarantee,
                                 "relay_status": record.relay_status,
                                 "relay_error": record.relay_error,
+                                "relay_required": record.relay_required,
                             },
                         )
                     )
 
-            if changeops_dec_id:
+            if relay_required:
                 if ledger is None:
                     record.relay_status = "audit_unavailable"
                     record.relay_error = "Approval audit ledger required"
@@ -876,12 +927,21 @@ class HumanLifecycleManager:
                 try:
                     from howlplane.control_plane.executor import HowlChangeOpsExecutor
 
-                    if owner_confirmed is not True:
+                    if not changeops_dec_id:
+                        record.relay_status = "unavailable"
+                        record.relay_error = "Required ChangeOps decision identifier unavailable"
+                    elif owner_confirmed is not True:
                         record.relay_status = "unconfirmed"
                         record.relay_error = "Explicit owner confirmation required"
                     else:
                         executor = HowlChangeOpsExecutor()
-                        if not executor.is_available():
+                        if (
+                            existing and existing.relay_status in ("pending", "interrupted", "error", "failed", "succeeded")
+                            and executor.approval_artifact_exists(changeops_dec_id, target_repo)
+                        ):
+                            record.relay_status = "interrupted"
+                            record.relay_error = "Native approval exists after incomplete relay; owner reconciliation required"
+                        elif not executor.is_available():
                             record.relay_status = "unavailable"
                             record.relay_error = "HowlChangeOps unavailable"
                         else:
@@ -954,7 +1014,7 @@ class HumanLifecycleManager:
         from howlplane.control_plane.locking import TaskLock
 
         with TaskLock(target_repo, task_id, operation="reject", command="howlplane reject"):
-            run_dir, task_spec, current_fp, dp_sha, triggers, changeops_dec_id = cls._prepare_decision(
+            run_dir, task_spec, current_fp, dp_sha, triggers, changeops_dec_id, relay_required = cls._prepare_decision(
                 target_repo, task_id, "rejected", reason=reason
             )
             if current_fp is None:
@@ -1352,6 +1412,22 @@ class HumanLifecycleManager:
                     )
 
                 if decision.decision == "approved":
+                    binding = task_spec.metadata.get("approval_packet")
+                    if binding is not None:
+                        try:
+                            packet_sha = hashlib.sha256(
+                                (run_dir / "decision_packet.md").read_text(encoding="utf-8").encode("utf-8")
+                            ).hexdigest()
+                        except (OSError, UnicodeError):
+                            packet_sha = None
+                        if (
+                            not isinstance(binding, dict)
+                            or binding.get("sha256") != packet_sha
+                            or decision.decision_packet_sha256 != packet_sha
+                            or binding.get("changeops_decision_id") != decision.changeops_decision_id
+                            or (binding.get("relay_required") and decision.relay_status != "succeeded")
+                        ):
+                            raise StaleApprovalError("Approval packet no longer matches durable reviewed evidence.")
                     # Validate repository state binding (drift check)
                     current_fp = compute_repository_fingerprint(target_repo, run_dir)
                     if decision.repository_state:
@@ -1403,6 +1479,8 @@ class HumanLifecycleManager:
                             )
                             if not is_valid:
                                 raise InvalidReceiptError(f"Execution receipt verification failed: {val_reason}")
+                            if decision.changeops_decision_id and receipt.decision_id != decision.changeops_decision_id:
+                                raise InvalidReceiptError("Execution receipt decision does not match the linked approval.")
                         else:
                             # Infer the consequential actions to execute
                             proposed_actions = infer_proposed_actions(

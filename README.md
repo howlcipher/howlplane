@@ -820,6 +820,8 @@ affirmative terminal confirmation or an explicit owner-attested
 `--owner-confirmed` flag, a writable audit ledger, and a successful native approval response. The
 confirmation guarantee is `cooperative_confirmation_only`. A failed, unavailable,
 interrupted or unconfirmed relay leaves a pending decision with a diagnostic
-and returns a failure status. Review the recorded relay outcome and native
-state before explicitly retrying approval against the same reviewed evidence.
-Resume still requires the existing execution and verification gates.
+and returns a failure status. The generated decision packet digest and native decision linkage are bound to
+durable task state. A missing or changed packet blocks approval. An interrupted
+relay with an existing native approval artifact requires owner reconciliation
+before a new reviewed authorization can be issued. Resume still requires the
+existing execution and verification gates.

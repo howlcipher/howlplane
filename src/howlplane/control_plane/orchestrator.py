@@ -821,10 +821,7 @@ class GovernedTaskOrchestrator:
             error_message=err_msg,
         )
         task_spec.transition_to("awaiting_human", err_msg)
-        task_spec.save_to_file(str(run_dir / "task.yaml"))
-        (run_dir / "decision_packet.md").write_text(
-            decision_pkt.render_markdown(), encoding="utf-8"
-        )
+        decision_pkt.persist(run_dir, task_spec)
         self._record_human_boundary_events(task_spec, run_dir, reason=err_msg)
 
     def _record_follow_ups(
@@ -2363,7 +2360,7 @@ class GovernedTaskOrchestrator:
         )
         self._bind_decision_packet(pre_b, run_dir)
         if pre_b.requires_human_approval and pre_b.decision_packet:
-            (run_dir / "decision_packet.md").write_text(pre_b.decision_packet.render_markdown(), encoding="utf-8")
+            pre_b.decision_packet.persist(run_dir, task_spec)
 
         return ctx, routing, verif_plan, run_dir, hf_res
 
@@ -2579,12 +2576,10 @@ class GovernedTaskOrchestrator:
                 "awaiting_human",
                 f"Pre-execution human authority boundary triggered: {pre_boundary.triggered_boundaries}",
             )
-            task_spec.save_to_file(str(run_dir / "task.yaml"))
-
             if pre_boundary.decision_packet:
-                (run_dir / "decision_packet.md").write_text(
-                    pre_boundary.decision_packet.render_markdown(), encoding="utf-8"
-                )
+                pre_boundary.decision_packet.persist(run_dir, task_spec)
+            else:
+                task_spec.save_to_file(str(run_dir / "task.yaml"))
 
             self._record_human_boundary_events(
                 task_spec, run_dir, boundaries=pre_boundary.triggered_boundaries, reason="Pre-execution boundary triggered"
@@ -4043,13 +4038,14 @@ class GovernedTaskOrchestrator:
                 metadata={"boundary_triggers": boundary_res.triggered_boundaries},
             )
             task_spec.transition_to("awaiting_human", f"Human authority boundary triggered: {boundary_res.triggered_boundaries}")
-            task_spec.save_to_file(str(run_dir / "task.yaml"))
-
             if boundary_res.decision_packet:
                 boundary_res.decision_packet.evidence = (
                     list(boundary_res.decision_packet.evidence or []) + _follow_up_evidence(follow_up_entries)
                 )
-                (run_dir / "decision_packet.md").write_text(boundary_res.decision_packet.render_markdown(), encoding="utf-8")
+                self._bind_decision_packet(boundary_res, run_dir)
+                boundary_res.decision_packet.persist(run_dir, task_spec)
+            else:
+                task_spec.save_to_file(str(run_dir / "task.yaml"))
 
             self._record_human_boundary_events(
                 task_spec, run_dir, boundaries=boundary_res.triggered_boundaries
@@ -4157,6 +4153,8 @@ class GovernedTaskOrchestrator:
         reason: Optional[str] = None,
     ) -> None:
         meta = {"boundaries": boundaries} if boundaries else {"reason": reason}
+        if "approval_packet" in task_spec.metadata:
+            meta["approval_packet"] = task_spec.metadata["approval_packet"]
         self._record_event(
             task_id=task_spec.task_id,
             agent_id="control_plane",

@@ -198,11 +198,19 @@ def test_consequential_task_with_valid_receipt_completes(tmp_path: Path):
     spec.save_to_file(str(run_dir / "task.yaml"))
     (run_dir / "diff.patch").write_text("", encoding="utf-8")
 
-    HumanLifecycleManager.approve(
-        target_repo=tmp_path,
-        task_id="TASK-CONSEQ-03",
-        reason="Operator approved RC",
-    )
+    (run_dir / "decision_packet.md").write_text("ChangeOps Decision ID: `decision-123456`\n")
+    from unittest.mock import patch
+    from howlplane.control_plane.evidence_ledger import EvidenceLedger
+    from howlplane.control_plane.executor import HowlChangeOpsExecutor
+
+    with patch.object(HowlChangeOpsExecutor, "is_available", return_value=True), patch.object(
+        HowlChangeOpsExecutor, "approve", return_value=(True, "confirmed")
+    ):
+        record = HumanLifecycleManager.approve(
+            target_repo=tmp_path, task_id="TASK-CONSEQ-03", reason="Operator approved RC",
+            owner_confirmed=True, ledger=EvidenceLedger(str(tmp_path / "approval-ledger.jsonl")),
+        )
+    assert record.decision == "approved"
 
     # Simulate valid HowlChangeOps receipt
     fp = compute_repository_fingerprint(tmp_path, run_dir)
@@ -253,11 +261,19 @@ def test_forged_or_mismatched_receipt_fails_closed(tmp_path: Path):
     spec.save_to_file(str(run_dir / "task.yaml"))
     (run_dir / "diff.patch").write_text("", encoding="utf-8")
 
-    HumanLifecycleManager.approve(
-        target_repo=tmp_path,
-        task_id="TASK-CONSEQ-04",
-        reason="Operator approved",
-    )
+    (run_dir / "decision_packet.md").write_text("ChangeOps Decision ID: `decision-999`\n")
+    from unittest.mock import patch
+    from howlplane.control_plane.evidence_ledger import EvidenceLedger
+    from howlplane.control_plane.executor import HowlChangeOpsExecutor
+
+    with patch.object(HowlChangeOpsExecutor, "is_available", return_value=True), patch.object(
+        HowlChangeOpsExecutor, "approve", return_value=(True, "confirmed")
+    ):
+        record = HumanLifecycleManager.approve(
+            target_repo=tmp_path, task_id="TASK-CONSEQ-04", reason="Operator approved",
+            owner_confirmed=True, ledger=EvidenceLedger(str(tmp_path / "approval-ledger.jsonl")),
+        )
+    assert record.decision == "approved"
 
     # 1. Receipt with failed verification status
     bad_receipt = ExecutionReceipt(

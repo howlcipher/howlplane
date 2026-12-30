@@ -867,3 +867,92 @@ def test_required_relay_cannot_run_without_audit_ledger(tmp_path, monkeypatch):
     assert record.relay_status == "audit_unavailable" and record.decision == "pending"
     with pytest.raises(ApprovalRequiredError):
         HumanLifecycleManager.resume(tmp_path, "TASK-NO-LEDGER")
+
+@pytest.mark.parametrize("mutation", ["delete", "replace"])
+def test_required_packet_binding_prevents_missing_or_changed_first_relay(tmp_path, monkeypatch, mutation):
+    from howlplane.control_plane.human_boundary import HumanDecisionPacket
+    from howlplane.control_plane.executor import HowlChangeOpsExecutor
+
+    _init_git_repo(tmp_path)
+    run_dir = _create_awaiting_human_task_run(tmp_path, "TASK-BINDING")
+    spec = HumanLifecycleManager.load_task_spec(run_dir)
+    packet = HumanDecisionPacket(
+        task_id=spec.task_id, objective=spec.objective, change_summary="Fixture",
+        boundary_triggers=spec.human_approval_requirements, evidence=[], risks=[],
+        review_findings_summary={}, verification_status="unverified", recommended_action="review",
+        executor_id="howlchangeops", changeops_decision_id="decision-linked",
+    )
+    packet.persist(run_dir, spec)
+    artifact = run_dir / "decision_packet.md"
+    if mutation == "delete":
+        artifact.unlink()
+    else:
+        artifact.write_text(artifact.read_text().replace("decision-linked", "decision-other"))
+    monkeypatch.setattr(HowlChangeOpsExecutor, "approve", lambda *a, **kw: pytest.fail("must not relay"))
+    with pytest.raises(StaleApprovalError, match="packet"):
+        HumanLifecycleManager.approve(tmp_path, spec.task_id, owner_confirmed=True,
+                                      ledger=EvidenceLedger(str(tmp_path / "ledger.jsonl")))
+    assert HumanLifecycleManager.load_decision(run_dir) is None
+
+
+def test_unconfirmed_relay_can_be_rejected_without_a_reason(tmp_path):
+    _init_git_repo(tmp_path)
+    run_dir = _create_awaiting_human_task_run(tmp_path, "TASK-REFUSAL")
+    with (run_dir / "decision_packet.md").open("a") as packet:
+        packet.write("ChangeOps Decision ID: `decision-f3`\n")
+    ledger = EvidenceLedger(str(tmp_path / "ledger.jsonl"))
+    pending = HumanLifecycleManager.approve(tmp_path, "TASK-REFUSAL", ledger=ledger)
+    assert pending.relay_status == "unconfirmed"
+    rejected = HumanLifecycleManager.reject(tmp_path, "TASK-REFUSAL", ledger=ledger)
+    assert rejected.decision == "rejected"
+    assert HumanLifecycleManager.load_task_spec(run_dir).current_state == "failed"
+    with pytest.raises(ContradictoryDecisionError):
+        HumanLifecycleManager.approve(tmp_path, "TASK-REFUSAL", owner_confirmed=True, ledger=ledger)
+
+
+def test_interrupted_native_approval_cannot_be_replayed_if_artifact_exists(tmp_path, monkeypatch):
+    from howlplane.control_plane.executor import HowlChangeOpsExecutor
+
+    _init_git_repo(tmp_path)
+    run_dir = _create_awaiting_human_task_run(tmp_path, "TASK-AMBIGUOUS")
+    with (run_dir / "decision_packet.md").open("a") as packet:
+        packet.write("ChangeOps Decision ID: `decision-ambiguous`\n")
+    artifact = tmp_path / ".howlchangeops" / "approvals" / "decision-ambiguous.json"
+    calls = []
+    def relay(*args, **kwargs):
+        calls.append(True)
+        artifact.parent.mkdir(parents=True, exist_ok=True)
+        artifact.write_text("{}")
+        raise KeyboardInterrupt
+    monkeypatch.setattr(HowlChangeOpsExecutor, "is_available", lambda self: True)
+    monkeypatch.setattr(HowlChangeOpsExecutor, "approve", relay)
+    ledger = EvidenceLedger(str(tmp_path / "ledger.jsonl"))
+    with pytest.raises(KeyboardInterrupt):
+        HumanLifecycleManager.approve(tmp_path, "TASK-AMBIGUOUS", owner_confirmed=True, ledger=ledger)
+    second = HumanLifecycleManager.approve(tmp_path, "TASK-AMBIGUOUS", owner_confirmed=True, ledger=ledger)
+    assert calls == [True] and second.decision == "pending"
+    assert "reconciliation required" in second.relay_error
+
+
+def test_repeated_approval_is_stale_after_repository_change(tmp_path):
+    _init_git_repo(tmp_path)
+    _create_awaiting_human_task_run(tmp_path, "TASK-REPEAT-DRIFT")
+    HumanLifecycleManager.approve(tmp_path, "TASK-REPEAT-DRIFT")
+    (tmp_path / "app.py").write_text("new code")
+    with pytest.raises(StaleApprovalError, match="no longer matches"):
+        HumanLifecycleManager.approve(tmp_path, "TASK-REPEAT-DRIFT")
+
+
+def test_interactive_json_approval_keeps_confirmation_prompt_off_stdout(tmp_path, monkeypatch, capsys):
+    _init_git_repo(tmp_path)
+    _create_awaiting_human_task_run(tmp_path, "TASK-JSON-TTY")
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _: "yes")
+    opts = build_parser().parse_args([
+        "approve", "TASK-JSON-TTY", "--repo", str(tmp_path), "--json",
+        "--ledger-file", str(tmp_path / "ledger.jsonl"),
+    ])
+    assert cmd_approve(opts) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["decision"] == "approved"
+    assert "Confirm approval" in captured.err

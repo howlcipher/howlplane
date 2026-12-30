@@ -180,11 +180,17 @@ def _handle_decision(args: argparse.Namespace, decision: str) -> int:
         confirmed = getattr(args, "owner_confirmed", False) is True
         if not confirmed and sys.stdin.isatty():
             try:
-                confirmed = input(f"Confirm approval of task {args.task_id} (type yes): ").strip() == "yes"
+                print(f"Confirm approval of task {args.task_id} (type yes): ", end="", file=sys.stderr, flush=True)
+                confirmed = input("").strip() == "yes"
             except EOFError:
                 confirmed = False
             if not confirmed:
-                print("Approval confirmation declined.")
+                if getattr(args, "json", False):
+                    print(json.dumps({"task_id": args.task_id, "decision": "pending",
+                                      "relay_status": "unconfirmed",
+                                      "authorization_guarantee": "cooperative_confirmation_only"}))
+                else:
+                    print("Approval confirmation declined.")
                 return 1
         kwargs = {
             "owner_confirmed": confirmed,

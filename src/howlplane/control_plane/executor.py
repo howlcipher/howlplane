@@ -387,6 +387,13 @@ class HowlChangeOpsExecutor(AuthorityExecutor):
             return False, "APPROVAL_KEY_MISSING: approval key unavailable"
         return False, "HowlChangeOps did not confirm approval"
 
+    def approval_artifact_exists(self, decision_id: str, repo_path: Union[str, Path]) -> bool:
+        """Any existing native artifact makes an incomplete relay ambiguous."""
+        if not isinstance(decision_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", decision_id):
+            return True
+        path = Path(repo_path).resolve() / ".howlchangeops" / "approvals" / f"{decision_id}.json"
+        return os.path.lexists(path)
+
     def has_approval(self, decision_id: str, repo_path: Union[str, Path]) -> bool:
         """Whether HowlChangeOps holds an approval file for decision_id (it verifies the signature on execute)."""
         return (Path(repo_path).resolve() / ".howlchangeops" / "approvals" / f"{decision_id}.json").is_file()
