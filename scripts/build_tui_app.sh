@@ -8,6 +8,7 @@
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 hf="${HOWLFRAME_BIN:?set HOWLFRAME_BIN to the pinned howlframe build}"
+bash "$root/scripts/verify_frame_runtime.sh" "$hf"
 tui="$root/integrations/howlframe/tui"
 pkg="$root/src/howlplane/control_plane/data/integrations/howlframe/tui"
 "$hf" build "$tui/tui_app.howl" -o "$tui/tui_app.hfbc"

@@ -125,7 +125,7 @@ def test_a_runtime_without_the_needed_flags_is_refused_before_anything_starts(tm
 
 def test_provenance_matches_committed_bytes():
     provenance = json.loads((TUI_DIR / "ARTIFACT_PROVENANCE.json").read_text(encoding="utf-8"))
-    assert provenance["producer_source_revision"] == "e8f3349a3526f53435d915413c04cb062af1ce99"
+    assert provenance["producer_source_revision"] == "9961a3c0cfef9445bebf3c424b7d1706c90f41af"
     assert set(provenance["files"]) == {f"integrations/howlframe/tui/{n}" for n in ("tui_core.howl", "tui_app.howl", "tui_app.hfbc")}
     for name, digest in provenance["files"].items():
         assert hashlib.sha256((ROOT / name).read_bytes()).hexdigest() == digest, name
