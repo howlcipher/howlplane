@@ -383,7 +383,9 @@ class HowlChangeOpsExecutor(AuthorityExecutor):
                 return False, "HowlChangeOps approval artifact unavailable"
             return False, "HowlChangeOps approval artifact does not match response"
         error = envelope.get("error")
-        if isinstance(error, dict) and error.get("code") == "APPROVAL_KEY_MISSING":
+        if (res.returncode != 0 and envelope.get("command") == ["approve"]
+                and envelope.get("status") == "blocked" and data is None
+                and isinstance(error, dict) and error.get("code") == "APPROVAL_KEY_MISSING"):
             return False, "APPROVAL_KEY_MISSING: approval key unavailable"
         return False, "HowlChangeOps did not confirm approval"
 

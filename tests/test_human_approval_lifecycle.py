@@ -733,7 +733,8 @@ def test_required_approval_relay(tmp_path, monkeypatch, capsys, outcome):
             raise RuntimeError("private credential")
         if outcome == "interrupted":
             raise KeyboardInterrupt
-        return outcome == "success", "private credential"
+        return outcome == "success", ("APPROVAL_KEY_MISSING: approval key unavailable"
+                                      if outcome == "refused" else "private credential")
 
     monkeypatch.setattr(HowlChangeOpsExecutor, "is_available", lambda self: outcome != "unavailable")
     monkeypatch.setattr(HowlChangeOpsExecutor, "approve", relay)
@@ -971,6 +972,10 @@ def test_persisted_pending_rejection_semantics(tmp_path, status, ambiguous):
         assert rejected.decision == "rejected"
         assert rejected.relay_status == status
         assert not HumanLifecycleManager.approval_effective(rejected)
+        assert TaskSpec.load_from_file(str(run_dir / "task.yaml")).current_state == "failed"
+        assert any(entry.action == "human_rejection" for entry in ledger.get_task_entries(run_dir.name))
+        with pytest.raises(ContradictoryDecisionError):
+            HumanLifecycleManager.approve(tmp_path, run_dir.name)
 
 
 def test_repeated_approval_is_stale_after_repository_change(tmp_path):
@@ -997,3 +1002,51 @@ def test_interactive_json_approval_keeps_confirmation_prompt_off_stdout(tmp_path
     captured = capsys.readouterr()
     assert json.loads(captured.out)["decision"] == "approved"
     assert "Confirm approval" in captured.err
+
+
+@pytest.mark.parametrize("message", [
+    "HowlChangeOps approve printed no howl.result/v1 envelope (exit 0)",
+    "HowlChangeOps approval artifact unavailable",
+    "HowlChangeOps did not confirm approval",
+])
+def test_indeterminate_native_failure_remains_ambiguous(tmp_path, monkeypatch, message):
+    from howlplane.control_plane.executor import HowlChangeOpsExecutor
+
+    _init_git_repo(tmp_path)
+    run_dir = _create_awaiting_human_task_run(tmp_path, "TASK-UNKNOWN-RELAY")
+    with (run_dir / "decision_packet.md").open("a") as packet:
+        packet.write("ChangeOps Decision ID: `decision-unknown`\n")
+    ledger = EvidenceLedger(str(tmp_path / "ledger.jsonl"))
+    monkeypatch.setattr(HowlChangeOpsExecutor, "is_available", lambda self: True)
+    monkeypatch.setattr(HowlChangeOpsExecutor, "approve", lambda *a, **kw: (False, message))
+    HumanLifecycleManager.approve(tmp_path, run_dir.name, owner_confirmed=True, ledger=ledger)
+    assert HumanLifecycleManager.load_decision(run_dir).reconciliation_required
+    for operation in (HumanLifecycleManager.approve, HumanLifecycleManager.reject):
+        with pytest.raises(ApprovalRequiredError, match="reconciliation required"):
+            operation(tmp_path, run_dir.name, ledger=ledger)
+
+
+@pytest.mark.parametrize("failure", ["state", "audit"])
+def test_rejection_retry_repairs_persisted_state_and_audit(tmp_path, monkeypatch, failure):
+    _init_git_repo(tmp_path)
+    run_dir = _create_awaiting_human_task_run(tmp_path, "TASK-REJECT-RECOVERY")
+    ledger = EvidenceLedger(str(tmp_path / "ledger.jsonl"))
+    def fail_save(self, path):
+        raise OSError("state write failed")
+    def fail_append(entry):
+        raise OSError("audit write failed")
+    with monkeypatch.context() as patch:
+        if failure == "state":
+            patch.setattr(TaskSpec, "save_to_file", fail_save)
+        else:
+            patch.setattr(ledger, "append_entry", fail_append)
+        with pytest.raises(OSError):
+            HumanLifecycleManager.reject(tmp_path, run_dir.name, ledger=ledger, reason="original refusal")
+    assert HumanLifecycleManager.load_decision(run_dir).decision == "rejected"
+    with pytest.raises(ContradictoryDecisionError):
+        HumanLifecycleManager.approve(tmp_path, run_dir.name)
+    record = HumanLifecycleManager.reject(tmp_path, run_dir.name, ledger=ledger, reason="replacement")
+    assert record.reason == "original refusal"
+    assert not record.rejection_audit_pending
+    assert TaskSpec.load_from_file(str(run_dir / "task.yaml")).current_state == "failed"
+    assert len([entry for entry in ledger.get_task_entries(run_dir.name) if entry.action == "human_rejection"]) == 1

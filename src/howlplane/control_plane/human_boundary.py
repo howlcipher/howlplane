@@ -586,6 +586,7 @@ class HumanDecisionRecord(DataClassSerializationMixin):
     relay_error: Optional[str] = None
     relay_required: bool = False
     reconciliation_required: bool = False
+    rejection_audit_pending: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -618,6 +619,7 @@ class HumanDecisionRecord(DataClassSerializationMixin):
             relay_error=data.get("relay_error"),
             relay_required=data.get("relay_required", bool(data.get("changeops_decision_id"))),
             reconciliation_required=data.get("reconciliation_required", False),
+            rejection_audit_pending=data.get("rejection_audit_pending", False),
         )
 
 
@@ -776,7 +778,8 @@ class HumanLifecycleManager:
 
         # Even an identical retry must report closure after checking for a conflicting approval.
         if decision == "rejected" and task_spec.current_state in ("failed", "cancelled"):
-            raise TaskAlreadyClosedError(task_id, task_spec.current_state, existing)
+            if not (existing and existing.decision == "rejected" and existing.rejection_audit_pending):
+                raise TaskAlreadyClosedError(task_id, task_spec.current_state, existing)
 
         if decision == "rejected" and task_spec.current_state == "complete":
             raise InvalidTaskStateError(f"Task '{task_id}' is already COMPLETE and cannot be rejected.")
@@ -786,7 +789,7 @@ class HumanLifecycleManager:
             and (not reason or reason == existing.reason)
             and (decision != "approved" or cls.approval_effective(existing))
         )
-        if repeated and decision == "rejected":
+        if existing and existing.decision == "rejected" and decision == "rejected":
             return run_dir, task_spec, None, None, None, None, False
 
         if decision == "approved" and not repeated and task_spec.current_state != "awaiting_human":
@@ -982,7 +985,7 @@ class HumanLifecycleManager:
                             else:
                                 record.relay_status = "failed"
                                 record.reconciliation_required = (
-                                    message == "HowlChangeOps approval invocation failed"
+                                    message != "APPROVAL_KEY_MISSING: approval key unavailable"
                                     or executor.approval_artifact_exists(changeops_dec_id, target_repo)
                                 )
                                 record.relay_error = (
@@ -1050,59 +1053,62 @@ class HumanLifecycleManager:
             run_dir, task_spec, current_fp, dp_sha, triggers, changeops_dec_id, relay_required = cls._prepare_decision(
                 target_repo, task_id, "rejected", reason=reason, ledger=ledger
             )
-            if current_fp is None:
-                return cls.load_decision(run_dir)
-
             existing = cls.load_decision(run_dir)
-            record = HumanDecisionRecord(
-                task_id=task_id,
-                decision="rejected",
-                timestamp=datetime.now(timezone.utc).isoformat(),
-                boundary_triggers=triggers,
-                operator_source=operator_source,
-                reason=reason,
-                repository=Path(target_repo).name,
-                repository_state=current_fp,
-                decision_packet_sha256=dp_sha,
-                changeops_decision_id=changeops_dec_id,
-                relay_status=existing.relay_status if existing else "not_required",
-                relay_error=existing.relay_error if existing else None,
-                relay_required=existing.relay_required if existing else relay_required,
-            )
-            record.save_to_file(run_dir / "human_decision.json")
+            if current_fp is None:
+                record = existing
+            else:
+                record = HumanDecisionRecord(
+                    task_id=task_id,
+                    decision="rejected",
+                    timestamp=datetime.now(timezone.utc).isoformat(),
+                    boundary_triggers=triggers,
+                    operator_source=operator_source,
+                    reason=reason,
+                    repository=Path(target_repo).name,
+                    repository_state=current_fp,
+                    decision_packet_sha256=dp_sha,
+                    changeops_decision_id=changeops_dec_id,
+                    relay_status=existing.relay_status if existing else "not_required",
+                    relay_error=existing.relay_error if existing else None,
+                    relay_required=existing.relay_required if existing else relay_required,
+                    rejection_audit_pending=ledger is not None,
+                )
+                record.save_to_file(run_dir / "human_decision.json")
 
-            rej_reason = f"Human operator rejected authorization: {reason or 'No reason provided'}"
-            try:
+            if task_spec.current_state not in ("failed", "cancelled"):
+                rej_reason = f"Human operator rejected authorization: {record.reason or 'No reason provided'}"
                 from howlplane.control_plane.checkpoints import CheckpointManager
-                active_stage = task_spec.current_state if task_spec.current_state not in ("failed", "cancelled") else None
                 CheckpointManager.fail_stage(
                     run_dir,
-                    stage=active_stage,
+                    stage=task_spec.current_state,
                     reason=rej_reason,
                     result_summary={"error": rej_reason, "decision": "rejected"},
                 )
-            except Exception:
-                pass
+                task_spec.transition_to("failed", rej_reason)
+                task_spec.save_to_file(str(run_dir / "task.yaml"))
 
-            task_spec.transition_to(
-                "failed",
-                rej_reason,
-            )
-            task_spec.save_to_file(str(run_dir / "task.yaml"))
-
-            if ledger:
-                ledger.append_entry(
-                    EvidenceEntry(
+            if record.rejection_audit_pending:
+                if ledger is None:
+                    raise HumanLifecycleError("Rejection audit is incomplete; retry with the audit ledger.")
+                recorded = any(
+                    entry.action == "human_rejection"
+                    and entry.metadata.get("decision_timestamp") == record.timestamp
+                    for entry in ledger.get_task_entries(task_id)
+                )
+                if not recorded:
+                    ledger.append_entry(EvidenceEntry(
                         task_id=task_id,
                         agent_id="human_operator",
                         action="human_rejection",
                         result="rejected",
                         human_decision="rejected",
                         artifact=str(run_dir / "human_decision.json"),
-                        metadata={"reason": reason, "operator_source": operator_source,
+                        metadata={"reason": record.reason, "operator_source": record.operator_source,
+                                  "decision_timestamp": record.timestamp,
                                   "prior_relay_status": record.relay_status, "prior_relay_error": record.relay_error},
-                    )
-                )
+                    ))
+                record.rejection_audit_pending = False
+                record.save_to_file(run_dir / "human_decision.json")
 
             return record
 
