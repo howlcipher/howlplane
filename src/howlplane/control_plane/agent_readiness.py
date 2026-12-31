@@ -545,7 +545,11 @@ def _merge_opencode_recovery(record: dict[str, Any], durable: dict[str, Any]) ->
     current_limits = record.get("limits", [])
     for limit in durable.get("limits", []):
         if limit.get("source") == "live smoke" and limit.get("reason") == recovery["reason"]:
-            current_limits = [item for item in current_limits if item.get("reason") != limit["reason"]] + [limit]
+            identity = ("source", "reason", "scope", "model")
+            matches = [item for item in current_limits if all(item.get(key) == limit.get(key) for key in identity)]
+            deadline = parse_time(limit.get("expires_at"))
+            if deadline and all((parse_time(item.get("expires_at")) or deadline) <= deadline for item in matches):
+                current_limits = [item for item in current_limits if item not in matches] + [limit]
     record["limits"] = current_limits
 
 

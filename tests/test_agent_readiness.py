@@ -8,6 +8,7 @@ what the doctor did and did not invoke.
 
 import argparse
 import json
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -788,3 +789,32 @@ def test_stale_readiness_writer_preserves_newer_opencode_recovery(tmp_path, monk
     route = configured_pool().select_resource(task(), role="planning", explicit_resource_id="opencode")
     assert route.selected is None
     assert route.exclusion_for("opencode").reason == "SESSION_EXHAUSTED"
+
+
+def test_readiness_merge_keeps_independent_longer_pool_limit():
+    moment = datetime(2026, 12, 29, tzinfo=timezone.utc)
+    short = readiness.limit_entry("SESSION_EXHAUSTED", "agent", None, "live smoke", moment,
+                                  reset_at=readiness.iso(moment + timedelta(days=10)), reason="SESSION_LIMIT")
+    long = readiness.limit_entry("SESSION_EXHAUSTED", "agent", None, "provider pool", moment,
+                                 reset_at=readiness.iso(moment + timedelta(days=20)), reason="SESSION_LIMIT")
+    durable = {"live_smoke": {"observed_at": readiness.iso(moment), "retry_after": short["expires_at"],
+                              "failure_class": "SESSION_LIMIT"}, "limits": [short]}
+    record = {"limits": [long]}
+    readiness._merge_opencode_recovery(record, durable)
+    assert len(record["limits"]) == 2
+    assert max(item["expires_at"] for item in record["limits"]) == long["expires_at"]
+
+
+def test_first_readiness_state_and_lock_are_private(tmp_path, monkeypatch):
+    if os.name == "nt":
+        pytest.skip("POSIX permission mode")
+    path = tmp_path / "new-private" / "readiness.json"
+    monkeypatch.setenv("HOWLPLANE_AGENT_READINESS_FILE", str(path))
+    previous = os.umask(0o022)
+    try:
+        readiness.save_cache({})
+    finally:
+        os.umask(previous)
+    assert path.parent.stat().st_mode & 0o777 == 0o700
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert path.with_suffix(".json.lock").stat().st_mode & 0o777 == 0o600

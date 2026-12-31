@@ -20,8 +20,9 @@ import yaml
 @contextmanager
 def state_file_lock(path: Path):
     """Serialize read/merge/write between independent state writers."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.with_suffix(path.suffix + ".lock").open("a+b") as lock:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(path.with_suffix(path.suffix + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "a+b") as lock:
         if os.name == "nt":
             import msvcrt
             lock.seek(0)
