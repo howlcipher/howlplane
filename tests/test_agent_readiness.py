@@ -791,7 +791,8 @@ def test_stale_readiness_writer_preserves_newer_opencode_recovery(tmp_path, monk
     assert route.exclusion_for("opencode").reason == "SESSION_EXHAUSTED"
 
 
-def test_readiness_merge_keeps_independent_longer_pool_limit():
+@pytest.mark.parametrize("long_in_durable", [False, True])
+def test_readiness_merge_keeps_independent_longer_pool_limit(long_in_durable):
     moment = datetime(2026, 12, 29, tzinfo=timezone.utc)
     short = readiness.limit_entry("SESSION_EXHAUSTED", "agent", None, "live smoke", moment,
                                   reset_at=readiness.iso(moment + timedelta(days=10)), reason="SESSION_LIMIT")
@@ -799,7 +800,9 @@ def test_readiness_merge_keeps_independent_longer_pool_limit():
                                  reset_at=readiness.iso(moment + timedelta(days=20)), reason="SESSION_LIMIT")
     durable = {"live_smoke": {"observed_at": readiness.iso(moment), "retry_after": short["expires_at"],
                               "failure_class": "SESSION_LIMIT"}, "limits": [short]}
-    record = {"limits": [long]}
+    if long_in_durable:
+        durable["limits"].append(long)
+    record = {"limits": [] if long_in_durable else [long]}
     readiness._merge_opencode_recovery(record, durable)
     assert len(record["limits"]) == 2
     assert max(item["expires_at"] for item in record["limits"]) == long["expires_at"]

@@ -530,6 +530,15 @@ def load_cache() -> dict[str, Any]:
 
 def _merge_opencode_recovery(record: dict[str, Any], durable: dict[str, Any]) -> None:
     """Preserve a durable recovery window against stale readiness snapshots."""
+    current_limits = record.get("limits", [])
+    identity = ("source", "reason", "scope", "model")
+    for limit in active_limits(durable):
+        matches = [item for item in current_limits if all(item.get(key) == limit.get(key) for key in identity)]
+        deadline = parse_time(limit["expires_at"])
+        if all((parse_time(item.get("expires_at")) or deadline) <= deadline for item in matches):
+            current_limits = [item for item in current_limits if item not in matches] + [limit]
+    record["limits"] = current_limits
+
     recovery = opencode_smoke_recovery(durable)
     if recovery is None:
         return
@@ -542,15 +551,6 @@ def _merge_opencode_recovery(record: dict[str, Any], durable: dict[str, Any]) ->
     if observed and observed >= deadline and smoke.get("status") == "PASS":
         return
     record["live_smoke"] = durable["live_smoke"]
-    current_limits = record.get("limits", [])
-    for limit in durable.get("limits", []):
-        if limit.get("source") == "live smoke" and limit.get("reason") == recovery["reason"]:
-            identity = ("source", "reason", "scope", "model")
-            matches = [item for item in current_limits if all(item.get(key) == limit.get(key) for key in identity)]
-            deadline = parse_time(limit.get("expires_at"))
-            if deadline and all((parse_time(item.get("expires_at")) or deadline) <= deadline for item in matches):
-                current_limits = [item for item in current_limits if item not in matches] + [limit]
-    record["limits"] = current_limits
 
 
 def save_cache(agents: dict[str, Any]) -> None:
