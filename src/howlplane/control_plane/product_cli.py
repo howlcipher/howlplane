@@ -57,12 +57,24 @@ def _campaign(args: argparse.Namespace):
         return None
 
 
+def _has_state_dir(state_dir: Any) -> bool:
+    if not state_dir:
+        return False
+    supervisor_dir = Path(state_dir).expanduser() / "supervisor"
+    return supervisor_dir.is_dir() and any(supervisor_dir.glob("*.json"))
+
+
 def _has_state(campaign: Any) -> bool:
     """True once a Factory has recorded supervisor state for this campaign."""
-    if campaign is None:
-        return False
-    supervisor_dir = Path(campaign.state_dir) / "supervisor"
-    return supervisor_dir.is_dir() and any(supervisor_dir.glob("*.json"))
+    return campaign is not None and _has_state_dir(campaign.state_dir)
+
+
+def _has_factory_state(args: argparse.Namespace) -> bool:
+    """True when either an explicit --state-dir or the discovered campaign has Factory state."""
+    explicit = getattr(args, "state_dir", None)
+    if explicit:
+        return _has_state_dir(explicit)
+    return _has_state(_campaign(args))
 
 
 def _style():
@@ -153,8 +165,7 @@ def _awaiting_task_runs(args: argparse.Namespace) -> list:
 
 def _collect(args: argparse.Namespace):
     """(operator, status, worker counts) from durable state, or the not-started view."""
-    campaign = _campaign(args)
-    if not _has_state(campaign):
+    if not _has_factory_state(args):
         return _not_started(args)
     factory_args = _factory_args(args)
     status, operator, _campaign_, _record, _published = _cli().collect_factory_status(factory_args)
@@ -180,13 +191,25 @@ def cmd_home(args: argparse.Namespace) -> int:
 
 def cmd_status(args: argparse.Namespace) -> int:
     """`howlplane status`: the operator view; `--verbose` keeps the project diagnostics."""
-    if getattr(args, "verbose", False):
-        return _cli().cmd_status(args)
-    from howlplane.control_plane.presentation.operator import render_home_text, render_operator_text
-    operator, status, workers = _collect(args)
     if getattr(args, "json", False):
+        operator, status, _workers = _collect(args)
         _emit_json(operator, status)
         return 0
+    if getattr(args, "verbose", False):
+        has_factory = _has_factory_state(args)
+        try:
+            code = _cli().cmd_status(args)
+        except Exception as exc:
+            from howlplane.control_plane.launcher import TargetRepositoryNotFoundError
+            if isinstance(exc, TargetRepositoryNotFoundError) and has_factory:
+                return _cli().cmd_factory_status(_factory_args(args, verbose=True, json=False))
+            raise
+        if code == 0 and has_factory:
+            print()
+            return _cli().cmd_factory_status(_factory_args(args, verbose=True, json=False))
+        return code
+    from howlplane.control_plane.presentation.operator import render_home_text, render_operator_text
+    operator, status, workers = _collect(args)
     if operator.state == "not_started":
         available, installed = workers or (None, None)
         print("\n".join(render_home_text(operator, status, _style(), available, workers_installed=installed)))

@@ -32,6 +32,7 @@ from typing import Any, Dict, List, Optional, Set, Union
 
 from howlplane.control_plane.durable_store import DurableObjectStore
 from howlplane.control_plane.reasoning.artifact_safety import SafeArtifactSerializationMixin
+from howlplane.control_plane.synthesis.campaign_state import normalize_provider_failure_reasons
 
 WORK_ITEM_SCHEMA_VERSION = "howlplane.work_item/v1"
 
@@ -191,6 +192,7 @@ class WorkItem(SafeArtifactSerializationMixin):
     campaign_id: Optional[str] = None
     attempts: int = 0
     retry_after: Optional[str] = None
+    provider_failure_reasons: Dict[str, str] = field(default_factory=dict)
 
     reopening_history: List[Dict[str, Any]] = field(default_factory=list)
     created_at: str = field(default_factory=_now)
@@ -209,6 +211,9 @@ class WorkItem(SafeArtifactSerializationMixin):
         """
         self.origin = _plain(self.origin)
         self.state = _plain(self.state)
+        self.provider_failure_reasons = normalize_provider_failure_reasons(
+            self.provider_failure_reasons
+        )
         if self.state not in WORK_ITEM_TRANSITIONS:
             raise ValueError(f"Unknown work item state: {self.state!r}")
         if self.origin not in {o.value for o in WorkItemOrigin}:

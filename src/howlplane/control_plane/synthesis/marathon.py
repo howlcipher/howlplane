@@ -52,6 +52,7 @@ from howlplane.control_plane.orchestrator import (
     OrchestrationConfig,
 )
 from howlplane.control_plane.proposed_action import ProposedAction
+from howlplane.control_plane.presentation.redact import redact_operator_text
 from howlplane.control_plane.backlog_source import DEFAULT_BACKLOG_FILES
 from howlplane.control_plane.synthesis.campaign_state import (
     CAMPAIGN_STATE_SCHEMA_VERSION,
@@ -65,11 +66,24 @@ from howlplane.control_plane.synthesis.provider_pool import (
     LOCAL_PROVIDER_IDS,
     ProviderAvailabilityStatus,
     ProviderPoolManager,
+    TASK_SUITABILITY_PREFERENCES,
     is_task_local_eligible,
 )
 from howlplane.control_plane.task_spec import DataClassSerializationMixin, TaskSpec
 
 MARATHON_SCHEMA_VERSION = "howlplane.marathon_dogfood/v1"
+_PROVIDER_FAILURE_REASON_LIMIT = 240
+
+
+def _sanitize_provider_reason(
+    text: Optional[str], *, limit: int = _PROVIDER_FAILURE_REASON_LIMIT
+) -> str:
+    """Redact credentials, collapse whitespace, and bound one provider reason."""
+    redacted = redact_operator_text(str(text or ""))
+    collapsed = " ".join(redacted.split())
+    if len(collapsed) <= limit:
+        return collapsed
+    return collapsed[:limit] + "..."
 
 
 class FrameworkGapEvidence(str, Enum):
@@ -1522,6 +1536,131 @@ class MarathonDogfoodEngine:
             return "AUTHORITY_BLOCKED", FAILURE_CLASS_AUTHORITY_BLOCKED
         return "ENGINEERING_FAILURE", FAILURE_CLASS_ENGINEERING
 
+    def _format_attempted_failure_reason(
+        self,
+        *,
+        provider: str,
+        event: Any,
+        exec_res: Any,
+        result: Any,
+        attempt_result: Optional[str],
+        failure_class: Optional[str],
+        budget_retry: bool = False,
+    ) -> str:
+        """Build a sanitized, bounded reason string for an attempted provider failure."""
+        state = None
+        getter = getattr(self.provider_pool, "get_resource_status", None)
+        if callable(getter):
+            try:
+                state = getter(provider)
+            except Exception:  # noqa: BLE001 - diagnostic formatting must not break failover
+                state = None
+        if budget_retry:
+            label = FAILURE_CLASS_EXECUTION_BUDGET_EXCEEDED
+        else:
+            label = (
+                getattr(state, "normalized_failure_class", None)
+                or getattr(event, "failure_type", None)
+                or attempt_result
+                or failure_class
+                or "PROVIDER_UNAVAILABLE"
+            )
+        detail = next(
+            (
+                text
+                for text in (
+                    getattr(exec_res, "stderr", None) if exec_res is not None else None,
+                    getattr(exec_res, "error_message", None) if exec_res is not None else None,
+                    getattr(event, "raw_error", None) if event is not None else None,
+                    getattr(result, "error_message", None) if result is not None else None,
+                    getattr(state, "unavailable_reason", None) if state is not None else None,
+                )
+                if isinstance(text, str) and text.strip()
+            ),
+            "",
+        )
+        label_clean = _sanitize_provider_reason(str(label))
+        detail_clean = _sanitize_provider_reason(detail)
+        if label_clean and detail_clean and label_clean.lower() not in detail_clean.lower():
+            return _sanitize_provider_reason(f"{label_clean}: {detail_clean}")
+        return detail_clean or label_clean or "PROVIDER_UNAVAILABLE"
+
+    def _collect_provider_failure_reasons(
+        self,
+        task: TaskSpec,
+        *,
+        avoid_provider: Optional[str],
+        attempted_reasons: Dict[str, str],
+    ) -> Dict[str, str]:
+        """Collect sanitized reasons for attempted and skipped providers without overwriting attempts."""
+        reasons: Dict[str, str] = {
+            str(provider): _sanitize_provider_reason(reason)
+            for provider, reason in attempted_reasons.items()
+            if provider
+        }
+        pool = self.provider_pool
+        legacy_mode = bool(getattr(pool, "_legacy_mode", False))
+        select_resource = getattr(pool, "select_resource", None)
+        if not legacy_mode and callable(select_resource):
+            try:
+                decision = select_resource(
+                    task,
+                    role="implementation",
+                    avoid_resource_id=avoid_provider,
+                    exclude_resource_ids=sorted(reasons),
+                )
+            except Exception:  # noqa: BLE001 - diagnostic collection must not break failure return
+                decision = None
+            for exc in getattr(decision, "exclusions", None) or []:
+                rid = getattr(exc, "resource_id", None)
+                if not rid or rid in reasons:
+                    continue
+                reason_code = getattr(exc, "reason", None) or "EXCLUDED"
+                detail = getattr(exc, "detail", None)
+                raw = f"{reason_code} ({detail})" if detail else str(reason_code)
+                reasons[str(rid)] = _sanitize_provider_reason(raw)
+            return reasons
+
+        get_status = getattr(pool, "get_status", None)
+        if not callable(get_status):
+            return reasons
+        normalize = getattr(pool, "_normalize", lambda value: value)
+        get_resource_status = getattr(pool, "get_resource_status", None)
+        eligible_statuses = {
+            ProviderAvailabilityStatus.AVAILABLE,
+            ProviderAvailabilityStatus.UNKNOWN,
+            ProviderAvailabilityStatus.DEGRADED,
+        }
+        for agent_id in TASK_SUITABILITY_PREFERENCES.get("code_heavy", []):
+            rid = normalize(agent_id)
+            if not rid or rid in reasons:
+                continue
+            try:
+                status = get_status(rid)
+            except Exception:  # noqa: BLE001
+                continue
+            if status in eligible_statuses:
+                if rid in LOCAL_PROVIDER_IDS and not is_task_local_eligible(task):
+                    reasons[rid] = "LOCAL_INELIGIBLE"
+                continue
+            state = None
+            if callable(get_resource_status):
+                try:
+                    state = get_resource_status(rid)
+                except Exception:  # noqa: BLE001
+                    state = None
+            extra = (
+                getattr(state.exhaustion_event, "raw_error", None)
+                if getattr(state, "exhaustion_event", None) is not None
+                else None
+            )
+            status_text = getattr(status, "value", str(status))
+            if extra and status_text.lower() not in str(extra).lower():
+                reasons[rid] = _sanitize_provider_reason(f"{status_text}: {extra}")
+            else:
+                reasons[rid] = _sanitize_provider_reason(str(extra or status_text))
+        return reasons
+
     def execute_factory_work_item(
         self,
         work_item: Any,
@@ -1629,12 +1768,18 @@ class MarathonDogfoodEngine:
             task=gap_probe,
         )
         if not candidates:
+            reasons = self._collect_provider_failure_reasons(
+                gap_probe,
+                avoid_provider=avoid_provider,
+                attempted_reasons={},
+            )
             return False, {
                 "task_id": task_id,
                 "target_repo": repository,
                 "failure_reason": "NO_ELIGIBLE_PROVIDER",
                 "failure_class": FAILURE_CLASS_PROVIDER_UNAVAILABLE,
                 "failure_code": "no_eligible_provider",
+                "provider_failure_reasons": reasons,
             }
 
         provider = candidates[0]
@@ -1728,6 +1873,7 @@ class MarathonDogfoodEngine:
             run_mode=run_mode,
         )
         attempted: set = set()
+        attempted_reasons: Dict[str, str] = {}
         result = None
         attempt_index = 0
         previous_provider: Optional[str] = None
@@ -1789,6 +1935,7 @@ class MarathonDogfoodEngine:
                 campaign_state.record_provider_invocation(provider, role="implementation")
 
             if result.final_state == "complete":
+                git_rec.provider_failure_reasons = {}
                 self._record_attempt(
                     campaign_state, state_dir, task_id, provider, attempt_index,
                     result="COMPLETE", failure_class=None,
@@ -1877,6 +2024,16 @@ class MarathonDogfoodEngine:
                 record["failure_code"] = "orchestrator_terminal_state"
                 return False, record
 
+            attempted_reasons[provider] = self._format_attempted_failure_reason(
+                provider=provider,
+                event=event,
+                exec_res=exec_res,
+                result=result,
+                attempt_result=attempt_result,
+                failure_class=failure_class,
+                budget_retry=budget_retry,
+            )
+
             # `gap_probe.preferred_agent` holds this loop's *current* provider,
             # not an operator override: gap_probe is constructed above without
             # one, and the pin exists only to steer the orchestrator at each
@@ -1897,6 +2054,11 @@ class MarathonDogfoodEngine:
             if not next_candidates:
                 git_rec.failure_reason = (
                     f"NO_ELIGIBLE_PROVIDER_REMAINING: tried {', '.join(sorted(attempted))}"
+                )
+                git_rec.provider_failure_reasons = self._collect_provider_failure_reasons(
+                    gap_probe,
+                    avoid_provider=avoid_provider,
+                    attempted_reasons=attempted_reasons,
                 )
                 self._persist_git_record(git_rec, campaign_state, state_dir)
                 record = git_rec.to_dict()

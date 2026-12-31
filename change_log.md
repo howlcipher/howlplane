@@ -32,6 +32,15 @@ All notable changes to this project will be documented in this file.
 - Resuming an unchanged `howlplane orchestrate` session at a `review` or `acceptance` checkpoint with new `--verify` commands now runs those commands before continuing, routing failures to bounded rework or `HANDOFF REQUIRED` (and keeping unchanged retries fail-closed until fixed), while identical `--verify` commands and `--verification-only` keep their existing behavior.
 - A resumed verifier that changes the repository invalidates the prior audit and hands off before reviewer or acceptor dispatch. The next resume verifies and reviews the changed tree.
 
+### Added
+
+- Factory work items now retain sanitized per-provider skip and failure reasons
+  (`provider_failure_reasons`) when `NO_ELIGIBLE_PROVIDER_REMAINING` triggers.
+  The mapping is persisted on the `WorkItem` outside the managed worktree,
+  cleared on retry or success, included in `parked_items` JSON output, and
+  rendered under each parked item by `howlplane factory status --verbose` and
+  `howlplane status --verbose`.
+
 ## [0.2.0] - 2026-12-22
 
 ### Security
