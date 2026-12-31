@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- `howlplane doctor` now includes a read-only `Project Manifest` check (`check_project_manifest`) that treats a missing `.ai-project.toml` as optional (`ok`), refuses symlinks and non-regular files, and validates present manifests against `schemas/ai-project.schema.json` and `schemas/capability.schema.json` plus Python `ai.project_manifest/v1` and `ai.capability/v1` invariants (for wheel installs without top-level `schemas/`). Problems report as non-blocking warnings with actionable fixes.
+
 ### Fixed
 
 - OpenCode planning now uses the documented Go chat-completions base URL and accepts the assistant message shape emitted by the installed CLI. When the CLI omits model identity, a read-only session API lookup verifies it before success is recorded. The fixed synthetic smoke passes with the exact configured Kimi model and variant.
