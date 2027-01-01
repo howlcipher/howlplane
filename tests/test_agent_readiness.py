@@ -821,3 +821,32 @@ def test_first_readiness_state_and_lock_are_private(tmp_path, monkeypatch):
     assert path.parent.stat().st_mode & 0o777 == 0o700
     assert path.stat().st_mode & 0o777 == 0o600
     assert path.with_suffix(".json.lock").stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("status,failure", [
+    ("FAIL", "AUTHENTICATION_REQUIRED"),
+    ("TIMED_OUT", "EXECUTION_BUDGET_EXCEEDED"),
+    ("FAIL", "CAPABILITY_FAILURE"),
+    ("PASS", None),
+])
+def test_post_deadline_smoke_replaces_expired_session_limit(status, failure):
+    incident = datetime(2026, 12, 29, tzinfo=timezone.utc)
+    deadline = incident + timedelta(hours=1)
+    durable = {
+        "live_smoke": {
+            "observed_at": readiness.iso(incident),
+            "retry_after": readiness.iso(deadline),
+            "failure_class": "SESSION_LIMIT",
+            "status": "FAIL",
+        },
+        "limits": [],
+    }
+    newer = {
+        "observed_at": readiness.iso(deadline + timedelta(minutes=1)),
+        "status": status,
+        "failure_class": failure,
+    }
+    record = {"live_smoke": dict(newer), "limits": []}
+    readiness._merge_opencode_recovery(record, durable)
+    assert record["live_smoke"]["status"] == status
+    assert record["live_smoke"]["failure_class"] == failure

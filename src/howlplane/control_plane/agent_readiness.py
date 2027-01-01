@@ -530,17 +530,40 @@ def load_cache() -> dict[str, Any]:
 
 def _merge_opencode_recovery(record: dict[str, Any], durable: dict[str, Any]) -> None:
     """Preserve a durable recovery window against stale readiness snapshots."""
-    current_limits = record.get("limits", [])
+    local_op_reset = parse_time(record.get("operator_reset_at"))
+    durable_op_reset = parse_time(durable.get("operator_reset_at"))
+    if durable_op_reset and (not local_op_reset or durable_op_reset > local_op_reset):
+        effective_op_reset = durable_op_reset
+    else:
+        effective_op_reset = local_op_reset
+    if effective_op_reset:
+        record["operator_reset_at"] = effective_op_reset.isoformat()
+
+    def _pre_reset(observed_str: Any) -> bool:
+        if not effective_op_reset:
+            return False
+        obs = parse_time(observed_str)
+        return not obs or effective_op_reset >= obs
+
+    current_limits = [
+        item for item in record.get("limits", [])
+        if not _pre_reset(item.get("observed_at"))
+    ]
     identity = ("source", "reason", "scope", "model")
     for limit in active_limits(durable):
+        if _pre_reset(limit.get("observed_at")):
+            continue
         matches = [item for item in current_limits if all(item.get(key) == limit.get(key) for key in identity)]
         deadline = parse_time(limit["expires_at"])
         if all((parse_time(item.get("expires_at")) or deadline) <= deadline for item in matches):
             current_limits = [item for item in current_limits if item not in matches] + [limit]
     record["limits"] = current_limits
 
+    if effective_op_reset and _pre_reset((record.get("live_smoke") or {}).get("observed_at")):
+        record.pop("live_smoke", None)
+
     recovery = opencode_smoke_recovery(durable)
-    if recovery is None:
+    if recovery is None or _pre_reset(recovery.get("observed_at")):
         return
     deadline = parse_time(recovery["expires_at"])
     candidate = opencode_smoke_recovery(record)
@@ -548,9 +571,34 @@ def _merge_opencode_recovery(record: dict[str, Any], durable: dict[str, Any]) ->
         return
     smoke = record.get("live_smoke") or {}
     observed = parse_time(smoke.get("observed_at"))
-    if observed and observed >= deadline and smoke.get("status") == "PASS":
+    # Any post-deadline smoke observation (PASS, FAIL, TIMED_OUT, etc.) supersedes the expired window.
+    if observed and observed >= deadline:
         return
     record["live_smoke"] = durable["live_smoke"]
+
+
+def record_opencode_operator_reset(reset_at: str) -> None:
+    """Persist an explicit operator reset timestamp and drop pre-reset OpenCode limits/smoke."""
+    try:
+        path = cache_path()
+        reset_dt = parse_time(reset_at)
+        with state_file_lock(path):
+            durable = load_cache()
+            rec = dict(durable.get("opencode") or {})
+            rec["operator_reset_at"] = reset_at
+            if reset_dt:
+                rec["limits"] = [
+                    item for item in rec.get("limits", [])
+                    if (obs := parse_time(item.get("observed_at"))) and obs > reset_dt
+                ]
+                smoke = rec.get("live_smoke") or {}
+                smoke_obs = parse_time(smoke.get("observed_at"))
+                if smoke and (not smoke_obs or smoke_obs <= reset_dt):
+                    rec.pop("live_smoke", None)
+            durable["opencode"] = rec
+            write_private_json(path, {"schema": SCHEMA, "agents": durable})
+    except OSError:
+        pass
 
 
 def save_cache(agents: dict[str, Any]) -> None:
