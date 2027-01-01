@@ -429,6 +429,7 @@ class ProviderStatus(DataClassSerializationMixin):
     normalized_failure_class: Optional[str] = None
     evidence: Optional[str] = None
     retry_after: Optional[str] = None
+    cooldown_observed_at: Optional[str] = None
     reset_at: Optional[str] = None
     operator_reset_at: Optional[str] = None
     last_success_at: Optional[str] = None
@@ -491,53 +492,56 @@ class ProviderCapacityStore:
         """Retain a known reset window until a real post-deadline probe or explicit operator reset."""
         from howlplane.control_plane.agent_readiness import parse_time
 
-        deadline = parse_time(durable.retry_after)
-        local_deadline = parse_time(state.retry_after)
-        reset = parse_time(state.reset_at)
         local_op_reset = parse_time(state.operator_reset_at)
         durable_op_reset = parse_time(durable.operator_reset_at)
-        durable_observed = parse_time(durable.last_failure_at)
-        local_observed = parse_time(state.last_failure_at)
-
-        if local_op_reset and (not durable_op_reset or local_op_reset > durable_op_reset):
-            effective_op_reset = local_op_reset
-        else:
-            effective_op_reset = durable_op_reset
+        effective_op_reset = max((t for t in (local_op_reset, durable_op_reset) if t), default=None)
         if effective_op_reset:
             state.operator_reset_at = effective_op_reset.isoformat()
 
-        durable_cleared_by_op_reset = bool(
-            deadline and local_op_reset and (not durable_observed or local_op_reset >= durable_observed)
-        )
-        local_cleared_by_op_reset = bool(
-            local_deadline and not deadline and durable_op_reset
-            and (not local_observed or durable_op_reset >= local_observed)
-        )
-        if local_cleared_by_op_reset:
-            state.retry_after = None
-            if state.status != ProviderAvailabilityStatus.DISABLED:
-                state.status = durable.status
-                state.readiness = durable.readiness
-                state.authentication = durable.authentication
-                state.unavailable_reason = durable.unavailable_reason
-            state.normalized_failure_class = durable.normalized_failure_class
-            state.exhaustion_event = durable.exhaustion_event
-            state.reset_at = durable.reset_at
-            return
+        def _valid_cooldown(s: ProviderStatus):
+            dl = parse_time(s.retry_after)
+            if not dl:
+                return None, None
+            obs = parse_time(s.cooldown_observed_at) or parse_time(s.last_failure_at)
+            if effective_op_reset and (not obs or effective_op_reset >= obs):
+                return None, obs
+            return dl, obs
 
-        if deadline and not durable_cleared_by_op_reset and (not local_deadline or deadline > local_deadline):
-            if not reset or reset < deadline:
+        local_dl, local_obs = _valid_cooldown(state)
+        durable_dl, durable_obs = _valid_cooldown(durable)
+
+        if state.retry_after and local_dl is None:
+            state.retry_after = None
+            state.cooldown_observed_at = None
+            if state.status != ProviderAvailabilityStatus.DISABLED:
+                if durable_dl is None:
+                    state.status = durable.status
+                    state.readiness = durable.readiness
+                    state.authentication = durable.authentication
+                else:
+                    state.status = ProviderAvailabilityStatus.UNKNOWN
+                state.unavailable_reason = None
+            state.normalized_failure_class = None
+            state.exhaustion_event = None
+            if durable_op_reset and (not local_op_reset or durable_op_reset >= local_op_reset):
+                state.reset_at = durable.reset_at
+
+        if durable_dl and (not local_dl or durable_dl > local_dl):
+            reset = parse_time(state.reset_at)
+            if not reset or reset < durable_dl or (effective_op_reset and durable_obs and durable_obs > effective_op_reset):
                 state.retry_after = durable.retry_after
+                state.cooldown_observed_at = durable.cooldown_observed_at or durable.last_failure_at
                 if state.status != ProviderAvailabilityStatus.DISABLED:
                     state.status = durable.status
                     state.unavailable_reason = durable.unavailable_reason
                 state.normalized_failure_class = durable.normalized_failure_class
                 state.exhaustion_event = durable.exhaustion_event
                 state.last_failure_at = durable.last_failure_at
-        elif local_deadline and not deadline:
+        elif local_dl and not durable_dl:
             durable_reset = parse_time(durable.reset_at)
-            if durable_reset and durable_reset >= local_deadline and (not local_observed or durable_reset >= local_observed):
+            if durable_reset and durable_reset >= local_dl and (not local_obs or durable_reset >= local_obs):
                 state.retry_after = None
+                state.cooldown_observed_at = None
                 if state.status != ProviderAvailabilityStatus.DISABLED:
                     state.status = durable.status
                     state.readiness = durable.readiness
@@ -1245,6 +1249,7 @@ class ProviderPoolManager:
             state.last_checked = now.isoformat()
             state.observed_at = now.isoformat()
             state.retry_after = None
+            state.cooldown_observed_at = None
             cleared_roles = {role} if role else set()
             if role and self._is_review_role(role):
                 cleared_roles.add("review")
@@ -1332,8 +1337,10 @@ class ProviderPoolManager:
             explicit_retry_seconds = metadata.get(PROVIDER_RETRY_AFTER_SECONDS_KEY)
             if isinstance(explicit_retry_seconds, int) and explicit_retry_seconds >= 0:
                 state.retry_after = (now + timedelta(seconds=explicit_retry_seconds)).isoformat()
+                state.cooldown_observed_at = now.isoformat()
             elif cooldown:
                 state.retry_after = (now + timedelta(seconds=cooldown)).isoformat()
+                state.cooldown_observed_at = now.isoformat()
             state.exhaustion_event = ProviderExhaustionEvent(
                 agent_id=resource_id,
                 failure_type={
@@ -1414,6 +1421,7 @@ class ProviderPoolManager:
         state.normalized_failure_class = None
         state.exhaustion_event = None
         state.retry_after = None
+        state.cooldown_observed_at = None
         state.reset_at = now_iso
         if operator_reset:
             state.operator_reset_at = now_iso
@@ -1588,6 +1596,7 @@ class ProviderPoolManager:
             if existing is None or existing >= expires:
                 return
         state.retry_after = evidence["expires_at"]
+        state.cooldown_observed_at = evidence["observed_at"]
         state.status = ProviderAvailabilityStatus(evidence["state"])
         state.normalized_failure_class = evidence["reason"]
         state.unavailable_reason = evidence["reason"]
@@ -1607,11 +1616,14 @@ class ProviderPoolManager:
             if resource_id == "opencode":
                 return
             state.retry_after = None
+            state.cooldown_observed_at = None
             state.exhaustion_event = None
             state.normalized_failure_class = None
             state.status = ProviderAvailabilityStatus.UNKNOWN
+            state.readiness = ReadinessStatus.NOT_PROBED
             return
         state.retry_after = None
+        state.cooldown_observed_at = None
         state.exhaustion_event = None
         state.normalized_failure_class = None
         state.status = ProviderAvailabilityStatus.UNKNOWN

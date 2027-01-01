@@ -1589,10 +1589,17 @@ def test_overlapping_success_cannot_clear_smoke_subscription_reset(tmp_path, mon
     assert route.exclusion_for("opencode").reason == "SESSION_EXHAUSTED"
 
 
+@pytest.mark.parametrize("saved_readiness", [
+    "NOT_PROBED",
+    "UNAVAILABLE",
+    "UNREACHABLE",
+    "AUTH_REQUIRED",
+])
 @pytest.mark.parametrize("failure", ["PROVIDER_UNAVAILABLE", "TRANSPORT_UNAVAILABLE"])
-def test_elapsed_opencode_recovery_still_blocks_read_only_route(failure):
+def test_elapsed_opencode_recovery_still_blocks_read_only_route(failure, saved_readiness):
     from howlplane.control_plane.agent_registry import AgentRegistry
     from howlplane.control_plane.config_loader import ProviderResourceSettings
+    from howlplane.control_plane.resource_models import ReadinessStatus
 
     registry = AgentRegistry()
     pool = ProviderPoolManager(
@@ -1604,9 +1611,10 @@ def test_elapsed_opencode_recovery_still_blocks_read_only_route(failure):
     state.status = ProviderAvailabilityStatus.UNKNOWN
     state.normalized_failure_class = failure
     state.retry_after = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
-    # F1 control: a non-OpenCode provider with an elapsed cooldown stays selectable in read-only mode.
+    # N2 control: non-OpenCode provider with elapsed cooldown stays selectable even with stale bad readiness.
     claude = pool.get_resource_status("claude_code")
     claude.status = ProviderAvailabilityStatus.QUOTA_EXHAUSTED
+    claude.readiness = ReadinessStatus(saved_readiness)
     claude.retry_after = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
     pool.read_only = True
     route = pool.select_resource(opencode_task(), role="planning", explicit_resource_id="opencode")
@@ -1663,6 +1671,69 @@ def test_operator_reset_clears_durable_opencode_cooldown_and_smoke(tmp_path, mon
     cache = readiness.load_cache()["opencode"]
     assert cache.get("limits", []) == []
     assert "live_smoke" not in cache
+
+
+def test_stale_writer_after_reset_and_post_reset_short_failure(tmp_path, monkeypatch):
+    from howlplane.control_plane import agent_readiness as readiness
+    from howlplane.control_plane.agent_registry import AgentRegistry
+    from howlplane.control_plane.config_loader import ProviderResourceSettings
+
+    monkeypatch.setenv("HOWLPLANE_AGENT_READINESS_FILE", str(tmp_path / "readiness.json"))
+    store_path = tmp_path / "capacity.json"
+    registry = AgentRegistry()
+
+    def make_pool():
+        return ProviderPoolManager(
+            registry=AgentRegistry(agents=[registry.get_resource("opencode"), registry.get_resource("claude_code")]),
+            resources={"opencode": opencode_operator_settings(), "claude_code": ProviderResourceSettings()},
+            state_path=store_path, probe_on_start=False,
+        )
+
+    seed = make_pool()
+    long_err = _decode(monkeypatch, tmp_path, json.dumps({"type": "error", "error": {
+        "type": "usage_limit_reached", "status": 429, "retryAfterMs": 20 * 86400 * 1000,
+    }}), exit_code=1, success=False)
+    seed.record_result("opencode", long_err)
+    now = datetime.now(timezone.utc)
+    readiness.save_cache({"opencode": {
+        "live_smoke": {
+            "observed_at": now.isoformat(),
+            "failure_class": "SESSION_LIMIT",
+            "status": "FAIL",
+            "retry_after": (now + timedelta(days=20)).isoformat(),
+        },
+        "limits": [readiness.limit_entry(
+            "SESSION_EXHAUSTED", "agent", None, "provider pool", now,
+            reset_at=(now + timedelta(days=20)).isoformat(), reason="SESSION_LIMIT",
+        )],
+    }})
+    stale_cache = readiness.load_cache()
+    stale_pool = make_pool()
+    # Even if a later non-capacity failure bumps last_failure_at on stale_pool, cooldown_observed_at stays pre-reset.
+    stale_pool.get_resource_status("opencode").last_failure_at = (now + timedelta(seconds=10)).isoformat()
+
+    # Operator resets, then a short 5-minute RATE_LIMITED failure occurs.
+    reset_pool = make_pool()
+    reset_pool.reset_resource("opencode", reprobe=False, operator_reset=True)
+    short_err = _decode(monkeypatch, tmp_path, json.dumps({"type": "error", "error": {
+        "type": "rate_limit_error", "status": 429, "retryAfterMs": 300 * 1000,
+    }}), exit_code=1, success=False)
+    reset_pool.record_result("opencode", short_err)
+    short_deadline = reset_pool.get_resource_status("opencode").retry_after
+    assert short_deadline is not None
+
+    # Stale pool saving must NOT resurrect the 20-day cooldown; it must keep the 5-minute post-reset cooldown.
+    stale_pool.set_status("claude_code", ProviderAvailabilityStatus.AVAILABLE)
+    after = make_pool().get_resource_status("opencode")
+    assert after.retry_after == short_deadline
+    assert after.normalized_failure_class == "RATE_LIMITED"
+
+    # Stale readiness writer saving pre-reset cache must NOT resurrect pre-reset limits or smoke.
+    stale_cache["claude_code"] = {"local": {"observed_at": now.isoformat()}}
+    readiness.save_cache(stale_cache)
+    oc_cache = readiness.load_cache()["opencode"]
+    assert oc_cache.get("limits", []) == []
+    assert "live_smoke" not in oc_cache
 
 
 def test_two_live_pools_propagate_post_deadline_recovery_over_stale_writer(tmp_path):
