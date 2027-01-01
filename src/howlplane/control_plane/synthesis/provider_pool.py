@@ -510,17 +510,20 @@ class ProviderCapacityStore:
         local_dl, local_obs = _valid_cooldown(state)
         durable_dl, durable_obs = _valid_cooldown(durable)
 
+        def _copy_durable_cleared() -> None:
+            if state.status != ProviderAvailabilityStatus.DISABLED:
+                state.status = durable.status
+                state.readiness = durable.readiness
+                state.authentication = durable.authentication
+                state.unavailable_reason = durable.unavailable_reason
+            state.normalized_failure_class = durable.normalized_failure_class
+            state.exhaustion_event = durable.exhaustion_event
+
         if state.retry_after and local_dl is None:
             state.retry_after = None
             state.cooldown_observed_at = None
             if durable_dl is None:
-                if state.status != ProviderAvailabilityStatus.DISABLED:
-                    state.status = durable.status
-                    state.readiness = durable.readiness
-                    state.authentication = durable.authentication
-                    state.unavailable_reason = durable.unavailable_reason
-                state.normalized_failure_class = durable.normalized_failure_class
-                state.exhaustion_event = durable.exhaustion_event
+                _copy_durable_cleared()
             else:
                 if state.status != ProviderAvailabilityStatus.DISABLED:
                     state.status = ProviderAvailabilityStatus.UNKNOWN
@@ -546,13 +549,7 @@ class ProviderCapacityStore:
             if durable_reset and durable_reset >= local_dl and (not local_obs or durable_reset >= local_obs):
                 state.retry_after = None
                 state.cooldown_observed_at = None
-                if state.status != ProviderAvailabilityStatus.DISABLED:
-                    state.status = durable.status
-                    state.readiness = durable.readiness
-                    state.authentication = durable.authentication
-                    state.unavailable_reason = durable.unavailable_reason
-                state.normalized_failure_class = durable.normalized_failure_class
-                state.exhaustion_event = durable.exhaustion_event
+                _copy_durable_cleared()
                 state.reset_at = durable.reset_at
 
     def save(self, states: Dict[str, ProviderStatus]) -> Path:
