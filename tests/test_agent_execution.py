@@ -1754,8 +1754,7 @@ def test_post_reset_expired_cooldown_recovers_and_clears_durable(tmp_path, monke
         return pool
 
     p = make_pool()
-    p.reset_resource("opencode", reprobe=False, operator_reset=True)
-    # Place operator reset 1 hour ago so the post-reset cooldown is strictly post-reset AND already expired.
+    # Seed backdated state directly on a fresh store so operator_reset_at stays 1 hour ago on disk.
     st = p.get_resource_status("opencode")
     op_reset_dt = datetime.now(timezone.utc) - timedelta(hours=1)
     st.operator_reset_at = op_reset_dt.isoformat()
@@ -1764,20 +1763,60 @@ def test_post_reset_expired_cooldown_recovers_and_clears_durable(tmp_path, monke
     st.normalized_failure_class = "SESSION_LIMIT"
     st.cooldown_observed_at = (op_reset_dt + timedelta(minutes=1)).isoformat()
     st.last_failure_at = st.cooldown_observed_at
-    st.retry_after = (op_reset_dt + timedelta(minutes=2)).isoformat()
+    expected_dl = (op_reset_dt + timedelta(minutes=2)).isoformat()
+    st.retry_after = expected_dl
     p._persist()
+
+    # Precondition check: a fresh pool must observe the expired post-reset cooldown before recovery.
+    seeded = make_pool().get_resource_status("opencode")
+    assert seeded.retry_after == expected_dl
+    assert seeded.status == ProviderAvailabilityStatus.SESSION_EXHAUSTED
 
     from unittest.mock import patch
     from howlplane.control_plane.resource_models import ReadinessStatus
 
     p2 = make_pool()
+    probes = []
     def _ready(resource_id, profile, state):
+        probes.append(resource_id)
         state.status = ProviderAvailabilityStatus.AVAILABLE
         state.readiness = ReadinessStatus.READY
     with patch.object(p2, "_apply_readiness", side_effect=_ready):
         route = p2.select_resource(opencode_task(), role="planning", explicit_resource_id="opencode")
+    assert probes == ["opencode"]
     assert route.selected is not None and route.selected.resource_id == "opencode"
     assert make_pool().get_resource_status("opencode").retry_after is None
+
+
+def test_stale_writer_merge_preserves_durable_failure_reason():
+    from howlplane.control_plane.synthesis.provider_pool import ProviderCapacityStore, ProviderStatus
+
+    op_reset = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
+    local = ProviderStatus(
+        agent_id="opencode",
+        name="opencode",
+        status=ProviderAvailabilityStatus.SESSION_EXHAUSTED,
+        normalized_failure_class="SESSION_LIMIT",
+        unavailable_reason="SESSION_EXHAUSTED",
+        cooldown_observed_at=(op_reset - timedelta(minutes=5)).isoformat(),
+        last_failure_at=(op_reset - timedelta(minutes=5)).isoformat(),
+        retry_after=(op_reset + timedelta(days=20)).isoformat(),
+    )
+    durable = ProviderStatus(
+        agent_id="opencode",
+        name="opencode",
+        status=ProviderAvailabilityStatus.AUTH_REQUIRED,
+        normalized_failure_class="AUTHENTICATION_REQUIRED",
+        unavailable_reason="AUTH_EXPIRED",
+        operator_reset_at=op_reset.isoformat(),
+        reset_at=op_reset.isoformat(),
+        retry_after=None,
+    )
+    ProviderCapacityStore.merge_opencode_recovery(local, durable)
+    assert local.retry_after is None
+    assert local.status == ProviderAvailabilityStatus.AUTH_REQUIRED
+    assert local.unavailable_reason == "AUTH_EXPIRED"
+    assert local.normalized_failure_class == "AUTHENTICATION_REQUIRED"
 
 
 def test_two_live_pools_propagate_post_deadline_recovery_over_stale_writer(tmp_path):
