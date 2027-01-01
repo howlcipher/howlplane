@@ -513,22 +513,26 @@ class ProviderCapacityStore:
         if state.retry_after and local_dl is None:
             state.retry_after = None
             state.cooldown_observed_at = None
-            if state.status != ProviderAvailabilityStatus.DISABLED:
-                if durable_dl is None:
+            if durable_dl is None:
+                if state.status != ProviderAvailabilityStatus.DISABLED:
                     state.status = durable.status
                     state.readiness = durable.readiness
                     state.authentication = durable.authentication
-                else:
+                    state.unavailable_reason = durable.unavailable_reason
+                state.normalized_failure_class = durable.normalized_failure_class
+                state.exhaustion_event = durable.exhaustion_event
+            else:
+                if state.status != ProviderAvailabilityStatus.DISABLED:
                     state.status = ProviderAvailabilityStatus.UNKNOWN
-                state.unavailable_reason = None
-            state.normalized_failure_class = None
-            state.exhaustion_event = None
+                    state.unavailable_reason = None
+                state.normalized_failure_class = None
+                state.exhaustion_event = None
             if durable_op_reset and (not local_op_reset or durable_op_reset >= local_op_reset):
                 state.reset_at = durable.reset_at
 
         if durable_dl and (not local_dl or durable_dl > local_dl):
             reset = parse_time(state.reset_at)
-            if not reset or reset < durable_dl or (effective_op_reset and durable_obs and durable_obs > effective_op_reset):
+            if not reset or reset < durable_dl:
                 state.retry_after = durable.retry_after
                 state.cooldown_observed_at = durable.cooldown_observed_at or durable.last_failure_at
                 if state.status != ProviderAvailabilityStatus.DISABLED:

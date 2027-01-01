@@ -1736,6 +1736,50 @@ def test_stale_writer_after_reset_and_post_reset_short_failure(tmp_path, monkeyp
     assert "live_smoke" not in oc_cache
 
 
+def test_post_reset_expired_cooldown_recovers_and_clears_durable(tmp_path, monkeypatch):
+    from howlplane.control_plane.agent_registry import AgentRegistry
+    from howlplane.control_plane.config_loader import ProviderResourceSettings
+
+    monkeypatch.setenv("HOWLPLANE_AGENT_READINESS_FILE", str(tmp_path / "readiness.json"))
+    store_path = tmp_path / "capacity.json"
+    registry = AgentRegistry()
+
+    def make_pool():
+        pool = ProviderPoolManager(
+            registry=AgentRegistry(agents=[registry.get_resource("opencode")]),
+            resources={"opencode": opencode_operator_settings()},
+            state_path=store_path, probe_on_start=False,
+        )
+        pool.read_only = False
+        return pool
+
+    p = make_pool()
+    p.reset_resource("opencode", reprobe=False, operator_reset=True)
+    # Place operator reset 1 hour ago so the post-reset cooldown is strictly post-reset AND already expired.
+    st = p.get_resource_status("opencode")
+    op_reset_dt = datetime.now(timezone.utc) - timedelta(hours=1)
+    st.operator_reset_at = op_reset_dt.isoformat()
+    st.reset_at = op_reset_dt.isoformat()
+    st.status = ProviderAvailabilityStatus.SESSION_EXHAUSTED
+    st.normalized_failure_class = "SESSION_LIMIT"
+    st.cooldown_observed_at = (op_reset_dt + timedelta(minutes=1)).isoformat()
+    st.last_failure_at = st.cooldown_observed_at
+    st.retry_after = (op_reset_dt + timedelta(minutes=2)).isoformat()
+    p._persist()
+
+    from unittest.mock import patch
+    from howlplane.control_plane.resource_models import ReadinessStatus
+
+    p2 = make_pool()
+    def _ready(resource_id, profile, state):
+        state.status = ProviderAvailabilityStatus.AVAILABLE
+        state.readiness = ReadinessStatus.READY
+    with patch.object(p2, "_apply_readiness", side_effect=_ready):
+        route = p2.select_resource(opencode_task(), role="planning", explicit_resource_id="opencode")
+    assert route.selected is not None and route.selected.resource_id == "opencode"
+    assert make_pool().get_resource_status("opencode").retry_after is None
+
+
 def test_two_live_pools_propagate_post_deadline_recovery_over_stale_writer(tmp_path):
     from howlplane.control_plane.agent_registry import AgentRegistry
     from howlplane.control_plane.config_loader import ProviderResourceSettings
