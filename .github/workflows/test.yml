@@ -57,13 +57,15 @@ jobs:
         run: |
           bash scripts/fetch_frame_artifact_compiler.sh "$RUNNER_TEMP/frame-v010"
           echo "HOWLFRAME_ARTIFACT_COMPILER_BIN=$RUNNER_TEMP/frame-v010/howlframe" >> "$GITHUB_ENV"
-      - name: Install pinned HowlFrame binary
+      - name: Build and verify pinned HowlFrame v0.4.0 runtime
         run: |
-          mkdir -p "$HOME/.local/bin"
-          git clone https://github.com/howlcipher/howlframe.git /tmp/howlframe
-          git -C /tmp/howlframe checkout --detach e8f3349a3526f53435d915413c04cb062af1ce99
-          cd /tmp/howlframe && go build -o "$HOME/.local/bin/howlframe" howlframe.go
-          echo "$HOME/.local/bin" >> $GITHUB_PATH
+          mkdir -p "$RUNNER_TEMP/frame-v040"
+          git clone --depth 1 --branch v0.4.0 https://github.com/howlcipher/howlframe.git "$RUNNER_TEMP/frame-source"
+          git -C "$RUNNER_TEMP/frame-source" checkout --detach 9961a3c0cfef9445bebf3c424b7d1706c90f41af
+          (cd "$RUNNER_TEMP/frame-source" && go build -buildvcs=true -o "$RUNNER_TEMP/frame-v040/howlframe" .)
+          bash scripts/verify_frame_runtime.sh "$RUNNER_TEMP/frame-v040/howlframe"
+          echo "$RUNNER_TEMP/frame-v040" >> "$GITHUB_PATH"
+          echo "HOWLFRAME_BIN=$RUNNER_TEMP/frame-v040/howlframe" >> "$GITHUB_ENV"
       - name: Run fast deterministic suite
         run: make test-fast
 
@@ -100,13 +102,15 @@ jobs:
         run: |
           bash scripts/fetch_frame_artifact_compiler.sh "$RUNNER_TEMP/frame-v010"
           echo "HOWLFRAME_ARTIFACT_COMPILER_BIN=$RUNNER_TEMP/frame-v010/howlframe" >> "$GITHUB_ENV"
-      - name: Install pinned HowlFrame binary
+      - name: Build and verify pinned HowlFrame v0.4.0 runtime
         run: |
-          mkdir -p "$HOME/.local/bin"
-          git clone https://github.com/howlcipher/howlframe.git /tmp/howlframe
-          git -C /tmp/howlframe checkout --detach e8f3349a3526f53435d915413c04cb062af1ce99
-          cd /tmp/howlframe && go build -o "$HOME/.local/bin/howlframe" howlframe.go
-          echo "$HOME/.local/bin" >> $GITHUB_PATH
+          mkdir -p "$RUNNER_TEMP/frame-v040"
+          git clone --depth 1 --branch v0.4.0 https://github.com/howlcipher/howlframe.git "$RUNNER_TEMP/frame-source"
+          git -C "$RUNNER_TEMP/frame-source" checkout --detach 9961a3c0cfef9445bebf3c424b7d1706c90f41af
+          (cd "$RUNNER_TEMP/frame-source" && go build -buildvcs=true -o "$RUNNER_TEMP/frame-v040/howlframe" .)
+          bash scripts/verify_frame_runtime.sh "$RUNNER_TEMP/frame-v040/howlframe"
+          echo "$RUNNER_TEMP/frame-v040" >> "$GITHUB_PATH"
+          echo "HOWLFRAME_BIN=$RUNNER_TEMP/frame-v040/howlframe" >> "$GITHUB_ENV"
       # `shell: bash` is load-bearing: it runs the step under `bash -eo pipefail`.
       # GitHub's default shell is `bash -e {0}`, which does NOT set pipefail, so
       # piping pytest into `tee` would hand the step tee's exit status and this
@@ -156,13 +160,15 @@ jobs:
         run: |
           bash scripts/fetch_frame_artifact_compiler.sh "$RUNNER_TEMP/frame-v010"
           echo "HOWLFRAME_ARTIFACT_COMPILER_BIN=$RUNNER_TEMP/frame-v010/howlframe" >> "$GITHUB_ENV"
-      - name: Install pinned HowlFrame binary
+      - name: Build and verify pinned HowlFrame v0.4.0 runtime
         run: |
-          mkdir -p "$HOME/.local/bin"
-          git clone https://github.com/howlcipher/howlframe.git /tmp/howlframe
-          git -C /tmp/howlframe checkout --detach e8f3349a3526f53435d915413c04cb062af1ce99
-          cd /tmp/howlframe && go build -o "$HOME/.local/bin/howlframe" howlframe.go
-          echo "$HOME/.local/bin" >> $GITHUB_PATH
+          mkdir -p "$RUNNER_TEMP/frame-v040"
+          git clone --depth 1 --branch v0.4.0 https://github.com/howlcipher/howlframe.git "$RUNNER_TEMP/frame-source"
+          git -C "$RUNNER_TEMP/frame-source" checkout --detach 9961a3c0cfef9445bebf3c424b7d1706c90f41af
+          (cd "$RUNNER_TEMP/frame-source" && go build -buildvcs=true -o "$RUNNER_TEMP/frame-v040/howlframe" .)
+          bash scripts/verify_frame_runtime.sh "$RUNNER_TEMP/frame-v040/howlframe"
+          echo "$RUNNER_TEMP/frame-v040" >> "$GITHUB_PATH"
+          echo "HOWLFRAME_BIN=$RUNNER_TEMP/frame-v040/howlframe" >> "$GITHUB_ENV"
       # A vendored producer schema must equal the file at the commit its
       # SOURCE.md pins, and that commit must be on the producer's main
       # (docs/INTEROP.md in howlcipher/howl, section 6).

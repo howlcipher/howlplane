@@ -737,22 +737,13 @@ never clears an explicit parent value. Each option requires a path value.
 Validation maintenance separates existing Bandit annotation reasons from rule IDs
 and removes obsolete suppressions. It changes no runtime behavior or trust policy.
 
-The generated-application CI suites compile and execute against HowlFrame source
-`e8f3349a3526f53435d915413c04cb062af1ce99` (2026-11-27; HowlFrame `main` with persistent-vector VM
-lists and re-entrant backends from howlframe#320, and the `--replay` recorder
-fix of #321 that the TUI replay tests need). Fast, full and
-nightly jobs use that same immutable commit. Before the move, the full suite,
-including generated notes/todo acceptance and both packaged HFBC1 artifacts,
-passed against it; the previous pins were `e64256e5059df32bef82ef42f9814750f3a06fad` (`terminal_app`
-replay, line editing, paste-marked lines, styled views and `--color`, which
-`howlplane tui` needs), `dffcb001222d9bedc2d6eb615541450b5f68bcd3` (the versioned runtime
-error, exec process bounds, the `process:exec_inherit_env=` grant and
-`terminal_app`), `928c00503f1de75e21487d020864076e67323eb4` (VM resource-bound fixes
-for bugs #73 to #76) and `41d56cecd9e8f936cf9da35240331ab7da0244cd`. A moving sibling
-default branch is still not a runtime compatibility guarantee: an earlier newer
-revision failed generated notes/todo acceptance. The source pin records the
-tested contract; it does not establish compatibility with newer Frame commits or
-identify a published release by version.
+The generated-application CI suites build and execute the genuine HowlFrame
+v0.4.0 release source (`9961a3c0cfef9445bebf3c424b7d1706c90f41af`).
+Fast, full and nightly jobs verify Go build metadata, the clean source revision,
+and the runtime's version and HFBC2 declaration. The published v0.1.0 compiler
+remains a separate checksum-verified producer for the committed HFBC1 assessment
+and audit artifacts. The TUI HFBC2 provenance records the v0.4.0 source build
+and the integration suite checks byte-for-byte reproducibility.
 
 ### Bind a finite queue to an existing mission
 
