@@ -740,22 +740,13 @@ never clears an explicit parent value. Each option requires a path value.
 Validation maintenance separates existing Bandit annotation reasons from rule IDs
 and removes obsolete suppressions. It changes no runtime behavior or trust policy.
 
-The generated-application CI suites compile and execute against HowlFrame source
-`e8f3349a3526f53435d915413c04cb062af1ce99` (2026-11-27; HowlFrame `main` with persistent-vector VM
-lists and re-entrant backends from howlframe#320, and the `--replay` recorder
-fix of #321 that the TUI replay tests need). Fast, full and
-nightly jobs use that same immutable commit. Before the move, the full suite,
-including generated notes/todo acceptance and both packaged HFBC1 artifacts,
-passed against it; the previous pins were `e64256e5059df32bef82ef42f9814750f3a06fad` (`terminal_app`
-replay, line editing, paste-marked lines, styled views and `--color`, which
-`howlplane tui` needs), `dffcb001222d9bedc2d6eb615541450b5f68bcd3` (the versioned runtime
-error, exec process bounds, the `process:exec_inherit_env=` grant and
-`terminal_app`), `928c00503f1de75e21487d020864076e67323eb4` (VM resource-bound fixes
-for bugs #73 to #76) and `41d56cecd9e8f936cf9da35240331ab7da0244cd`. A moving sibling
-default branch is still not a runtime compatibility guarantee: an earlier newer
-revision failed generated notes/todo acceptance. The source pin records the
-tested contract; it does not establish compatibility with newer Frame commits or
-identify a published release by version.
+The generated-application CI suites build and execute the genuine HowlFrame
+v0.4.0 release source (`9961a3c0cfef9445bebf3c424b7d1706c90f41af`).
+Fast, full and nightly jobs verify Go build metadata, the clean source revision,
+and the runtime's version and HFBC2 declaration. The published v0.1.0 compiler
+remains a separate checksum-verified producer for the committed HFBC1 assessment
+and audit artifacts. The TUI HFBC2 provenance records the v0.4.0 source build
+and the integration suite checks byte-for-byte reproducibility.
 
 ### Bind a finite queue to an existing mission
 
@@ -815,3 +806,19 @@ pass, failure, timeout, interruption, or unavailable outcome. The records carry 
 structured outcomes. Prompts, command lines, and subprocess output stay in
 their existing workflow boundaries. CPU, memory, and token usage remain unknown
 at these call sites.
+
+### Linked approval recovery
+
+For an awaiting-human task with a HowlChangeOps decision, approval requires an
+affirmative terminal confirmation or an explicit owner-attested
+`--owner-confirmed` flag, a writable audit ledger, and a successful native approval response. The
+confirmation guarantee is `cooperative_confirmation_only`. A failed, unavailable,
+interrupted or unconfirmed relay leaves a pending decision with a diagnostic
+and returns a failure status. The generated decision packet digest and native decision linkage are bound to
+durable task state. A missing or changed packet blocks approval. A definitive refusal or unavailable relay can be rejected. An interrupted or
+indeterminate external operation, including an inaccessible native approval
+artifact, requires owner reconciliation before approval or rejection can proceed.
+The reconciliation requirement survives retries and process restarts. A partially
+recorded rejection continues to deny approval and retries repair the terminal
+task state and synchronize its audit entry. Resume still requires the existing
+execution and verification gates.

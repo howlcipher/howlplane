@@ -701,7 +701,11 @@ def cmd_work(args: argparse.Namespace) -> int:
     exit_code = 2 if boundary_res.requires_human_approval else 0
     dp_path = run_dir / "decision_packet.md"
     if boundary_res.requires_human_approval and boundary_res.decision_packet:
-        dp_path.write_text(boundary_res.decision_packet.render_markdown(), encoding="utf-8")
+        binding = spec.metadata.get("approval_packet") or {}
+        if binding.get("changeops_decision_id"):
+            boundary_res.decision_packet.changeops_decision_id = binding["changeops_decision_id"]
+            boundary_res.decision_packet.executor_id = "howlchangeops"
+        boundary_res.decision_packet.persist(run_dir, spec)
     if as_json:
         prepared = prepared_document(spec, decision, plan, boundary_res, run_dir, launch_cmd, exit_code)
         print(json.dumps(_with_timeout(prepared, timeout_seconds), indent=2))

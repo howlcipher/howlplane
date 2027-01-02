@@ -10,7 +10,7 @@ and validates tamper-evident execution receipts.
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
-import hashlib, json, os, subprocess, time
+import hashlib, json, os, re, stat, subprocess, time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -326,10 +326,12 @@ class HowlChangeOpsExecutor(AuthorityExecutor):
         (owner_confirmed). Otherwise nothing is sent and the owner is told to
         run `howlchangeops approve` at a terminal.
         """
+        if not isinstance(decision_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", decision_id):
+            return False, "Invalid HowlChangeOps decision identifier"
         bin_path = self.get_binary_path()
         if not bin_path:
             return False, "HowlChangeOps binary not found"
-        if not owner_confirmed:
+        if owner_confirmed is not True:
             return False, (
                 f"OWNER_CONFIRMATION_REQUIRED: HowlChangeOps decision {decision_id} needs the owner's approval; "
                 f"run `howlchangeops approve {decision_id}` at a terminal"
@@ -347,14 +349,59 @@ class HowlChangeOpsExecutor(AuthorityExecutor):
             args += ["--approver", approver]
         try:
             envelope, res = self._run(args, Path(repo_path).resolve(), timeout=30)
-        except Exception as e:
-            return False, str(e)
+        except Exception:
+            return False, "HowlChangeOps approval invocation failed"
         if envelope is None:
             return False, f"HowlChangeOps approve printed no howl.result/v1 envelope (exit {res.returncode})"
-        if envelope["status"] == "ok":
-            return True, f"Decision {decision_id} approved ({(envelope.get('data') or {}).get('approval_id')})"
-        error = envelope.get("error") or {}
-        return False, f"{error.get('code', envelope['status'])}: {error.get('message', '')}".strip()
+        data = envelope.get("data")
+        if (
+            res.returncode == 0
+            and envelope["status"] == "ok"
+            and envelope.get("command") == ["approve"]
+            and isinstance(data, dict)
+            and data.get("decision_id") == decision_id
+            and isinstance(data.get("approval_id"), str)
+            and data["approval_id"].strip()
+            and not envelope.get("error")
+        ):
+            try:
+                approval_file = Path(repo_path).resolve() / ".howlchangeops" / "approvals" / f"{decision_id}.json"
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                with os.fdopen(os.open(approval_file, flags), "rb") as stream:
+                    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                        return False, "HowlChangeOps approval artifact unavailable"
+                    raw = stream.read(65537)
+                if len(raw) > 65536:
+                    return False, "HowlChangeOps approval artifact unavailable"
+                approval = json.loads(raw)
+                if (
+                    approval.get("decision_id") == decision_id
+                    and approval.get("approval_id") == data["approval_id"]
+                ):
+                    return True, "HowlChangeOps confirmed approval"
+            except Exception:
+                return False, "HowlChangeOps approval artifact unavailable"
+            return False, "HowlChangeOps approval artifact does not match response"
+        error = envelope.get("error")
+        if (res.returncode != 0 and envelope.get("command") == ["approve"]
+                and envelope.get("status") == "blocked" and data is None
+                and isinstance(error, dict) and error.get("code") == "APPROVAL_KEY_MISSING"):
+            return False, "APPROVAL_KEY_MISSING: approval key unavailable"
+        return False, "HowlChangeOps did not confirm approval"
+
+    def approval_artifact_exists(self, decision_id: str, repo_path: Union[str, Path]) -> bool:
+        """Any existing native artifact makes an incomplete relay ambiguous."""
+        if not isinstance(decision_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", decision_id):
+            return True
+        path = Path(repo_path).resolve() / ".howlchangeops" / "approvals" / f"{decision_id}.json"
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            # An inaccessible native artifact is not evidence of absence.
+            return True
+        return True
 
     def has_approval(self, decision_id: str, repo_path: Union[str, Path]) -> bool:
         """Whether HowlChangeOps holds an approval file for decision_id (it verifies the signature on execute)."""

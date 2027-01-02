@@ -79,6 +79,10 @@ class ApprovalRequiredError(HumanLifecycleError):
     pass
 
 
+class ReconciliationRequiredError(ApprovalRequiredError):
+    """An external authorization may have completed; manual reconciliation is required."""
+
+
 class UnsupportedActionError(HumanLifecycleError):
     """Raised when an authorized action has no supporting bounded executor."""
     pass
@@ -242,6 +246,20 @@ class HumanDecisionPacket(DataClassSerializationMixin):
 ---
 *Awaiting explicit human approval. Lack of response is treated as DENIED (fail-closed).*
 """
+
+    def persist(self, run_dir: Path, task_spec: TaskSpec) -> None:
+        """Bind the reviewed presentation to durable task state before showing it."""
+        from howlplane.control_plane.atomic_io import atomic_write_text
+
+        markdown = self.render_markdown()
+        task_spec.metadata["approval_packet"] = {
+            "sha256": hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
+            "changeops_decision_id": self.changeops_decision_id,
+            "relay_required": bool(self.changeops_decision_id or self.executor_id == "howlchangeops"),
+        }
+        task_spec.save_to_file(run_dir / "task.yaml")
+        atomic_write_text(run_dir / "decision_packet.md", markdown)
+
 
 
 @dataclass
@@ -553,7 +571,7 @@ class HumanDecisionRecord(DataClassSerializationMixin):
     """Durable, structured human decision artifact scoped to a task and reviewed repository state."""
 
     task_id: str
-    decision: str  # "approved" | "rejected"
+    decision: str  # "pending" | "approved" | "rejected"
     timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     boundary_triggers: List[str] = field(default_factory=list)
     operator_source: str = "cli"
@@ -563,6 +581,12 @@ class HumanDecisionRecord(DataClassSerializationMixin):
     decision_packet_sha256: Optional[str] = None
     changeops_decision_id: Optional[str] = None
     schema: str = HUMAN_DECISION_SCHEMA_VERSION
+    authorization_guarantee: Optional[str] = None
+    relay_status: str = "not_required"
+    relay_error: Optional[str] = None
+    relay_required: bool = False
+    reconciliation_required: bool = False
+    rejection_audit_pending: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -590,6 +614,12 @@ class HumanDecisionRecord(DataClassSerializationMixin):
             decision_packet_sha256=data.get("decision_packet_sha256"),
             changeops_decision_id=data.get("changeops_decision_id"),
             schema=data.get("schema", HUMAN_DECISION_SCHEMA_VERSION),
+            authorization_guarantee=data.get("authorization_guarantee"),
+            relay_status=data.get("relay_status", "unknown" if data.get("changeops_decision_id") else "not_required"),
+            relay_error=data.get("relay_error"),
+            relay_required=data.get("relay_required", bool(data.get("changeops_decision_id"))),
+            reconciliation_required=data.get("reconciliation_required", False),
+            rejection_audit_pending=data.get("rejection_audit_pending", False),
         )
 
 
@@ -699,6 +729,12 @@ class HumanLifecycleManager:
             return None
         return HumanDecisionRecord.load_from_file(str(dec_file))
 
+    @staticmethod
+    def approval_effective(record: HumanDecisionRecord) -> bool:
+        return record.decision == "approved" and (
+            not (record.relay_required or record.changeops_decision_id) or record.relay_status == "succeeded"
+        )
+
     @classmethod
     def _prepare_decision(
         cls,
@@ -706,7 +742,8 @@ class HumanLifecycleManager:
         task_id: str,
         decision: str,
         reason: Optional[str] = None,
-    ) -> Tuple[Path, TaskSpec, RepositoryStateFingerprint, Optional[str], List[str], Optional[str]]:
+        ledger: Optional[EvidenceLedger] = None,
+    ) -> Tuple[Path, TaskSpec, RepositoryStateFingerprint, Optional[str], List[str], Optional[str], bool]:
         run_dir = cls.get_run_dir(target_repo, task_id)
         if not run_dir.is_dir() or not (run_dir / "task.yaml").is_file():
             raise TaskRunNotFoundError(f"Task run '{task_id}' not found in {target_repo}/.task_runs")
@@ -714,7 +751,29 @@ class HumanLifecycleManager:
         task_spec = cls.load_task_spec(run_dir)
 
         existing = cls.load_decision(run_dir)
-        if existing and existing.decision != decision:
+        if existing and existing.decision == "pending":
+            from howlplane.control_plane.executor import HowlChangeOpsExecutor
+
+            native_artifact = bool(existing.changeops_decision_id and
+                                   HowlChangeOpsExecutor().approval_artifact_exists(
+                                       existing.changeops_decision_id, target_repo))
+            if native_artifact and not existing.reconciliation_required:
+                existing.reconciliation_required = True
+                existing.save_to_file(run_dir / "human_decision.json")
+            if (existing.reconciliation_required or native_artifact
+                    or existing.relay_status in ("pending", "interrupted", "error", "succeeded", "stale", "unknown")):
+                if ledger:
+                    ledger.append_entry(EvidenceEntry(
+                        task_id=task_id, agent_id="human_operator", action="human_decision",
+                        result="reconciliation_required", metadata={
+                            "requested_decision": decision, "relay_status": existing.relay_status,
+                            "changeops_decision_id": existing.changeops_decision_id,
+                        },
+                    ))
+                raise ReconciliationRequiredError(
+                    "Prior approval relay may have completed externally; owner reconciliation required."
+                )
+        elif existing and existing.decision != decision:
             opp = "APPROVED" if decision == "rejected" else "REJECTED"
             raise ContradictoryDecisionError(
                 f"Task '{task_id}' was previously {opp}. Contradictory {decision} rejected (fail-closed)."
@@ -722,15 +781,21 @@ class HumanLifecycleManager:
 
         # Even an identical retry must report closure after checking for a conflicting approval.
         if decision == "rejected" and task_spec.current_state in ("failed", "cancelled"):
-            raise TaskAlreadyClosedError(task_id, task_spec.current_state, existing)
+            if not (existing and existing.decision == "rejected" and existing.rejection_audit_pending):
+                raise TaskAlreadyClosedError(task_id, task_spec.current_state, existing)
 
         if decision == "rejected" and task_spec.current_state == "complete":
             raise InvalidTaskStateError(f"Task '{task_id}' is already COMPLETE and cannot be rejected.")
 
-        if existing and (not reason or reason == existing.reason):
-            return run_dir, task_spec, None, None, None, None
+        repeated = (
+            existing is not None and existing.decision == decision
+            and (not reason or reason == existing.reason)
+            and (decision != "approved" or cls.approval_effective(existing))
+        )
+        if existing and existing.decision == "rejected" and decision == "rejected":
+            return run_dir, task_spec, None, None, None, None, False
 
-        if decision == "approved" and task_spec.current_state != "awaiting_human":
+        if decision == "approved" and not repeated and task_spec.current_state != "awaiting_human":
             if task_spec.current_state == "complete":
                 raise InvalidTaskStateError(f"Task '{task_id}' is already COMPLETE.")
             if task_spec.current_state == "failed":
@@ -761,7 +826,38 @@ class HumanLifecycleManager:
                     if dec_val and dec_val != "None":
                         changeops_dec_id = dec_val
 
-        return run_dir, task_spec, current_fp, dp_sha, triggers, changeops_dec_id
+        binding = task_spec.metadata.get("approval_packet")
+        relay_required = bool(changeops_dec_id)
+        if binding is not None and decision == "approved":
+            if not isinstance(binding, dict) or (
+                dp_sha is None or binding.get("sha256") != dp_sha
+                or binding.get("changeops_decision_id") != changeops_dec_id
+                or type(binding.get("relay_required")) is not bool
+            ):
+                raise StaleApprovalError("Reviewed approval packet is missing or differs from durable task evidence.")
+            relay_required = binding["relay_required"] or relay_required
+        elif decision == "approved" and not changeops_dec_id:
+            # Legacy runs lack the structured marker. A missing native link
+            # cannot authorize a task that explicitly requires ChangeOps.
+            relay_required = any(
+                action.executor_id == "howlchangeops" for action in infer_proposed_actions(
+                    task_spec.objective, task_spec.repository,
+                    human_approval_requirements=task_spec.human_approval_requirements,
+                )
+            )
+        if existing and existing.decision == "approved" and decision == "approved":
+            if (
+                not existing.repository_state
+                or check_repository_drift(existing.repository_state, current_fp)[0]
+                or existing.decision_packet_sha256 != dp_sha
+                or existing.changeops_decision_id != changeops_dec_id
+                or (relay_required and existing.relay_status != "succeeded")
+            ):
+                raise StaleApprovalError("Existing approval no longer matches reviewed evidence.")
+            if repeated or (relay_required and cls.approval_effective(existing)):
+                return run_dir, task_spec, None, None, None, None, relay_required
+
+        return run_dir, task_spec, current_fp, dp_sha, triggers, changeops_dec_id, relay_required
 
     @classmethod
     def approve(
@@ -777,73 +873,166 @@ class HumanLifecycleManager:
         """
         Records an explicit human approval for a task awaiting authorization.
 
-        The HowlChangeOps decision is approved too only when owner_confirmed: a
-        person approved at a terminal (or passed --owner-confirmed). Otherwise
-        the owner approves it with `howlchangeops approve` before resuming.
+        Linked HowlChangeOps decisions require explicit cooperative confirmation
+        and a successful relay before this record authorizes continuation.
         Enforces idempotency, fail-closed contradictory checks, repository state binding,
         and links authorization to HowlChangeOps when applicable.
         """
-        run_dir, task_spec, current_fp, dp_sha, triggers, changeops_dec_id = cls._prepare_decision(
-            target_repo, task_id, "approved", reason=reason
-        )
-        if current_fp is None:
-            return cls.load_decision(run_dir)
+        from howlplane.control_plane.locking import TaskLock
 
-        patch_file = run_dir / "diff.patch"
-        if patch_file.is_file():
-            reviewed_diff = patch_file.read_text(encoding="utf-8")
-            reviewed_sha = hashlib.sha256(reviewed_diff.encode("utf-8")).hexdigest()
-            if current_fp.diff_sha256 != reviewed_sha:
-                raise RepositoryDriftError(
-                    f"Repository code has changed since task '{task_id}' was reviewed. Approval cannot authorize unreviewed changes."
-                )
-
-        record = HumanDecisionRecord(
-            task_id=task_id,
-            decision="approved",
-            timestamp=datetime.now(timezone.utc).isoformat(),
-            boundary_triggers=triggers,
-            operator_source=operator_source,
-            reason=reason,
-            repository=Path(target_repo).name,
-            repository_state=current_fp,
-            decision_packet_sha256=dp_sha,
-            changeops_decision_id=changeops_dec_id,
-        )
-        record.save_to_file(run_dir / "human_decision.json")
-
-        # Link to HowlChangeOps approval if available
-        if changeops_dec_id:
-            try:
-                from howlplane.control_plane.executor import HowlChangeOpsExecutor
-                executor = HowlChangeOpsExecutor()
-                if executor.is_available() and owner_confirmed:
-                    executor.approve(
-                        changeops_dec_id, target_repo, run_dir, owner_confirmed=True, approver=approver
-                    )
-            except Exception:
-                pass
-
-        if ledger:
-            ledger.append_entry(
-                EvidenceEntry(
-                    task_id=task_id,
-                    agent_id="human_operator",
-                    action="human_approval",
-                    result="approved",
-                    human_decision="approved",
-                    artifact=str(run_dir / "human_decision.json"),
-                    metadata={
-                        "reason": reason,
-                        "operator_source": operator_source,
-                        "boundaries": triggers,
-                        "commit_sha": current_fp.commit_sha,
-                        "changeops_decision_id": changeops_dec_id,
-                    },
-                )
+        with TaskLock(target_repo, task_id, operation="approve", command="howlplane approve"):
+            run_dir, task_spec, current_fp, dp_sha, triggers, changeops_dec_id, relay_required = cls._prepare_decision(
+                target_repo, task_id, "approved", reason=reason, ledger=ledger
             )
+            if current_fp is None:
+                return cls.load_decision(run_dir)
 
-        return record
+            patch_file = run_dir / "diff.patch"
+            if patch_file.is_file():
+                reviewed_diff = patch_file.read_text(encoding="utf-8")
+                reviewed_sha = hashlib.sha256(reviewed_diff.encode("utf-8")).hexdigest()
+                if current_fp.diff_sha256 != reviewed_sha:
+                    raise RepositoryDriftError(
+                        f"Repository code has changed since task '{task_id}' was reviewed. Approval cannot authorize unreviewed changes."
+                    )
+
+            existing = cls.load_decision(run_dir)
+            if existing and not cls.approval_effective(existing):
+                if (
+                    not existing.repository_state
+                    or check_repository_drift(existing.repository_state, current_fp)[0]
+                    or existing.decision_packet_sha256 != dp_sha
+                    or existing.changeops_decision_id != changeops_dec_id
+                ):
+                    raise StaleApprovalError("Pending approval evidence changed; a new reviewed task is required.")
+
+            record = HumanDecisionRecord(
+                task_id=task_id,
+                decision="pending",
+                timestamp=datetime.now(timezone.utc).isoformat(),
+                boundary_triggers=triggers,
+                operator_source=operator_source,
+                reason=reason,
+                repository=Path(target_repo).name,
+                repository_state=current_fp,
+                decision_packet_sha256=dp_sha,
+                changeops_decision_id=changeops_dec_id,
+                authorization_guarantee="cooperative_confirmation_only",
+                relay_status="pending" if relay_required else "not_required",
+                relay_required=relay_required,
+            )
+            artifact = run_dir / "human_decision.json"
+
+            def audit(action: str) -> None:
+                if ledger:
+                    ledger.append_entry(
+                        EvidenceEntry(
+                            task_id=task_id,
+                            agent_id="human_operator",
+                            action=action,
+                            result=record.relay_status if action == "human_decision" else record.decision,
+                            human_decision=record.decision if record.decision == "approved" else None,
+                            artifact=str(artifact),
+                            metadata={
+                                "reason": reason,
+                                "operator_source": operator_source,
+                                "boundaries": triggers,
+                                "commit_sha": current_fp.commit_sha,
+                                "changeops_decision_id": changeops_dec_id,
+                                "authorization_guarantee": record.authorization_guarantee,
+                                "relay_status": record.relay_status,
+                                "relay_error": record.relay_error,
+                                "relay_required": record.relay_required,
+                                "reconciliation_required": record.reconciliation_required,
+                            },
+                        )
+                    )
+
+            if relay_required:
+                if ledger is None:
+                    record.relay_status = "audit_unavailable"
+                    record.relay_error = "Approval audit ledger required"
+                    record.save_to_file(artifact)
+                    return record
+                record.save_to_file(artifact)
+                try:
+                    audit("human_decision")
+                except Exception:
+                    record.relay_status = "audit_unavailable"
+                    record.relay_error = "Approval audit ledger unavailable before relay"
+                    record.save_to_file(artifact)
+                    raise
+                try:
+                    from howlplane.control_plane.executor import HowlChangeOpsExecutor
+
+                    if not changeops_dec_id:
+                        record.relay_status = "unavailable"
+                        record.relay_error = "Required ChangeOps decision identifier unavailable"
+                    elif owner_confirmed is not True:
+                        record.relay_status = "unconfirmed"
+                        record.relay_error = "Explicit owner confirmation required"
+                    else:
+                        executor = HowlChangeOpsExecutor()
+                        if not executor.is_available():
+                            record.relay_status = "unavailable"
+                            record.relay_error = "HowlChangeOps unavailable"
+                        else:
+                            record.reconciliation_required = True
+                            record.save_to_file(artifact)
+                            ok, message = executor.approve(
+                                changeops_dec_id, target_repo, run_dir,
+                                owner_confirmed=True, approver=approver,
+                            )
+                            if ok is True:
+                                record.relay_status = "succeeded"
+                            else:
+                                record.relay_status = "failed"
+                                record.reconciliation_required = (
+                                    message != "APPROVAL_KEY_MISSING: approval key unavailable"
+                                    or executor.approval_artifact_exists(changeops_dec_id, target_repo)
+                                )
+                                record.relay_error = (
+                                    message if message in (
+                                        "APPROVAL_KEY_MISSING: approval key unavailable",
+                                        "HowlChangeOps approval invocation failed",
+                                    ) else "HowlChangeOps did not confirm approval"
+                                )
+                except KeyboardInterrupt:
+                    record.relay_status = "interrupted"
+                    record.relay_error = "Approval relay interrupted; reconcile before retry"
+                    record.save_to_file(artifact)
+                    audit("human_decision")
+                    raise
+                except Exception:
+                    record.relay_status = "error"
+                    record.relay_error = "Approval relay raised an exception"
+
+                record.save_to_file(artifact)
+                audit("human_decision")
+                if record.relay_status != "succeeded":
+                    return record
+                try:
+                    packet_sha = hashlib.sha256(
+                        (run_dir / "decision_packet.md").read_text(encoding="utf-8").encode("utf-8")
+                    ).hexdigest()
+                    drifted, _ = check_repository_drift(
+                        current_fp, compute_repository_fingerprint(target_repo, run_dir)
+                    )
+                except Exception:
+                    packet_sha, drifted = None, True
+                if drifted or packet_sha != dp_sha:
+                    record.relay_status = "stale"
+                    record.relay_error = "Reviewed evidence changed during approval relay"
+                    record.save_to_file(artifact)
+                    audit("human_decision")
+                    return record
+
+            record.decision = "approved"
+            record.reconciliation_required = False
+            audit("human_approval")
+            record.save_to_file(artifact)
+
+            return record
 
     @classmethod
     def reject(
@@ -861,59 +1050,70 @@ class HumanLifecycleManager:
         cancelled tasks raise TaskAlreadyClosedError and complete tasks raise
         InvalidTaskStateError before any writes.
         """
-        run_dir, task_spec, current_fp, dp_sha, triggers, changeops_dec_id = cls._prepare_decision(
-            target_repo, task_id, "rejected", reason=reason
-        )
-        if current_fp is None:
-            return cls.load_decision(run_dir)
+        from howlplane.control_plane.locking import TaskLock
 
-        record = HumanDecisionRecord(
-            task_id=task_id,
-            decision="rejected",
-            timestamp=datetime.now(timezone.utc).isoformat(),
-            boundary_triggers=triggers,
-            operator_source=operator_source,
-            reason=reason,
-            repository=Path(target_repo).name,
-            repository_state=current_fp,
-            decision_packet_sha256=dp_sha,
-            changeops_decision_id=changeops_dec_id,
-        )
-        record.save_to_file(run_dir / "human_decision.json")
-
-        rej_reason = f"Human operator rejected authorization: {reason or 'No reason provided'}"
-        try:
-            from howlplane.control_plane.checkpoints import CheckpointManager
-            active_stage = task_spec.current_state if task_spec.current_state not in ("failed", "cancelled") else None
-            CheckpointManager.fail_stage(
-                run_dir,
-                stage=active_stage,
-                reason=rej_reason,
-                result_summary={"error": rej_reason, "decision": "rejected"},
+        with TaskLock(target_repo, task_id, operation="reject", command="howlplane reject"):
+            run_dir, task_spec, current_fp, dp_sha, triggers, changeops_dec_id, relay_required = cls._prepare_decision(
+                target_repo, task_id, "rejected", reason=reason, ledger=ledger
             )
-        except Exception:
-            pass
-
-        task_spec.transition_to(
-            "failed",
-            rej_reason,
-        )
-        task_spec.save_to_file(str(run_dir / "task.yaml"))
-
-        if ledger:
-            ledger.append_entry(
-                EvidenceEntry(
+            existing = cls.load_decision(run_dir)
+            if current_fp is None:
+                record = existing
+            else:
+                record = HumanDecisionRecord(
                     task_id=task_id,
-                    agent_id="human_operator",
-                    action="human_rejection",
-                    result="rejected",
-                    human_decision="rejected",
-                    artifact=str(run_dir / "human_decision.json"),
-                    metadata={"reason": reason, "operator_source": operator_source},
+                    decision="rejected",
+                    timestamp=datetime.now(timezone.utc).isoformat(),
+                    boundary_triggers=triggers,
+                    operator_source=operator_source,
+                    reason=reason,
+                    repository=Path(target_repo).name,
+                    repository_state=current_fp,
+                    decision_packet_sha256=dp_sha,
+                    changeops_decision_id=changeops_dec_id,
+                    relay_status=existing.relay_status if existing else "not_required",
+                    relay_error=existing.relay_error if existing else None,
+                    relay_required=existing.relay_required if existing else relay_required,
+                    rejection_audit_pending=ledger is not None,
                 )
-            )
+                record.save_to_file(run_dir / "human_decision.json")
 
-        return record
+            if task_spec.current_state not in ("failed", "cancelled"):
+                rej_reason = f"Human operator rejected authorization: {record.reason or 'No reason provided'}"
+                from howlplane.control_plane.checkpoints import CheckpointManager
+                CheckpointManager.fail_stage(
+                    run_dir,
+                    stage=task_spec.current_state,
+                    reason=rej_reason,
+                    result_summary={"error": rej_reason, "decision": "rejected"},
+                )
+                task_spec.transition_to("failed", rej_reason)
+                task_spec.save_to_file(str(run_dir / "task.yaml"))
+
+            if record.rejection_audit_pending:
+                if ledger is None:
+                    raise HumanLifecycleError("Rejection audit is incomplete; retry with the audit ledger.")
+                recorded = next((entry for entry in ledger.get_task_entries(task_id)
+                                 if entry.action == "human_rejection"
+                                 and entry.metadata.get("decision_timestamp") == record.timestamp), None)
+                if recorded is None:
+                    recorded = EvidenceEntry(
+                        task_id=task_id,
+                        agent_id="human_operator",
+                        action="human_rejection",
+                        result="rejected",
+                        human_decision="rejected",
+                        artifact=str(run_dir / "human_decision.json"),
+                        metadata={"reason": record.reason, "operator_source": record.operator_source,
+                                  "decision_timestamp": record.timestamp,
+                                  "prior_relay_status": record.relay_status, "prior_relay_error": record.relay_error},
+                    )
+                    ledger.append_entry(recorded)
+                ledger.sync_entry(recorded.entry_id)
+                record.rejection_audit_pending = False
+                record.save_to_file(run_dir / "human_decision.json")
+
+            return record
 
     @classmethod
     def _ensure_deterministic_verification(
@@ -1253,7 +1453,28 @@ class HumanLifecycleManager:
                 if decision.decision == "rejected":
                     raise InvalidTaskStateError(f"Task '{task_id}' authorization was REJECTED by human operator.")
 
+                if not cls.approval_effective(decision):
+                    raise ApprovalRequiredError(
+                        "Required approval relay is incomplete. Retry explicit approval before resuming."
+                    )
+
                 if decision.decision == "approved":
+                    binding = task_spec.metadata.get("approval_packet")
+                    if binding is not None:
+                        try:
+                            packet_sha = hashlib.sha256(
+                                (run_dir / "decision_packet.md").read_text(encoding="utf-8").encode("utf-8")
+                            ).hexdigest()
+                        except (OSError, UnicodeError):
+                            packet_sha = None
+                        if (
+                            not isinstance(binding, dict)
+                            or binding.get("sha256") != packet_sha
+                            or decision.decision_packet_sha256 != packet_sha
+                            or binding.get("changeops_decision_id") != decision.changeops_decision_id
+                            or (binding.get("relay_required") and decision.relay_status != "succeeded")
+                        ):
+                            raise StaleApprovalError("Approval packet no longer matches durable reviewed evidence.")
                     # Validate repository state binding (drift check)
                     current_fp = compute_repository_fingerprint(target_repo, run_dir)
                     if decision.repository_state:
@@ -1305,6 +1526,8 @@ class HumanLifecycleManager:
                             )
                             if not is_valid:
                                 raise InvalidReceiptError(f"Execution receipt verification failed: {val_reason}")
+                            if decision.changeops_decision_id and receipt.decision_id != decision.changeops_decision_id:
+                                raise InvalidReceiptError("Execution receipt decision does not match the linked approval.")
                         else:
                             # Infer the consequential actions to execute
                             proposed_actions = infer_proposed_actions(
@@ -1367,6 +1590,8 @@ class HumanLifecycleManager:
                                     )
                                     if not is_valid:
                                         raise InvalidReceiptError(f"Recovered native execution receipt verification failed: {val_reason}")
+                                    if q_receipt.decision_id != decision_id:
+                                        raise InvalidReceiptError("Recovered execution receipt decision does not match the linked approval.")
                                     continue
                                 elif q_status == "ambiguous":
                                     raise ExecutionFailedError(
@@ -1415,6 +1640,9 @@ class HumanLifecycleManager:
                                 )
                                 if not is_valid:
                                     raise InvalidReceiptError(f"Execution receipt verification failed: {val_reason}")
+
+                                if exec_res.receipt.decision_id != decision_id:
+                                    raise InvalidReceiptError("Execution receipt decision does not match the linked approval.")
 
                                 if ledger:
                                     ledger.append_entry(

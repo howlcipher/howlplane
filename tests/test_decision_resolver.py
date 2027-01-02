@@ -1,7 +1,6 @@
 """`howlplane approve|reject ID` finds what the id names; one authority path, fail closed."""
 
 import json
-from types import SimpleNamespace
 
 import pytest
 
@@ -49,7 +48,9 @@ def test_a_task_id_goes_to_the_governed_task_path(product, monkeypatch):
 
     def approve(**kwargs):
         calls.append(kwargs)
-        return SimpleNamespace(task_id=kwargs["task_id"], timestamp="t", reason=None, to_json=lambda: "{}")
+        from howlplane.control_plane.human_boundary import HumanDecisionRecord
+
+        return HumanDecisionRecord(task_id=kwargs["task_id"], decision="approved", timestamp="t")
 
     monkeypatch.setattr(cli.HumanLifecycleManager, "approve", staticmethod(approve))
     code, out, _ = product.run("approve", "TASK-123")

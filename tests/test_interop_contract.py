@@ -102,7 +102,7 @@ def test_a_changeops_without_json_is_told_to_update_and_never_parsed(tmp_path, r
 
 
 def test_approve_relays_only_an_owner_decision(tmp_path, repo):
-    script = fake_changeops(tmp_path, {"approve": (0, _envelope("approve", "ok", {"approval_id": "app-1"}))})
+    script = fake_changeops(tmp_path, {"approve": (0, _envelope("approve", "ok", {"approval_id": "app-1", "decision_id": "decision-abc"}))})
     executor = HowlChangeOpsExecutor(script)
     ok, message = executor.approve("decision-abc", repo, repo / "run")
     assert not ok and message.startswith("OWNER_CONFIRMATION_REQUIRED")
@@ -110,7 +110,14 @@ def test_approve_relays_only_an_owner_decision(tmp_path, repo):
     assert not any(c.startswith("approve") for c in calls(script)) if Path(f"{script}.calls").exists() else True
 
     ok, message = executor.approve("decision-abc", repo, repo / "run", owner_confirmed=True, approver="alice")
-    assert ok and "app-1" in message
+    assert not ok and "artifact unavailable" in message
+    approvals = repo / ".howlchangeops" / "approvals"
+    approvals.mkdir(parents=True)
+    (approvals / "decision-abc.json").write_text(json.dumps(
+        {"decision_id": "decision-abc", "approval_id": "app-1"}
+    ))
+    ok, message = executor.approve("decision-abc", repo, repo / "run", owner_confirmed=True, approver="alice")
+    assert ok and "confirmed approval" in message
     assert calls(script)[-1] == "approve decision-abc --owner-confirmed --approver alice --json"
 
 
@@ -228,3 +235,38 @@ def test_version_matches_pyproject():
         data = tomllib.load(f)
     assert __version__ == data["project"]["version"]
 
+
+@pytest.mark.parametrize("code, payload", [
+    (1, _envelope("approve", "ok", {"decision_id": "decision-abc", "approval_id": "app"})),
+    (0, _envelope("approve", "ok", {"decision_id": "other", "approval_id": "app"})),
+    (0, _envelope("approve", "ok", {"decision_id": "decision-abc"})),
+    (0, _envelope("execute", "ok", {"decision_id": "decision-abc", "approval_id": "app"})),
+    (0, _envelope("approve", "ok", {"decision_id": "decision-abc", "approval_id": "app"},
+                  {"code": "ERROR", "message": "private credential"})),
+])
+def test_approval_rejects_contradictory_native_results(tmp_path, repo, code, payload):
+    script = fake_changeops(tmp_path, {"approve": (code, payload)})
+    ok, message = HowlChangeOpsExecutor(script).approve(
+        "decision-abc", repo, repo / "run", owner_confirmed=True
+    )
+    assert not ok
+    assert "private credential" not in message
+
+def test_approval_rejects_unsafe_artifact_and_decision_id(tmp_path, repo):
+    import os
+
+    script = fake_changeops(tmp_path, {"approve": (
+        0, _envelope("approve", "ok", {"decision_id": "decision-abc", "approval_id": "app"})
+    )})
+    executor = HowlChangeOpsExecutor(script)
+    approvals = repo / ".howlchangeops" / "approvals"
+    approvals.mkdir(parents=True)
+    artifact = approvals / "decision-abc.json"
+    os.mkfifo(artifact)
+    assert executor.approve("decision-abc", repo, repo / "run", owner_confirmed=True)[0] is False
+    artifact.unlink()
+    artifact.write_bytes(b"x" * 65537)
+    assert executor.approve("decision-abc", repo, repo / "run", owner_confirmed=True)[0] is False
+    before = calls(script)
+    assert executor.approve("../outside", repo, repo / "run", owner_confirmed=True)[0] is False
+    assert calls(script) == before

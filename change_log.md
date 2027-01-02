@@ -8,6 +8,7 @@ All notable changes to this project will be documented in this file.
 
 - OpenCode metadata probes now share the temporary policy and empty directory used for standalone execution. Structured subscription, rate, authentication, network, service and model failures retain their distinct classifications. Bounded provider-reported reset intervals pause repeated live readiness smokes, including long subscription windows. Campaign resume preserves active cooldowns and readiness smoke respects shared execution-pool evidence and execution routing imports typed smoke recovery observations; tool activity in nested or namespaced events remains denied.
 
+- Linked HowlChangeOps approvals now persist pending relay evidence before invoking the native approval command, validate its exit status and matching response, and authorize continuation only after success. Failed or interrupted relays remain pending, with sanitized audit outcomes and cooperative confirmation labeling. Approval and rejection share the task lifecycle lock. Reviewed packet digests and native linkage are persisted in task state; incomplete relays with native artifacts are not replayed, unconfirmed requests can be rejected, and repeated approvals require unchanged evidence.
 
 - OpenCode planning now uses the documented Go chat-completions base URL and accepts the assistant message shape emitted by the installed CLI. When the CLI omits model identity, a read-only session API lookup verifies it before success is recorded. The fixed synthetic smoke passes with the exact configured Kimi model and variant.
 
