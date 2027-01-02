@@ -296,7 +296,19 @@ def _setup_awaiting_human_task(
             encoding="utf-8",
         )
     if approve_now:
-        HumanLifecycleManager.approve(repo_path, spec.task_id, reason="Approved")
+        if decision_id:
+            from unittest.mock import patch
+
+            with patch.object(HowlChangeOpsExecutor, "is_available", return_value=True), patch.object(
+                HowlChangeOpsExecutor, "approve", return_value=(True, "confirmed")
+            ):
+                record = HumanLifecycleManager.approve(
+                    repo_path, spec.task_id, reason="Approved", owner_confirmed=True,
+                    ledger=EvidenceLedger(str(repo_path / "approval-ledger.jsonl")),
+                )
+                assert HumanLifecycleManager.approval_effective(record)
+        else:
+            HumanLifecycleManager.approve(repo_path, spec.task_id, reason="Approved")
     return spec, run_dir
 
 
