@@ -20,7 +20,7 @@ cp integrations/howlframe/candidate_evaluator.hfbc src/howlplane/control_plane/d
 
 The dedicated published-frame CI job downloads that exact release and runs the
 committed artifact, not a recompiled substitute. The ordinary suite executes it
-with the pinned runtime e8f3349a (earlier e64256e5, dffcb001, 928c0050, then 41d56cec). Both paths require
+with the pinned runtime v0.4.0 (9961a3c0; earlier e8f3349a, e64256e5, dffcb001, 928c0050, then 41d56cec). Both paths require
 actual Frame output; Python fallback is made a test failure. Status/authority
 parity, filesystem denial and instruction-limit denial are covered. This is
 advisory assessment, never authorization or an owner-authenticated action.
@@ -36,7 +36,7 @@ both runtimes reject evaluator try_let under -run, so that boundary is not used.
 
 integrations/howlframe/project_context_audit.hfbc also targets HFBC1 and is
 compiled by the same published v0.1.0 producer; its source needs no modification.
-It executes under published v0.1.0 and the pinned runtime (e8f3349a; earlier e64256e5, dffcb001, 928c0050, 41d56cec). Rebuild with the
+It executes under published v0.1.0 and the pinned runtime (v0.4.0 (9961a3c0); earlier e8f3349a, e64256e5, dffcb001, 928c0050, 41d56cec). Rebuild with the
 published compiler:
 
 ```
@@ -77,7 +77,7 @@ wheels remain unreleased until owner-authorized publication.
 
 Published-runtime compatibility above applies to the two packaged CLI artifacts,
 not every generated application. Generated HTTP applications compile and run with
-the modern pinned runtime e8f3349a (earlier e64256e5, dffcb001, 928c0050, 41d56cec). That runtime correctly attenuates child
+the modern pinned runtime v0.4.0 (9961a3c0; earlier e8f3349a, e64256e5, dffcb001, 928c0050, 41d56cec). That runtime correctly attenuates child
 capabilities. Generated runners restrict parent filesystem grants to reads under
 static/ and data/ and writes under data/. Handlers use the existing explicit
 inherit:filesystem request so no build-machine absolute paths enter bytecode;
@@ -86,3 +86,17 @@ receive no effect grants. The runtime and its capability gates are not weakened.
 Existing real notes/todo acceptance tests and a generated-handler out-of-scope
 read test verify this migration. The first full gate exposed21 failures from
 the prior ambient-grant assumption; those failures remain preserved.
+
+
+## Runtime build identity
+
+CI uses a clean source build from the signed v0.4.0 tag at
+`9961a3c0cfef9445bebf3c424b7d1706c90f41af`.
+`scripts/verify_frame_runtime.sh` checks Go build provenance and the exact
+runtime version and HFBC format before execution. The check also gates the
+TUI artifact rebuild. A matching display version alone cannot establish
+source identity. The published v0.1.0 artifact compiler remains checksum pinned.
+The coordinated HowlChangeOps RC3 candidate
+`8bbd58b0bfbaf5ef1891531e4caf63362b1aa783` requires Frame 0.4.x/HFBC2.
+Its unpublished candidate is verified locally, without adding a CI dependency
+on a revision that has not been published.
