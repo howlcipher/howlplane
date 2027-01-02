@@ -7,6 +7,7 @@ Guarantees that process interruption during a write never leaves a truncated
 or corrupt file in place, and malformed state artifacts fail closed.
 """
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,29 @@ import tempfile
 import time
 from typing import Any, Dict, Optional, Union
 import yaml
+
+
+@contextmanager
+def state_file_lock(path: Path):
+    """Serialize read/merge/write between independent state writers."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(path.with_suffix(path.suffix + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 class CorruptArtifactError(ValueError):

@@ -38,7 +38,7 @@ from howlplane.control_plane.agent_execution import (
 )
 from howlplane.control_plane.agent_registry import AgentProfile, AgentRegistry
 from howlplane.control_plane.provider_execution_profile import is_mutating_role
-from howlplane.control_plane.atomic_io import atomic_write_json, safe_load_json
+from howlplane.control_plane.atomic_io import atomic_write_json, safe_load_json, state_file_lock
 from howlplane.control_plane.resource_models import (
     AuthenticationStatus,
     BackendReadiness,
@@ -429,7 +429,9 @@ class ProviderStatus(DataClassSerializationMixin):
     normalized_failure_class: Optional[str] = None
     evidence: Optional[str] = None
     retry_after: Optional[str] = None
+    cooldown_observed_at: Optional[str] = None
     reset_at: Optional[str] = None
+    operator_reset_at: Optional[str] = None
     last_success_at: Optional[str] = None
     last_failure_at: Optional[str] = None
     unattended_mutation_capable: Optional[bool] = None
@@ -485,16 +487,88 @@ class ProviderCapacityStore:
             if isinstance(status, dict)
         }
 
+    @staticmethod
+    def merge_opencode_recovery(state: ProviderStatus, durable: ProviderStatus) -> None:
+        """Retain a known reset window until a real post-deadline probe or explicit operator reset."""
+        from howlplane.control_plane.agent_readiness import parse_time
+
+        local_op_reset = parse_time(state.operator_reset_at)
+        durable_op_reset = parse_time(durable.operator_reset_at)
+        effective_op_reset = max((t for t in (local_op_reset, durable_op_reset) if t), default=None)
+        if effective_op_reset:
+            state.operator_reset_at = effective_op_reset.isoformat()
+
+        def _valid_cooldown(s: ProviderStatus):
+            dl = parse_time(s.retry_after)
+            if not dl:
+                return None, None
+            obs = parse_time(s.cooldown_observed_at) or parse_time(s.last_failure_at)
+            if effective_op_reset and (not obs or effective_op_reset >= obs):
+                return None, obs
+            return dl, obs
+
+        local_dl, local_obs = _valid_cooldown(state)
+        durable_dl, durable_obs = _valid_cooldown(durable)
+
+        def _copy_durable_cleared() -> None:
+            if state.status != ProviderAvailabilityStatus.DISABLED:
+                state.status = durable.status
+                state.readiness = durable.readiness
+                state.authentication = durable.authentication
+                state.unavailable_reason = durable.unavailable_reason
+            state.normalized_failure_class = durable.normalized_failure_class
+            state.exhaustion_event = durable.exhaustion_event
+
+        if state.retry_after and local_dl is None:
+            state.retry_after = None
+            state.cooldown_observed_at = None
+            if durable_dl is None:
+                _copy_durable_cleared()
+            else:
+                if state.status != ProviderAvailabilityStatus.DISABLED:
+                    state.status = ProviderAvailabilityStatus.UNKNOWN
+                    state.unavailable_reason = None
+                state.normalized_failure_class = None
+                state.exhaustion_event = None
+            if durable_op_reset and (not local_op_reset or durable_op_reset >= local_op_reset):
+                state.reset_at = durable.reset_at
+
+        if durable_dl and (not local_dl or durable_dl > local_dl):
+            reset = parse_time(state.reset_at)
+            if not reset or reset < durable_dl:
+                state.retry_after = durable.retry_after
+                state.cooldown_observed_at = durable.cooldown_observed_at or durable.last_failure_at
+                if state.status != ProviderAvailabilityStatus.DISABLED:
+                    state.status = durable.status
+                    state.unavailable_reason = durable.unavailable_reason
+                state.normalized_failure_class = durable.normalized_failure_class
+                state.exhaustion_event = durable.exhaustion_event
+                state.last_failure_at = durable.last_failure_at
+        elif local_dl and not durable_dl:
+            durable_reset = parse_time(durable.reset_at)
+            if durable_reset and durable_reset >= local_dl and (not local_obs or durable_reset >= local_obs):
+                state.retry_after = None
+                state.cooldown_observed_at = None
+                _copy_durable_cleared()
+                state.reset_at = durable.reset_at
+
     def save(self, states: Dict[str, ProviderStatus]) -> Path:
-        return atomic_write_json(
-            self.path,
-            {
-                "schema": PROVIDER_CAPACITY_SCHEMA_VERSION,
-                "resources": {
-                    key: value.to_dict() for key, value in sorted(states.items())
-                },
-            },
-        )
+        with state_file_lock(self.path):
+            durable = self.load()
+            if "opencode" in states and "opencode" in durable:
+                self.merge_opencode_recovery(states["opencode"], durable["opencode"])
+            saved = dict(states)
+            if "opencode" not in saved and "opencode" in durable and durable["opencode"].retry_after:
+                saved["opencode"] = durable["opencode"]
+            return atomic_write_json(
+                self.path,
+                {
+                    "schema": PROVIDER_CAPACITY_SCHEMA_VERSION,
+                    "resources": {
+                        key: value.to_dict() for key, value in sorted(saved.items())
+                    },
+                }
+            )
 
 
 class ProviderPoolManager:
@@ -545,6 +619,9 @@ class ProviderPoolManager:
         )
         self._validate_configuration()
         self._initialize_states(probe_on_start=probe_on_start)
+        opencode = self._provider_states.get("opencode")
+        if opencode and opencode.status != ProviderAvailabilityStatus.DISABLED:
+            self._sync_opencode_smoke_recovery(opencode)
 
     @classmethod
     def from_settings(
@@ -1173,6 +1250,7 @@ class ProviderPoolManager:
             state.last_checked = now.isoformat()
             state.observed_at = now.isoformat()
             state.retry_after = None
+            state.cooldown_observed_at = None
             cleared_roles = {role} if role else set()
             if role and self._is_review_role(role):
                 cleared_roles.add("review")
@@ -1260,8 +1338,10 @@ class ProviderPoolManager:
             explicit_retry_seconds = metadata.get(PROVIDER_RETRY_AFTER_SECONDS_KEY)
             if isinstance(explicit_retry_seconds, int) and explicit_retry_seconds >= 0:
                 state.retry_after = (now + timedelta(seconds=explicit_retry_seconds)).isoformat()
+                state.cooldown_observed_at = now.isoformat()
             elif cooldown:
                 state.retry_after = (now + timedelta(seconds=cooldown)).isoformat()
+                state.cooldown_observed_at = now.isoformat()
             state.exhaustion_event = ProviderExhaustionEvent(
                 agent_id=resource_id,
                 failure_type={
@@ -1315,7 +1395,13 @@ class ProviderPoolManager:
             return None
         return self._provider_states[self._normalize(agent_id)].exhaustion_event
 
-    def reset_resource(self, resource_id: str, *, reprobe: bool = True) -> ProviderStatus:
+    def reset_resource(
+        self,
+        resource_id: str,
+        *,
+        reprobe: bool = True,
+        operator_reset: bool = True,
+    ) -> ProviderStatus:
         """Clears only current availability state for one configured resource."""
         normalized = self._normalize(resource_id)
         profile = self.registry.get_resource(normalized)
@@ -1331,11 +1417,19 @@ class ProviderPoolManager:
             self._disable_without_probe(state, blocked)
             self._persist()
             return state
+        now_iso = datetime.now(timezone.utc).isoformat()
         state.status = ProviderAvailabilityStatus.UNKNOWN
         state.normalized_failure_class = None
         state.exhaustion_event = None
         state.retry_after = None
-        state.reset_at = datetime.now(timezone.utc).isoformat()
+        state.cooldown_observed_at = None
+        state.reset_at = now_iso
+        if operator_reset:
+            state.operator_reset_at = now_iso
+            if normalized == "opencode" and not self.read_only and self._store is not None:
+                from howlplane.control_plane.agent_readiness import record_opencode_operator_reset
+
+                record_opencode_operator_reset(now_iso)
         state.unavailable_reason = None
         state.role_exclusions.clear()
         state.role_exclusion_set_at.clear()
@@ -1345,12 +1439,17 @@ class ProviderPoolManager:
         return state
 
     def reset_transient_exhaustion(self) -> None:
-        """Compatibility reset using bounded non-generative readiness probes."""
+        """Re-probe on campaign resume without erasing an active cooldown."""
         for resource_id, resource_config in self.resources.items():
             if resource_config.enabled:
                 profile = self.registry.get_resource(resource_id)
+                state = self._provider_states[resource_id]
+                if resource_id == "opencode":
+                    self._sync_opencode_smoke_recovery(state)
+                if state.retry_after and not self._capacity_retry_due(state):
+                    continue
                 if profile and not self._egress_forbidden(profile):
-                    self.reset_resource(resource_id, reprobe=True)
+                    self.reset_resource(resource_id, reprobe=True, operator_reset=False)
 
     def _task_forbids_egress(self, task: TaskSpec) -> bool:
         if task.metadata.get("allow_egress") is False:
@@ -1440,6 +1539,19 @@ class ProviderPoolManager:
         general = self._capacity_exclusion(state.status)
         if general:
             return general
+        if state.retry_after and (not self._capacity_retry_due(state) or (normalized == "opencode" and self.read_only)):
+            # A metadata probe may have replaced the availability label without
+            # proving that the recorded subscription window has reset.
+            retained = {
+                "SESSION_LIMIT": "SESSION_EXHAUSTED",
+                "QUOTA_EXHAUSTED": "QUOTA_EXHAUSTED",
+                "RATE_LIMITED": "RATE_LIMITED",
+                "PROVIDER_UNAVAILABLE": "UNAVAILABLE",
+                "TRANSPORT_UNAVAILABLE": "UNREACHABLE",
+                "PROVIDER_STALLED": "UNAVAILABLE",
+            }.get(state.normalized_failure_class)
+            if retained:
+                return retained
         if role:
             if self._role_exclusion_active(state, role):
                 return f"ROLE_EXCLUDED:{state.role_exclusions[role]}"
@@ -1451,6 +1563,47 @@ class ProviderPoolManager:
                 return f"ROLE_EXCLUDED:{state.role_exclusions['review']}"
         return None
 
+    @staticmethod
+    def _capacity_retry_due(state: ProviderStatus) -> bool:
+        if not state.retry_after:
+            return False
+        try:
+            due = datetime.fromisoformat(state.retry_after)
+        except (TypeError, ValueError):
+            return False
+        return due.tzinfo is not None and datetime.now(timezone.utc) >= due
+
+    def _sync_opencode_smoke_recovery(self, state: ProviderStatus) -> None:
+        """Import typed smoke and independent execution recovery evidence."""
+        if self._store:
+            durable = self._store.load().get("opencode")
+            if durable:
+                self._store.merge_opencode_recovery(state, durable)
+        from howlplane.control_plane.agent_readiness import load_cache, opencode_smoke_recovery, parse_time
+
+        evidence = opencode_smoke_recovery(load_cache().get("opencode", {}))
+        if evidence is None:
+            return
+        expires = parse_time(evidence["expires_at"])
+        observed = parse_time(evidence.get("observed_at"))
+        op_reset = parse_time(state.operator_reset_at)
+        if op_reset and (not observed or op_reset >= observed):
+            return
+        last_reset = parse_time(state.reset_at)
+        if last_reset and last_reset >= expires:
+            return
+        if state.retry_after:
+            existing = parse_time(state.retry_after)
+            if existing is None or existing >= expires:
+                return
+        state.retry_after = evidence["expires_at"]
+        state.cooldown_observed_at = evidence["observed_at"]
+        state.status = ProviderAvailabilityStatus(evidence["state"])
+        state.normalized_failure_class = evidence["reason"]
+        state.unavailable_reason = evidence["reason"]
+        state.last_failure_at = evidence["observed_at"]
+        self._persist()
+
     def _recover_capacity_if_due(
         self,
         resource_id: str,
@@ -1458,22 +1611,25 @@ class ProviderPoolManager:
         state: ProviderStatus,
     ) -> None:
         """Performs at most one safe re-probe after an observed cooldown."""
-        if not state.retry_after:
+        if not self._capacity_retry_due(state):
             return
-        try:
-            due = datetime.fromisoformat(state.retry_after)
-        except ValueError:
-            return
-        if datetime.now(timezone.utc) < due:
+        if self.read_only:
+            if resource_id == "opencode":
+                return
+            state.retry_after = None
+            state.cooldown_observed_at = None
+            state.exhaustion_event = None
+            state.normalized_failure_class = None
+            state.status = ProviderAvailabilityStatus.UNKNOWN
+            state.readiness = ReadinessStatus.NOT_PROBED
             return
         state.retry_after = None
+        state.cooldown_observed_at = None
         state.exhaustion_event = None
         state.normalized_failure_class = None
         state.status = ProviderAvailabilityStatus.UNKNOWN
-        if self.read_only:
-            state.readiness = ReadinessStatus.NOT_PROBED
-            return
         self._apply_readiness(resource_id, profile, state)
+        state.reset_at = datetime.now(timezone.utc).isoformat()
         self._persist()
 
     def _recommend(
@@ -1694,6 +1850,8 @@ class ProviderPoolManager:
             if task_forbids_egress and profile.locality != ResourceLocality.LOCAL.value:
                 exclude(profile, "TASK_EGRESS_FORBIDDEN", "egress_policy")
                 continue
+            if resource_id == "opencode":
+                self._sync_opencode_smoke_recovery(state)
             self._recover_capacity_if_due(resource_id, profile, state)
             self._recheck_missing_executable(resource_id, profile, state)
             if state.readiness in {

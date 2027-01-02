@@ -8,6 +8,7 @@ what the doctor did and did not invoke.
 
 import argparse
 import json
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -652,3 +653,200 @@ def test_precise_claude_session_limit_keeps_competing_quota():
     record = readiness.load_cache()["claude_code"]
     limits = readiness.active_limits(record, datetime(2026, 12, 25, 3, tzinfo=timezone.utc))
     assert [item["reason"] for item in limits] == ["QUOTA_EXHAUSTED"]
+
+def test_opencode_metadata_probes_run_in_empty_policy_bound_directory(tmp_path, monkeypatch):
+    log = install(tmp_path, monkeypatch, agents=["opencode"])
+    script = tmp_path / "bin" / "opencode"
+    body = script.read_text()
+    script.write_text(body.replace("#!/bin/sh\n", "#!/bin/sh\n"
+        'test -z "$(ls -A)" || exit 7\n'
+        'test -f "$XDG_CONFIG_HOME/opencode/opencode.json" || exit 8\n', 1))
+    summary = by_agent(readiness.evaluate(["opencode"], refresh=True))["opencode"]
+    assert summary["version"] is not None
+    assert summary["models"]["status"] == "LISTED"
+    assert summary["authenticated"] is True
+    assert len(invocations(log)) >= 3
+
+
+def test_opencode_observed_subscription_reset_blocks_repeated_smokes(tmp_path, monkeypatch):
+    # The owner's reported January 18 allowance reset is a synthetic fixture,
+    # not an asserted native OpenCode response or a production calendar rule.
+    incident = datetime(2026, 12, 29, tzinfo=timezone.utc)
+    reset = datetime(2027, 1, 18, tzinfo=timezone.utc)
+    milliseconds = int((reset - incident).total_seconds() * 1000)
+    error = json.dumps({"type": "error", "error": {
+        "type": "usage_limit_reached", "status": 429, "retryAfterMs": milliseconds,
+    }})
+    model_event = json.dumps({"type": "model", "model": "opencode-go/kimi-k3.1-pro#high"})
+    log = install(tmp_path, monkeypatch, agents=["opencode"],
+                  smoke=f"printf '%s\\n' '{model_event}' '{error}'; exit 1")
+    monkeypatch.setattr(readiness, "now", lambda: incident)
+    first = by_agent(readiness.evaluate(["opencode"], live=True, smoke_timeout=10))["opencode"]
+    assert first["capacity"]["state"] == "SESSION_EXHAUSTED"
+    assert first["live_smoke"]["model_reported"] == "opencode-go/kimi-k3.1-pro#high"
+    assert readiness.parse_time(first["capacity"]["reset_at"]) >= reset
+    assert len(smokes(log)) == 1
+    from tests._opencode_fixtures import configured_pool, task
+    pool = configured_pool()
+    selection = pool.select_resource(task(), role="planning", explicit_resource_id="opencode")
+    assert selection.selected is None
+    assert selection.exclusion_for("opencode").reason == "SESSION_EXHAUSTED"
+    monkeypatch.setattr(readiness, "now", lambda: reset - timedelta(seconds=1))
+    again = by_agent(readiness.evaluate(["opencode"], live=True, refresh=True))["opencode"]
+    assert again["capacity"]["state"] == "SESSION_EXHAUSTED"
+    assert len(smokes(log)) == 1
+    monkeypatch.setattr(readiness, "now", lambda: reset + timedelta(minutes=1))
+    install(tmp_path, monkeypatch, agents=["opencode"], smoke="pass")
+    recovered = by_agent(readiness.evaluate(["opencode"], live=True, refresh=True))["opencode"]
+    assert recovered["live_smoke"]["status"] == "PASS"
+    assert len(smokes(log)) == 2
+
+def test_opencode_live_doctor_respects_shared_execution_pool_cooldown(tmp_path, monkeypatch):
+    from howlplane.control_plane.synthesis.provider_pool import (
+        ProviderAvailabilityStatus, ProviderCapacityStore, ProviderStatus,
+    )
+
+    log = install(tmp_path, monkeypatch, agents=["opencode"])
+    moment = datetime.now(timezone.utc)
+    monkeypatch.setattr(readiness, "now", lambda: moment)
+    reset = moment + timedelta(days=20)
+    readiness.record_session_outcome("opencode", "UNKNOWN", "RATE_LIMITED", at=moment,
+                                     reset_at=(moment + timedelta(minutes=1)).isoformat())
+    capacity_path = tmp_path / "capacity.json"
+    monkeypatch.setenv("HOWLPLANE_CAPACITY_PATH", str(capacity_path))
+    ProviderCapacityStore(capacity_path).save({"opencode": ProviderStatus(
+        agent_id="opencode", name="OpenCode", resource_id="opencode",
+        status=ProviderAvailabilityStatus.AVAILABLE,
+        retry_after=reset.isoformat(), last_failure_at=moment.isoformat(),
+        normalized_failure_class="SESSION_LIMIT",
+    )})
+    summary = by_agent(readiness.evaluate(["opencode"], live=True, refresh=True))["opencode"]
+    assert summary["capacity"]["state"] == "SESSION_EXHAUSTED"
+    assert summary["capacity"]["source"] == "provider pool"
+    assert readiness.parse_time(summary["capacity"]["reset_at"]) == reset
+    assert not smokes(log)
+
+@pytest.mark.parametrize("kind,status,classification,availability", [
+    ("service_unavailable", 503, "PROVIDER_UNAVAILABLE", "UNAVAILABLE"),
+    ("network_error", None, "TRANSPORT_UNAVAILABLE", "UNREACHABLE"),
+])
+def test_opencode_smoke_service_recovery_is_shared_with_execution_pool(
+    tmp_path, monkeypatch, kind, status, classification, availability,
+):
+    from tests._opencode_fixtures import configured_pool, task
+
+    error = json.dumps({"type": "error", "error": {"type": kind, "status": status, "retryAfterMs": 60000}})
+    log = install(tmp_path, monkeypatch, agents=["opencode"], smoke=f"printf '%s\\n' '{error}'; exit 1")
+    summary = by_agent(readiness.evaluate(["opencode"], live=True, refresh=True))["opencode"]
+    assert summary["live_smoke"]["failure_class"] == classification
+    assert summary["live_smoke"]["retry_after"]
+    assert summary["capacity"]["state"] == "UNKNOWN"
+    readiness.evaluate(["opencode"], live=True, refresh=True)
+    assert len(smokes(log)) == 1
+    pool = configured_pool()
+    decision = pool.select_resource(task(), role="planning", explicit_resource_id="opencode")
+    assert decision.selected is None
+    assert decision.exclusion_for("opencode").reason == availability
+
+
+def test_opencode_smoke_retains_policy_evidence_with_capacity_failure(tmp_path, monkeypatch):
+    events = [
+        {"type": "model", "model": "opencode-go/other-model"},
+        {"type": "permission.asked", "data": {"action": "write"}},
+        {"type": "error", "error": {"type": "usage_limit_reached", "status": 429}},
+    ]
+    output = "; ".join("printf '%s\\n' '" + json.dumps(event) + "'" for event in events)
+    install(tmp_path, monkeypatch, agents=["opencode"], smoke=output + "; exit 1")
+    summary = by_agent(readiness.evaluate(["opencode"], live=True, smoke_timeout=10))["opencode"]
+    smoke = summary["live_smoke"]
+    assert smoke["failure_class"] == "SESSION_LIMIT"
+    assert smoke["model_mismatch"] is True
+    assert smoke["mismatched_model"] == "opencode-go/other-model"
+    assert smoke["denied_tools"] == ["write"]
+    saved = readiness.load_cache()["opencode"]["live_smoke"]
+    assert saved["model_mismatch"] is True
+    assert saved["denied_tools"] == ["write"]
+
+
+def test_stale_readiness_writer_preserves_newer_opencode_recovery(tmp_path, monkeypatch):
+    from tests._opencode_fixtures import configured_pool, task
+
+    incident = datetime(2026, 12, 29, tzinfo=timezone.utc)
+    reset = incident + timedelta(days=20)
+    error = json.dumps({"type": "error", "error": {
+        "type": "usage_limit_reached", "status": 429, "retryAfterMs": 20 * 86400 * 1000,
+    }})
+    log = install(tmp_path, monkeypatch, agents=["opencode"], smoke=f"printf '%s\\n' '{error}'; exit 1")
+    monkeypatch.setattr(readiness, "now", lambda: incident)
+    stale = readiness.load_cache()
+    readiness.evaluate(["opencode"], live=True, smoke_timeout=10)
+    stale["claude_code"] = {"local": {"observed_at": readiness.iso(incident)}}
+    readiness.save_cache(stale)
+    saved = readiness.load_cache()["opencode"]
+    assert readiness.parse_time(readiness.opencode_smoke_recovery(saved)["expires_at"]) >= reset
+    readiness.evaluate(["opencode"], live=True, refresh=True, smoke_timeout=10)
+    assert len(smokes(log)) == 1
+    route = configured_pool().select_resource(task(), role="planning", explicit_resource_id="opencode")
+    assert route.selected is None
+    assert route.exclusion_for("opencode").reason == "SESSION_EXHAUSTED"
+
+
+@pytest.mark.parametrize("long_in_durable", [False, True])
+def test_readiness_merge_keeps_independent_longer_pool_limit(long_in_durable):
+    moment = datetime(2026, 12, 29, tzinfo=timezone.utc)
+    short = readiness.limit_entry("SESSION_EXHAUSTED", "agent", None, "live smoke", moment,
+                                  reset_at=readiness.iso(moment + timedelta(days=10)), reason="SESSION_LIMIT")
+    long = readiness.limit_entry("SESSION_EXHAUSTED", "agent", None, "provider pool", moment,
+                                 reset_at=readiness.iso(moment + timedelta(days=20)), reason="SESSION_LIMIT")
+    durable = {"live_smoke": {"observed_at": readiness.iso(moment), "retry_after": short["expires_at"],
+                              "failure_class": "SESSION_LIMIT"}, "limits": [short]}
+    if long_in_durable:
+        durable["limits"].append(long)
+    record = {"limits": [] if long_in_durable else [long]}
+    readiness._merge_opencode_recovery(record, durable)
+    assert len(record["limits"]) == 2
+    assert max(item["expires_at"] for item in record["limits"]) == long["expires_at"]
+
+
+def test_first_readiness_state_and_lock_are_private(tmp_path, monkeypatch):
+    if os.name == "nt":
+        pytest.skip("POSIX permission mode")
+    path = tmp_path / "new-private" / "readiness.json"
+    monkeypatch.setenv("HOWLPLANE_AGENT_READINESS_FILE", str(path))
+    previous = os.umask(0o022)
+    try:
+        readiness.save_cache({})
+    finally:
+        os.umask(previous)
+    assert path.parent.stat().st_mode & 0o777 == 0o700
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert path.with_suffix(".json.lock").stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("status,failure", [
+    ("FAIL", "AUTHENTICATION_REQUIRED"),
+    ("TIMED_OUT", "EXECUTION_BUDGET_EXCEEDED"),
+    ("FAIL", "CAPABILITY_FAILURE"),
+    ("PASS", None),
+])
+def test_post_deadline_smoke_replaces_expired_session_limit(status, failure):
+    incident = datetime(2026, 12, 29, tzinfo=timezone.utc)
+    deadline = incident + timedelta(hours=1)
+    durable = {
+        "live_smoke": {
+            "observed_at": readiness.iso(incident),
+            "retry_after": readiness.iso(deadline),
+            "failure_class": "SESSION_LIMIT",
+            "status": "FAIL",
+        },
+        "limits": [],
+    }
+    newer = {
+        "observed_at": readiness.iso(deadline + timedelta(minutes=1)),
+        "status": status,
+        "failure_class": failure,
+    }
+    record = {"live_smoke": dict(newer), "limits": []}
+    readiness._merge_opencode_recovery(record, durable)
+    assert record["live_smoke"]["status"] == status
+    assert record["live_smoke"]["failure_class"] == failure

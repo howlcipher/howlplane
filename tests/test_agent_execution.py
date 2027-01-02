@@ -10,7 +10,7 @@ import sys
 import textwrap
 from types import SimpleNamespace
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -651,6 +651,7 @@ def test_opencode_rejects_observed_model_mismatch(tmp_path, monkeypatch):
     monkeypatch.setattr(backend, "_launch", lambda *args, **kwargs: completed_opencode_result(
         '{"type":"session.model.selected","data":{"model":{"providerID":"opencode-go","id":"deepseek-v4.1-flash","variant":"high"}}}\n'
         '{"type":"session.text.delta","data":{"delta":"untrusted answer"}}\n'
+        '{"type":"session.text.ended","data":{"text":"untrusted answer"}}\n'
         '{"type":"session.execution.succeeded","data":{}}\n'
     ))
 
@@ -658,6 +659,8 @@ def test_opencode_rejects_observed_model_mismatch(tmp_path, monkeypatch):
 
     assert result.success is False
     assert result.metadata["provider_failure_class"] == "CAPABILITY_FAILURE"
+    assert result.metadata["model_observed"] == "opencode-go/deepseek-v4.1-flash#high"
+    assert result.stdout == ""
 
 
 @pytest.mark.parametrize("stdout", [
@@ -682,6 +685,10 @@ def test_opencode_success_requires_valid_complete_json_events(tmp_path, monkeypa
     ({"type": "resource_exhausted", "status": 429, "message": "resource exhausted", "retryAfterMs": 3000}, "QUOTA_EXHAUSTED"),
     ({"type": "rate_limit_error", "status": 429, "message": "rate limit exceeded"}, "RATE_LIMITED"),
     ({"type": "provider.no-route", "message": "Model unavailable"}, "CAPABILITY_FAILURE"),
+    ({"type": "service_unavailable", "status": 503}, "PROVIDER_UNAVAILABLE"),
+    ({"status": 502}, "PROVIDER_UNAVAILABLE"),
+    ({"type": "network_error"}, "TRANSPORT_UNAVAILABLE"),
+    ({"status": 408}, "TRANSPORT_UNAVAILABLE"),
 ])
 def test_opencode_structured_errors_control_classification(tmp_path, monkeypatch, error, expected):
     backend = opencode_backend(monkeypatch)
@@ -1332,6 +1339,8 @@ def test_opencode_text_is_assembled_consistently(tmp_path, monkeypatch, stream, 
     '{"type":"session.tool.called","data":{"name":"bash"}}',
     '{"type":"session.step.progress","data":{"type":"tool","name":"bash"}}',
     '{"type":"session.step.progress","data":{"type":"tool_call"}}',
+    '{"type":"session.tool_call.started","data":{}}',
+    '{"type":"session.step.progress","data":{"part":{"type":"tool-call"}}}',
 ])
 def test_opencode_tool_events_are_permission_failures_even_with_a_stop_finish(tmp_path, monkeypatch, tool_event):
     result = _decode(
@@ -1379,5 +1388,419 @@ def test_opencode_scratch_directories_prefer_a_user_owned_runtime_dir(tmp_path, 
             scoped.setattr(os, "getuid", lambda: os.stat(run_dir).st_uid + 1)
         backend.execute(opencode_task(), tmp_path, role="planning")
 
+    assert set(seen) == {"cwd", "config"}
     for path in seen.values():
         assert path.startswith(str(run_dir)) is (runtime == "valid")
+
+@pytest.mark.parametrize("kind,days,expected", [
+    ("usage_limit_reached", 20, 20 * 86400),
+    ("resource_exhausted", 31, 31 * 86400),
+    ("resource_exhausted", 32, None),
+    ("rate_limit_error", 20, None),
+])
+def test_opencode_subscription_reset_hint_is_bounded_by_failure_kind(tmp_path, monkeypatch, kind, days, expected):
+    error = {"type": kind, "status": 429, "retryAfterMs": days * 86400 * 1000}
+    result = _decode(monkeypatch, tmp_path, json.dumps({"type": "error", "error": error}),
+                     exit_code=1, success=False)
+    assert result.metadata.get("provider_retry_after_seconds") == expected
+
+@pytest.mark.parametrize("structured", [True, False])
+def test_opencode_watchdog_only_retains_structured_capacity_evidence(tmp_path, monkeypatch, structured):
+    from howlplane.control_plane.agent_execution import (
+        PROVIDER_RETRY_AFTER_SECONDS_KEY,
+        TERMINAL_PROVIDER_ERROR_KEY,
+        WATCHDOG_TERMINATION_EXHAUSTION,
+        WATCHDOG_TERMINATION_KEY,
+    )
+
+    raw = json.dumps({"type": "error", "error": {
+        "type": "usage_limit_reached", "status": 429, "retryAfterMs": 3000,
+    }}) if structured else "session limit reached"
+    native = completed_opencode_result(raw, exit_code=1, success=False, stderr="synthetic-private")
+    native.metadata.update({
+        WATCHDOG_TERMINATION_KEY: WATCHDOG_TERMINATION_EXHAUSTION,
+        TERMINAL_PROVIDER_ERROR_KEY: "synthetic-private",
+        PROVIDER_RETRY_AFTER_SECONDS_KEY: 123456,
+    })
+    backend = opencode_backend(monkeypatch, launch=lambda *a, **k: native)
+    result = backend.execute(opencode_task(), tmp_path, role="planning")
+    assert not result.success and result.stdout == "" and "synthetic-private" not in result.to_json()
+    if structured:
+        assert result.metadata["provider_failure_class"] == "SESSION_LIMIT"
+        assert result.metadata[PROVIDER_RETRY_AFTER_SECONDS_KEY] == 3
+    else:
+        assert result.metadata["provider_failure_class"] == "ENGINEERING_FAILURE"
+        assert PROVIDER_RETRY_AFTER_SECONDS_KEY not in result.metadata
+
+
+def test_opencode_authentication_failure_does_not_schedule_capacity_recovery(tmp_path, monkeypatch):
+    result = _decode(monkeypatch, tmp_path,
+                     '{"type":"error","error":{"type":"unauthenticated","status":401,"retryAfterMs":3000}}',
+                     exit_code=1, success=False)
+    assert result.metadata["provider_failure_class"] == "AUTHENTICATION_REQUIRED"
+    assert "provider_retry_after_seconds" not in result.metadata
+
+
+def test_opencode_subscription_stop_blocks_explicit_selection_and_reprobes_at_recovery(tmp_path, monkeypatch):
+    from howlplane.control_plane.resource_models import AuthenticationStatus, BackendReadiness, ReadinessStatus
+
+    observed = datetime.now(timezone.utc)
+    result = _decode(monkeypatch, tmp_path, json.dumps({"type": "error", "error": {
+        "type": "usage_limit_reached", "status": 429, "retryAfterMs": 20 * 86400 * 1000,
+    }}), exit_code=1, success=False)
+    from howlplane.control_plane.agent_registry import AgentRegistry
+    from howlplane.control_plane.config_loader import ProviderResourceSettings
+
+    registry = AgentRegistry()
+    pool = ProviderPoolManager(
+        registry=AgentRegistry(agents=[registry.get_resource("opencode"), registry.get_resource("claude_code")]),
+        resources={"opencode": opencode_operator_settings(), "claude_code": ProviderResourceSettings()},
+        probe_on_start=False,
+    )
+    pool.set_status("claude_code", ProviderAvailabilityStatus.AVAILABLE)
+    assert pool.record_result("opencode", result) == ProviderFailureClass.SESSION_LIMIT
+    state = pool.get_resource_status("opencode")
+    assert datetime.fromisoformat(state.retry_after) >= observed + timedelta(days=20)
+    task = opencode_task()
+    before = task.to_dict()
+    excluded = pool.select_resource(task, role="planning", explicit_resource_id="opencode")
+    assert excluded.exclusion_for("opencode").reason == "SESSION_EXHAUSTED"
+    assert excluded.exclusion_for("claude_code").reason == "EXPLICIT_AGENT_REQUESTED"
+    assert excluded.selected is None
+    assert task.to_dict() == before
+
+    retry_after = state.retry_after
+    pool.reset_transient_exhaustion()
+    assert state.retry_after == retry_after
+    assert state.status == ProviderAvailabilityStatus.SESSION_EXHAUSTED
+    # Local metadata availability cannot erase a previously observed quota window.
+    pool.set_status("opencode", ProviderAvailabilityStatus.AVAILABLE)
+    assert pool.select_resource(task, role="planning", explicit_resource_id="opencode").selected is None
+
+    # Make the saved retry timestamp due without altering the real clock or provider quota.
+    state.retry_after = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+    backend = opencode_backend(monkeypatch)
+    probes = []
+    def probe():
+        probes.append(True)
+        return BackendReadiness(
+            status=ReadinessStatus.UNAVAILABLE, installed=True, reachable=False,
+            authentication=AuthenticationStatus.UNKNOWN, reason="fixture unavailable",
+        )
+    monkeypatch.setattr(backend, "probe_readiness", probe)
+    monkeypatch.setattr(pool, "_backend_resolver", lambda _: backend)
+    pool.set_status("claude_code", ProviderAvailabilityStatus.AVAILABLE)
+    pool.set_status("opencode", ProviderAvailabilityStatus.SESSION_EXHAUSTED)
+    pool.read_only = True
+    advisory = pool.select_resource(task, role="planning", explicit_resource_id="opencode")
+    assert advisory.selected is None
+    assert probes == []
+    pool.read_only = False
+    unavailable = pool.select_resource(task, role="planning", explicit_resource_id="opencode")
+    assert probes == [True]
+    assert unavailable.exclusion_for("opencode").reason == "UNAVAILABLE"
+    assert task.to_dict() == before
+
+def test_opencode_nested_tool_after_completion_is_still_denied(tmp_path, monkeypatch):
+    result = _decode(
+        monkeypatch, tmp_path,
+        MODEL_EVENT + '{"type":"text","part":{"text":"answer"}}\n'
+        '{"type":"step_finish","part":{"finishReason":"stop"}}\n'
+        '{"type":"text","data":{"part":{"type":"tool_call"}}}\n',
+    )
+    assert not result.success and result.stdout == ""
+    assert result.metadata["provider_failure_class"] == "EXECUTION_PERMISSION_REQUIRED"
+
+@pytest.mark.parametrize("kind,status,expected", [
+    ("service_unavailable", 503, "UNAVAILABLE"),
+    ("network_error", None, "UNREACHABLE"),
+])
+def test_opencode_active_transient_retry_survives_local_readiness(kind, status, expected, tmp_path, monkeypatch):
+    result = _decode(monkeypatch, tmp_path, json.dumps({"type": "error", "error": {
+        "type": kind, "status": status, "retryAfterMs": 60000,
+    }}), exit_code=1, success=False)
+    pool = configured_pool()
+    pool.record_result("opencode", result)
+    pool.set_status("opencode", ProviderAvailabilityStatus.AVAILABLE)
+    decision = pool.select_resource(opencode_task(), role="planning", explicit_resource_id="opencode")
+    assert decision.selected is None and decision.exclusion_for("opencode").reason == expected
+
+
+def test_opencode_retains_policy_violations_alongside_capacity_error(tmp_path, monkeypatch):
+    result = _decode(monkeypatch, tmp_path,
+        '{"type":"model","model":"opencode-go/deepseek-v4.1-flash#high"}\n'
+        '{"type":"session.tool_call.started","data":{"part":{"type":"tool"}}}\n'
+        '{"type":"error","error":{"type":"usage_limit_reached","status":429}}\n',
+        exit_code=1, success=False)
+    assert result.metadata["provider_failure_class"] == "SESSION_LIMIT"
+    assert result.metadata["denied_tools"] == ["tool"]
+    assert result.metadata["model_mismatch"] is True
+    assert result.metadata["mismatched_model"] == "opencode-go/deepseek-v4.1-flash#high"
+    assert not result.success and result.stdout == ""
+
+
+def test_two_live_pools_preserve_shared_opencode_reset(tmp_path, monkeypatch):
+    from howlplane.control_plane.agent_registry import AgentRegistry
+    from howlplane.control_plane.config_loader import ProviderResourceSettings
+
+    registry = AgentRegistry()
+    def pool():
+        return ProviderPoolManager(
+            registry=AgentRegistry(agents=[registry.get_resource("opencode"), registry.get_resource("claude_code")]),
+            resources={"opencode": opencode_operator_settings(), "claude_code": ProviderResourceSettings()},
+            state_path=tmp_path / "capacity.json", probe_on_start=False,
+        )
+    first, second, third = pool(), pool(), pool()
+    result = _decode(monkeypatch, tmp_path, json.dumps({"type": "error", "error": {
+        "type": "usage_limit_reached", "status": 429, "retryAfterMs": 20 * 86400 * 1000,
+    }}), exit_code=1, success=False)
+    first.record_result("opencode", result)
+    deadline = first.get_resource_status("opencode").retry_after
+    # A pool initialized before the failure must refresh at selection.
+    route = third.select_resource(opencode_task(), role="planning", explicit_resource_id="opencode")
+    assert route.selected is None
+    assert route.exclusion_for("opencode").reason == "SESSION_EXHAUSTED"
+    # An unrelated state write from a pool initialized before the limit cannot erase it.
+    second.set_status("claude_code", ProviderAvailabilityStatus.AVAILABLE)
+    assert second.get_resource_status("opencode").retry_after == deadline
+    selection = second.select_resource(opencode_task(), role="planning", explicit_resource_id="opencode")
+    assert selection.selected is None
+    assert selection.exclusion_for("opencode").reason == "SESSION_EXHAUSTED"
+    assert pool().get_resource_status("opencode").retry_after == deadline
+
+
+def test_overlapping_success_cannot_clear_smoke_subscription_reset(tmp_path, monkeypatch):
+    from howlplane.control_plane import agent_readiness as readiness
+    from tests._opencode_fixtures import configured_pool
+
+    pool = configured_pool()
+    moment = datetime.now(timezone.utc)
+    readiness.save_cache({"opencode": {"live_smoke": {
+        "observed_at": (moment - timedelta(seconds=1)).isoformat(),
+        "failure_class": "SESSION_LIMIT", "status": "FAIL",
+        "retry_after": (moment + timedelta(days=20)).isoformat(),
+    }}})
+    pool.record_result("opencode", AgentExecutionResult(
+        agent_id="opencode", role="planning", command="fixture", exit_code=0,
+        stdout="", stderr="", duration_seconds=1, success=True,
+    ))
+    route = pool.select_resource(opencode_task(), role="planning", explicit_resource_id="opencode")
+    assert route.selected is None
+    assert route.exclusion_for("opencode").reason == "SESSION_EXHAUSTED"
+
+
+def _shared_opencode_pool(state_path=None, *, include_claude=True):
+    from howlplane.control_plane.agent_registry import AgentRegistry
+    from howlplane.control_plane.config_loader import ProviderResourceSettings
+
+    registry = AgentRegistry()
+    agents = [registry.get_resource("opencode")]
+    resources = {"opencode": opencode_operator_settings()}
+    if include_claude:
+        agents.append(registry.get_resource("claude_code"))
+        resources["claude_code"] = ProviderResourceSettings()
+    return ProviderPoolManager(
+        registry=AgentRegistry(agents=agents),
+        resources=resources,
+        state_path=state_path,
+        probe_on_start=False,
+    )
+
+
+def _seed_opencode_20d_pool_and_readiness(monkeypatch, tmp_path, pool):
+    from howlplane.control_plane import agent_readiness as readiness
+
+    err = _decode(monkeypatch, tmp_path, json.dumps({"type": "error", "error": {
+        "type": "usage_limit_reached", "status": 429, "retryAfterMs": 20 * 86400 * 1000,
+    }}), exit_code=1, success=False)
+    pool.record_result("opencode", err)
+    now = datetime.now(timezone.utc)
+    readiness.save_cache({"opencode": {
+        "live_smoke": {
+            "observed_at": now.isoformat(),
+            "failure_class": "SESSION_LIMIT",
+            "status": "FAIL",
+            "retry_after": (now + timedelta(days=20)).isoformat(),
+        },
+        "limits": [readiness.limit_entry(
+            "SESSION_EXHAUSTED", "agent", None, "provider pool", now,
+            reset_at=(now + timedelta(days=20)).isoformat(), reason="SESSION_LIMIT",
+        )],
+    }})
+    return readiness, now
+
+
+@pytest.mark.parametrize("saved_readiness", [
+    "NOT_PROBED",
+    "UNAVAILABLE",
+    "UNREACHABLE",
+    "AUTH_REQUIRED",
+])
+@pytest.mark.parametrize("failure", ["PROVIDER_UNAVAILABLE", "TRANSPORT_UNAVAILABLE"])
+def test_elapsed_opencode_recovery_still_blocks_read_only_route(failure, saved_readiness):
+    from howlplane.control_plane.resource_models import ReadinessStatus
+
+    pool = _shared_opencode_pool()
+    state = pool.get_resource_status("opencode")
+    state.status = ProviderAvailabilityStatus.UNKNOWN
+    state.normalized_failure_class = failure
+    state.retry_after = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+    # N2 control: non-OpenCode provider with elapsed cooldown stays selectable even with stale bad readiness.
+    claude = pool.get_resource_status("claude_code")
+    claude.status = ProviderAvailabilityStatus.QUOTA_EXHAUSTED
+    claude.readiness = ReadinessStatus(saved_readiness)
+    claude.retry_after = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    pool.read_only = True
+    route = pool.select_resource(opencode_task(), role="planning", explicit_resource_id="opencode")
+    assert route.selected is None
+    assert route.exclusion_for("opencode") is not None
+    claude_route = pool.select_resource(opencode_task(), role="planning", explicit_resource_id="claude_code")
+    assert claude_route.selected is not None and claude_route.selected.resource_id == "claude_code"
+
+
+def test_operator_reset_clears_durable_opencode_cooldown_and_smoke(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOWLPLANE_AGENT_READINESS_FILE", str(tmp_path / "readiness.json"))
+    store_path = tmp_path / "capacity.json"
+    readiness, _ = _seed_opencode_20d_pool_and_readiness(monkeypatch, tmp_path, _shared_opencode_pool(store_path))
+    stale = _shared_opencode_pool(store_path)
+    p2 = _shared_opencode_pool(store_path)
+    p2.reset_resource("opencode", reprobe=False, operator_reset=True)
+    assert p2.get_resource_status("opencode").retry_after is None
+    assert _shared_opencode_pool(store_path).get_resource_status("opencode").retry_after is None
+    # A stale writer saving an unrelated resource must not restore the cleared 20-day cooldown.
+    stale.set_status("claude_code", ProviderAvailabilityStatus.AVAILABLE)
+    assert stale.get_resource_status("opencode").retry_after is None
+    assert _shared_opencode_pool(store_path).get_resource_status("opencode").retry_after is None
+    cache = readiness.load_cache()["opencode"]
+    assert cache.get("limits", []) == []
+    assert "live_smoke" not in cache
+
+
+def test_stale_writer_after_reset_and_post_reset_short_failure(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOWLPLANE_AGENT_READINESS_FILE", str(tmp_path / "readiness.json"))
+    store_path = tmp_path / "capacity.json"
+    readiness, now = _seed_opencode_20d_pool_and_readiness(monkeypatch, tmp_path, _shared_opencode_pool(store_path))
+    stale_cache = readiness.load_cache()
+    stale_pool = _shared_opencode_pool(store_path)
+    # Even if a later non-capacity failure bumps last_failure_at on stale_pool, cooldown_observed_at stays pre-reset.
+    stale_pool.get_resource_status("opencode").last_failure_at = (now + timedelta(seconds=10)).isoformat()
+
+    # Operator resets, then a short 5-minute RATE_LIMITED failure occurs.
+    reset_pool = _shared_opencode_pool(store_path)
+    reset_pool.reset_resource("opencode", reprobe=False, operator_reset=True)
+    short_err = _decode(monkeypatch, tmp_path, json.dumps({"type": "error", "error": {
+        "type": "rate_limit_error", "status": 429, "retryAfterMs": 300 * 1000,
+    }}), exit_code=1, success=False)
+    reset_pool.record_result("opencode", short_err)
+    short_deadline = reset_pool.get_resource_status("opencode").retry_after
+    assert short_deadline is not None
+
+    # Stale pool saving must NOT resurrect the 20-day cooldown; it must keep the 5-minute post-reset cooldown.
+    stale_pool.set_status("claude_code", ProviderAvailabilityStatus.AVAILABLE)
+    after = _shared_opencode_pool(store_path).get_resource_status("opencode")
+    assert after.retry_after == short_deadline
+    assert after.normalized_failure_class == "RATE_LIMITED"
+
+    # Stale readiness writer saving pre-reset cache must NOT resurrect pre-reset limits or smoke.
+    stale_cache["claude_code"] = {"local": {"observed_at": now.isoformat()}}
+    readiness.save_cache(stale_cache)
+    oc_cache = readiness.load_cache()["opencode"]
+    assert oc_cache.get("limits", []) == []
+    assert "live_smoke" not in oc_cache
+
+
+def test_post_reset_expired_cooldown_recovers_and_clears_durable(tmp_path, monkeypatch):
+    from unittest.mock import patch
+    from howlplane.control_plane.resource_models import ReadinessStatus
+
+    monkeypatch.setenv("HOWLPLANE_AGENT_READINESS_FILE", str(tmp_path / "readiness.json"))
+    store_path = tmp_path / "capacity.json"
+    p = _shared_opencode_pool(store_path, include_claude=False)
+    p.read_only = False
+    # Seed backdated state directly on a fresh store so operator_reset_at stays 1 hour ago on disk.
+    st = p.get_resource_status("opencode")
+    op_reset_dt = datetime.now(timezone.utc) - timedelta(hours=1)
+    st.operator_reset_at = op_reset_dt.isoformat()
+    st.reset_at = op_reset_dt.isoformat()
+    st.status = ProviderAvailabilityStatus.SESSION_EXHAUSTED
+    st.normalized_failure_class = "SESSION_LIMIT"
+    st.cooldown_observed_at = (op_reset_dt + timedelta(minutes=1)).isoformat()
+    st.last_failure_at = st.cooldown_observed_at
+    expected_dl = (op_reset_dt + timedelta(minutes=2)).isoformat()
+    st.retry_after = expected_dl
+    p._persist()
+
+    # Precondition check: a fresh pool must observe the expired post-reset cooldown before recovery.
+    seeded = _shared_opencode_pool(store_path, include_claude=False).get_resource_status("opencode")
+    assert seeded.retry_after == expected_dl
+    assert seeded.status == ProviderAvailabilityStatus.SESSION_EXHAUSTED
+
+    p2 = _shared_opencode_pool(store_path, include_claude=False)
+    p2.read_only = False
+    probes = []
+    def _ready(resource_id, profile, state):
+        probes.append(resource_id)
+        state.status = ProviderAvailabilityStatus.AVAILABLE
+        state.readiness = ReadinessStatus.READY
+    with patch.object(p2, "_apply_readiness", side_effect=_ready):
+        route = p2.select_resource(opencode_task(), role="planning", explicit_resource_id="opencode")
+    assert probes == ["opencode"]
+    assert route.selected is not None and route.selected.resource_id == "opencode"
+    assert _shared_opencode_pool(store_path, include_claude=False).get_resource_status("opencode").retry_after is None
+
+
+def test_stale_writer_merge_preserves_durable_failure_reason():
+    from howlplane.control_plane.synthesis.provider_pool import ProviderCapacityStore, ProviderStatus
+
+    op_reset = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
+    local = ProviderStatus(
+        agent_id="opencode",
+        name="opencode",
+        status=ProviderAvailabilityStatus.SESSION_EXHAUSTED,
+        normalized_failure_class="SESSION_LIMIT",
+        unavailable_reason="SESSION_EXHAUSTED",
+        cooldown_observed_at=(op_reset - timedelta(minutes=5)).isoformat(),
+        last_failure_at=(op_reset - timedelta(minutes=5)).isoformat(),
+        retry_after=(op_reset + timedelta(days=20)).isoformat(),
+    )
+    durable = ProviderStatus(
+        agent_id="opencode",
+        name="opencode",
+        status=ProviderAvailabilityStatus.AUTH_REQUIRED,
+        normalized_failure_class="AUTHENTICATION_REQUIRED",
+        unavailable_reason="AUTH_EXPIRED",
+        operator_reset_at=op_reset.isoformat(),
+        reset_at=op_reset.isoformat(),
+        retry_after=None,
+    )
+    ProviderCapacityStore.merge_opencode_recovery(local, durable)
+    assert local.retry_after is None
+    assert local.status == ProviderAvailabilityStatus.AUTH_REQUIRED
+    assert local.unavailable_reason == "AUTH_EXPIRED"
+    assert local.normalized_failure_class == "AUTHENTICATION_REQUIRED"
+
+
+def test_two_live_pools_propagate_post_deadline_recovery_over_stale_writer(tmp_path):
+    store_path = tmp_path / "capacity.json"
+    old = datetime.now(timezone.utc) - timedelta(hours=2)
+    deadline = old + timedelta(hours=1)
+    seed = _shared_opencode_pool(store_path)
+    st = seed.get_resource_status("opencode")
+    st.status = ProviderAvailabilityStatus.SESSION_EXHAUSTED
+    st.normalized_failure_class = "SESSION_LIMIT"
+    st.last_failure_at = old.isoformat()
+    st.retry_after = deadline.isoformat()
+    seed._persist()
+
+    stale = _shared_opencode_pool(store_path)
+    recovered = _shared_opencode_pool(store_path)
+    rec_st = recovered.get_resource_status("opencode")
+    rec_st.status = ProviderAvailabilityStatus.AVAILABLE
+    rec_st.retry_after = None
+    rec_st.reset_at = datetime.now(timezone.utc).isoformat()
+    recovered._persist()
+
+    # Stale writer still holds old deadline; save() must clear it from durable reset_at.
+    stale.set_status("claude_code", ProviderAvailabilityStatus.AVAILABLE)
+    assert stale.get_resource_status("opencode").retry_after is None
+    assert _shared_opencode_pool(store_path).get_resource_status("opencode").retry_after is None

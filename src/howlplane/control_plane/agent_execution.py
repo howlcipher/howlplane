@@ -9,6 +9,7 @@ and deterministic mock/fake backends for testing and CI.
 
 from abc import ABC, abstractmethod
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timedelta, timezone
 import hashlib, inspect, json, math, os, re, selectors, shlex, shutil, signal, subprocess, tempfile, time
@@ -90,6 +91,8 @@ WATCHDOG_TERMINATION_KEY = "watchdog_termination"
 WATCHDOG_TERMINATION_EXHAUSTION = "terminal_exhaustion"
 WATCHDOG_TERMINATION_STALL = "stall"
 PROVIDER_RETRY_AFTER_SECONDS_KEY = "provider_retry_after_seconds"
+OPENCODE_SUBSCRIPTION_RETRY_MAX_SECONDS = 31 * 86400
+OPENCODE_TRANSIENT_RETRY_MAX_SECONDS = 86400
 
 # These expressions intentionally match a complete provider control line, not
 # arbitrary model prose.  The streamed watchdog only reads CLI stdout/stderr,
@@ -1484,6 +1487,12 @@ class OpenCodeBackend(SubprocessAgentBackend):
         "too_many_requests": "RATE_LIMITED",
         "provider_no_route": "CAPABILITY_FAILURE",
         "model_unavailable": "CAPABILITY_FAILURE",
+        "provider_unavailable": "PROVIDER_UNAVAILABLE",
+        "service_unavailable": "PROVIDER_UNAVAILABLE",
+        "overloaded_error": "PROVIDER_UNAVAILABLE",
+        "network_error": "TRANSPORT_UNAVAILABLE",
+        "transport_unavailable": "TRANSPORT_UNAVAILABLE",
+        "connection_error": "TRANSPORT_UNAVAILABLE",
     }
 
     def __init__(self, operator_settings: Optional[Any] = None):
@@ -1495,19 +1504,23 @@ class OpenCodeBackend(SubprocessAgentBackend):
         settings = self._operator_settings()
         return getattr(settings, "model_id", None) if settings else None
 
-    def _run_metadata_command(self, argv: List[str]) -> Optional[subprocess.CompletedProcess]:
+    def _run_metadata_command(
+        self, argv: List[str], timeout: int = 5, *, require_success: bool = True,
+    ) -> Optional[subprocess.CompletedProcess]:
         try:
-            completed = subprocess.run(
-                argv,
-                capture_output=True,
-                text=True,
-                timeout=5,
-                stdin=subprocess.DEVNULL,
-                env=self.build_environment(None),
-            )
+            with self._isolated_launch_context() as (cwd, launch_env):
+                completed = subprocess.run(
+                    argv,
+                    cwd=cwd,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    stdin=subprocess.DEVNULL,
+                    env=self.build_environment(launch_env),
+                )
         except (OSError, subprocess.TimeoutExpired):
             return None
-        return completed if completed.returncode == 0 else None
+        return completed if not require_success or completed.returncode == 0 else None
 
     def _version_supported(self) -> bool:
         """Only the reviewed standalone policy and event contract is eligible."""
@@ -1626,6 +1639,20 @@ class OpenCodeBackend(SubprocessAgentBackend):
             "policies": statements,
         }
 
+    @contextmanager
+    def _isolated_launch_context(self, env_vars: Optional[Dict[str, str]] = None):
+        temp_root = private_temp_root()
+        with tempfile.TemporaryDirectory(prefix="howlplane-opencode-", dir=temp_root) as config_root, \
+                tempfile.TemporaryDirectory(prefix="howlplane-opencode-cwd-", dir=temp_root) as empty_cwd:
+            config_dir = Path(config_root) / "opencode"
+            config_dir.mkdir(mode=0o700)
+            policy_path = config_dir / "opencode.json"
+            policy_path.write_text(json.dumps(self._policy_document(), sort_keys=True), encoding="utf-8")
+            policy_path.chmod(0o600)
+            launch_env = dict(env_vars or {})
+            launch_env["XDG_CONFIG_HOME"] = config_root
+            yield empty_cwd, launch_env
+
     @staticmethod
     def _policy_failure(agent_id: str, role: str, reason: str) -> AgentExecutionResult:
         return AgentExecutionResult(
@@ -1686,19 +1713,7 @@ class OpenCodeBackend(SubprocessAgentBackend):
         # A text-only planner needs no repository. It always runs in a fresh
         # empty directory so repository-local OpenCode configuration, plugins
         # or policy files can never apply; the task directory is never its cwd.
-        temp_root = private_temp_root()
-        with tempfile.TemporaryDirectory(prefix="howlplane-opencode-", dir=temp_root) as config_root, \
-                tempfile.TemporaryDirectory(prefix="howlplane-opencode-cwd-", dir=temp_root) as empty_cwd:
-            config_dir = Path(config_root) / "opencode"
-            config_dir.mkdir(mode=0o700)
-            policy_path = config_dir / "opencode.json"
-            policy_path.write_text(
-                json.dumps(self._policy_document(), sort_keys=True),
-                encoding="utf-8",
-            )
-            policy_path.chmod(0o600)
-            launch_env = dict(env_vars or {})
-            launch_env["XDG_CONFIG_HOME"] = config_root
+        with self._isolated_launch_context(env_vars) as (empty_cwd, launch_env):
             result = super().execute(
                 task=task,
                 cwd=empty_cwd,
@@ -1715,6 +1730,10 @@ class OpenCodeBackend(SubprocessAgentBackend):
         raw_stdout = result.stdout
         result.stderr = ""
         result.metadata.pop("watchdog_diagnostics", None)
+        # OpenCode capacity and failure hints must originate in its decoded
+        # structured events, not inherited transcript/watchdog prose.
+        result.metadata.pop(TERMINAL_PROVIDER_ERROR_KEY, None)
+        result.metadata.pop(PROVIDER_RETRY_AFTER_SECONDS_KEY, None)
         if result.metadata.get(TIMEOUT_SOURCE_KEY) not in (
             TIMEOUT_SOURCE_HARNESS, TIMEOUT_SOURCE_BUDGET
         ):
@@ -1733,6 +1752,11 @@ class OpenCodeBackend(SubprocessAgentBackend):
             result.metadata[PROVIDER_FAILURE_CLASS_KEY] = "MALFORMED_OUTPUT"
             return result
         if result.metadata.get(WATCHDOG_TERMINATION_KEY):
+            if result.metadata[WATCHDOG_TERMINATION_KEY] == WATCHDOG_TERMINATION_EXHAUSTION:
+                result = self._normalize_json_events(result, model_id, raw_stdout)
+                if result.metadata.get(TERMINAL_PROVIDER_ERROR_KEY) and not result.success:
+                    return result
+            result.success = False
             result.stdout = ""
             result.metadata[PROVIDER_FAILURE_CLASS_KEY] = "ENGINEERING_FAILURE"
             return result
@@ -1792,6 +1816,10 @@ class OpenCodeBackend(SubprocessAgentBackend):
             return cls._ERROR_CLASSES[kind]
         if status == 429:
             return "RATE_LIMITED"
+        if status == 408:
+            return "TRANSPORT_UNAVAILABLE"
+        if type(status) is int and 500 <= status <= 599:
+            return "PROVIDER_UNAVAILABLE"
         return "ENGINEERING_FAILURE"
 
     @classmethod
@@ -1816,6 +1844,9 @@ class OpenCodeBackend(SubprocessAgentBackend):
         result.success = False
         result.error_message = "OpenCode selected a different model than configured"
         result.metadata[PROVIDER_FAILURE_CLASS_KEY] = "CAPABILITY_FAILURE"
+        result.metadata["model_mismatch"] = True
+        if result.metadata.get("model_observed"):
+            result.metadata.setdefault("mismatched_model", result.metadata["model_observed"])
         return result
 
     @classmethod
@@ -1903,6 +1934,7 @@ class OpenCodeBackend(SubprocessAgentBackend):
             model_observed = observed_full
             if observed_full != model_id:
                 model_mismatch = True
+                result.metadata.setdefault("mismatched_model", observed_full)
 
         for line in raw_stdout.splitlines():
             if not line.strip():
@@ -1948,20 +1980,21 @@ class OpenCodeBackend(SubprocessAgentBackend):
                     continue
             elif event_type in self._CONTENT_EVENTS:
                 events_without_session = True
-            # Nothing but usage and error evidence may follow completion.
-            if terminal_completed and event_type in self._CONTENT_EVENTS:
-                malformed = True
-                continue
-            part_kind = str(part.get("type") or "").lower().replace("-", "_")
-            data_kind = str(data.get("type") or "").lower().replace("-", "_")
-            if (
-                "tool" in event_type.lower().replace("-", "_").split(".")
-                or event_type.startswith("tool")
-                or part_kind.startswith("tool")
-                or data_kind.startswith("tool")
+            nested_part = data.get("part")
+            event_names = (event_type, part.get("type"), data.get("type"),
+                           nested_part.get("type") if isinstance(nested_part, dict) else None)
+            if any(
+                isinstance(name, str) and any(
+                    segment.startswith("tool") for segment in name.lower().replace("-", "_").split(".")
+                )
+                for name in event_names
             ):
                 # Any tool activity is a denied-tool attempt, whatever its finish.
                 denied_tools.add("tool")
+            # Nothing but usage and error evidence may follow completion.
+            elif terminal_completed and event_type in self._CONTENT_EVENTS:
+                malformed = True
+                continue
             elif event_type == "text":
                 if not isinstance(part.get("text"), str) or text_format == "v2":
                     malformed = True
@@ -1993,6 +2026,7 @@ class OpenCodeBackend(SubprocessAgentBackend):
                     model_observed = observed
                     if observed != model_id:
                         model_mismatch = True
+                        result.metadata.setdefault("mismatched_model", observed)
             elif event_type == "session.model.selected":
                 observe_model(data.get("model"))
             elif event_type in {"assistant", "message"}:
@@ -2071,6 +2105,11 @@ class OpenCodeBackend(SubprocessAgentBackend):
             result.stdout = "".join(text_parts)
         if model_observed:
             result.metadata["model_observed"] = model_observed
+        if model_mismatch:
+            result.metadata["model_mismatch"] = True
+        if denied_tools:
+            result.metadata[TOOL_PERMISSION_KEY] = TOOL_PERMISSION_DENIED
+            result.metadata["denied_tools"] = sorted(denied_tools)
         if structured_error is not None:
             # Provider prose is never retained: the class and bounded numbers
             # are the evidence, not the provider's message.
@@ -2085,7 +2124,18 @@ class OpenCodeBackend(SubprocessAgentBackend):
             if isinstance(status, int) and not isinstance(status, bool) and 100 <= status <= 599:
                 result.metadata["provider_error_status"] = status
             retry_ms = self._bounded_number(structured_error.get("retryAfterMs"))
-            if retry_ms is not None and retry_ms <= 86_400_000:
+            max_retry_seconds = (
+                OPENCODE_SUBSCRIPTION_RETRY_MAX_SECONDS
+                if structured_class in ("SESSION_LIMIT", "QUOTA_EXHAUSTED")
+                else OPENCODE_TRANSIENT_RETRY_MAX_SECONDS
+            )
+            if (
+                structured_class in (
+                    "SESSION_LIMIT", "QUOTA_EXHAUSTED", "RATE_LIMITED",
+                    "PROVIDER_UNAVAILABLE", "TRANSPORT_UNAVAILABLE",
+                )
+                and retry_ms is not None and retry_ms <= max_retry_seconds * 1000
+            ):
                 # The pool only honours an integer number of seconds.
                 result.metadata[PROVIDER_RETRY_AFTER_SECONDS_KEY] = math.ceil(retry_ms / 1000)
             return result
