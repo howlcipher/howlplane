@@ -803,3 +803,19 @@ pass, failure, timeout, interruption, or unavailable outcome. The records carry 
 structured outcomes. Prompts, command lines, and subprocess output stay in
 their existing workflow boundaries. CPU, memory, and token usage remain unknown
 at these call sites.
+
+### Linked approval recovery
+
+For an awaiting-human task with a HowlChangeOps decision, approval requires an
+affirmative terminal confirmation or an explicit owner-attested
+`--owner-confirmed` flag, a writable audit ledger, and a successful native approval response. The
+confirmation guarantee is `cooperative_confirmation_only`. A failed, unavailable,
+interrupted or unconfirmed relay leaves a pending decision with a diagnostic
+and returns a failure status. The generated decision packet digest and native decision linkage are bound to
+durable task state. A missing or changed packet blocks approval. A definitive refusal or unavailable relay can be rejected. An interrupted or
+indeterminate external operation, including an inaccessible native approval
+artifact, requires owner reconciliation before approval or rejection can proceed.
+The reconciliation requirement survives retries and process restarts. A partially
+recorded rejection continues to deny approval and retries repair the terminal
+task state and synchronize its audit entry. Resume still requires the existing
+execution and verification gates.
